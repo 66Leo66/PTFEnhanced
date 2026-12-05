@@ -180,6 +180,8 @@ export const GATES: readonly Route[] = [
 	open("DELETE", "native/clients", NARROWS),
 	onlyWhen(widens, gated("PATCH", "native/clients/{fingerprint}")),
 	open("DELETE", "native/clients/{fingerprint}", NARROWS),
+	gated("PUT", "native/master-password"),
+	open("DELETE", "native/master-password", NARROWS),
 	open("DELETE", "native/pair", NARROWS),
 	gated("POST", "native/pair/arm"),
 	gated("POST", "native/pending/{id}/approve"),

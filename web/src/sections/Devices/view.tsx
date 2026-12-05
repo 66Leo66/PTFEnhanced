@@ -18,7 +18,9 @@ export const DevicesView: FC<{
 	waiting: ReactNode[];
 	paired: ReactNode[];
 	pairedState: Omit<PairedListView, "rows"> & { refetch?: () => void };
-}> = ({ actions, waiting, paired, pairedState }) => (
+	/** Optional host security card (master-password pairing & credential TTL policy). */
+	security?: ReactNode;
+}> = ({ actions, waiting, paired, pairedState, security }) => (
 	<Section maxWidth={false}>
 		<div className="flex flex-col gap-card">
 			<div className="flex flex-wrap items-center justify-between gap-3">
@@ -68,6 +70,7 @@ export const DevicesView: FC<{
 					</Group>
 				</CardContent>
 			</Card>
+			{security}
 		</div>
 	</Section>
 );

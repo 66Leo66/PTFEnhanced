@@ -7,6 +7,7 @@ import { MenuItem, RowMenu } from "@/components/ui/menu";
 import { fmtClockDuration } from "@/lib/format";
 import { useLocale } from "@/lib/i18n";
 import { m } from "@/paraglide/messages";
+import { MasterPasswordCard } from "./MasterPasswordCard";
 import { MoonlightPairingSection } from "./MoonlightPairingCard";
 import { PairedRowView, usePairedDevices } from "./PairedDevices";
 import { type BoundDevice, PairSheet, useNativePairing } from "./PairSheet";
@@ -120,6 +121,13 @@ export const SectionDevices: FC = () => {
 					/>
 				))}
 				pairedState={{ ...paired.list, refetch: paired.refetch }}
+				security={
+					<MasterPasswordCard
+						onRevokeAll={paired.onUnpairAll}
+						isRevokingAll={paired.isUnpairingAll}
+						hasPairedClients={paired.rows.length > 0}
+					/>
+				}
 			/>
 			<PairSheet
 				open={sheet !== null}
