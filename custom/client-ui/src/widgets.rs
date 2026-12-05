@@ -1,4 +1,4 @@
-//! Reusable RelayDeck egui widgets: icon+text buttons, status badges, segmented selectors, cards.
+//! Reusable PTFEnhanced egui widgets: icon+text buttons, status badges, segmented selectors, cards.
 //!
 //! Mandatory UX invariant: every interactive button pairs an icon glyph with a readable text label.
 

@@ -1,4 +1,4 @@
-//! RelayDeck utilitarian dark-mode design tokens and egui style setup.
+//! PTFEnhanced utilitarian dark-mode design tokens and egui style setup.
 
 use egui::{Color32, CornerRadius, Stroke, Style, Visuals};
 
@@ -34,8 +34,8 @@ pub const DANGER_FG: Color32 = Color32::from_rgb(0xFC, 0xA5, 0xA5);
 /// Sidebar translucent dark panel fill (~94% opacity over video swapchain).
 pub const SIDEBAR_BG: Color32 = Color32::from_rgba_premultiplied(0x12, 0x15, 0x1B, 0xEE);
 
-/// Apply the flat, crisp RelayDeck dark theme to an `egui::Context`.
-pub fn apply_relaydeck_theme(ctx: &egui::Context) {
+/// Apply the flat, crisp PTFEnhanced dark theme to an `egui::Context`.
+pub fn apply_ptfenhanced_theme(ctx: &egui::Context) {
     let mut style = Style::default();
     let mut v = Visuals::dark();
     v.panel_fill = SURFACE;

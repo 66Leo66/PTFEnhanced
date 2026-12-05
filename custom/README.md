@@ -1,4 +1,4 @@
-# Punktfunk Custom Fork (`custom/`)
+# PTFEnhanced (`custom/`)
 
 All custom client, UI, EasyTier (`no-tun`), and packaging code lives strictly under `custom/` to guarantee conflict-free upstream merges from `https://git.unom.io/unom/punktfunk`.
 
@@ -7,10 +7,50 @@ All custom client, UI, EasyTier (`no-tun`), and packaging code lives strictly un
 ## Components
 
 - `custom/client-core`: Shared Rust core — `HostEntry` with ordered multi-address `Direct` / `EasyTier` endpoints sharing one pinned credential, sequential failover + per-address connect + immediate stop-on-auth-error, strict `no_tun = true` EasyTier TOML sanitizer with dynamic localhost UDP `[[port_forward]]`, on-demand startup + configurable warm keepalive, EasyTier MTU cap (`1200–1280` B), and codec policy.
-- `custom/client-ui`: Shared Rust `egui` UI — RelayDeck dark theme, OS CJK fallback fonts, Hosts Launcher Home, Host Detail & Multi-Address List, Connecting Progress & Master-Password Pairing modals, EasyTier TOML Manager, Settings + Android 13+ sideload Accessibility onboarding, and In-Stream AssistiveTouch auto-dimming draggable edge dock + 280dp icon+text Slide-Over Sidebar + Stats HUD.
-- `custom/client-win`: Single portable Windows/Desktop executable (`relaydeck-client.exe`, zero WinUI 3 / MSIX / WebView2 / JRE) built on SDL3 + Vulkan (`pf-presenter`) + hardware decode + WASAPI + double-buffered Vulkan `egui` overlay pass.
+- `custom/client-ui`: Shared Rust `egui` UI — PTFEnhanced dark theme, OS CJK fallback fonts, Hosts Launcher Home, Host Detail & Multi-Address List, Connecting Progress & Master-Password Pairing modals, EasyTier TOML Manager, Settings + Android 13+ sideload Accessibility onboarding, and In-Stream AssistiveTouch auto-dimming draggable edge dock + 280dp icon+text Slide-Over Sidebar + Stats HUD.
+- `custom/client-win`: Single portable Windows/Desktop executable (`ptfenhanced-client.exe`, zero WinUI 3 / MSIX / WebView2 / JRE) built on SDL3 + Vulkan (`pf-presenter`) + hardware decode + WASAPI + double-buffered Vulkan `egui` overlay pass.
 - `custom/client-android`: Thin Kotlin Android app (minSdk 29 / `arm64-v8a`) hosting zero-copy `SurfaceView` / `AMediaCodec` + `AAudio`, transparent on-demand `egui` overlay (`pf-custom-android-ui`), `ACTION_OPEN_DOCUMENT` `.toml` picker, `InputMethodManager` bridge, foreground-only `KeyCaptureService` (`AccessibilityService`), and Android 13+ restricted-settings onboarding.
 - `custom/packaging`: Windows Host Inno Setup installer (`host-installer.iss`), portable Windows Client zip script (`package-win-client.ps1`), Android APK script (`build-android-apk.sh`), and upstream sync dry-run verification (`upstream-sync-dry-run.sh`).
+
+## Migrating from Official Punktfunk Windows Host
+
+Because `pf-vdisplay` and `pf-driver-proto` are byte-for-byte untouched and all persistent state (`%ProgramData%\punktfunk\`) uses the exact same schema, migrating from an existing official Punktfunk Windows host is a non-destructive in-place binary swap. Your installed signed virtual display driver (with Secure Boot ON), host TLS fingerprint, `host.env`, settings, and already-paired clients (`native-clients.json`) are all preserved.
+
+Run the following steps in an **Administrator PowerShell**:
+
+```powershell
+$InstallDir = "C:\Program Files\Punktfunk"
+$DataDir    = "$env:ProgramData\punktfunk"
+$BackupDir  = "$env:ProgramData\punktfunk-backup-$(Get-Date -Format yyyyMMdd-HHmmss)"
+
+# 1. Stop the existing PunktfunkHost Windows service and tray app
+& "$InstallDir\punktfunk-host.exe" service stop
+Get-Process punktfunk-tray, punktfunk-capture-worker -ErrorAction SilentlyContinue | Stop-Process -Force
+
+# 2. Back up the official binaries and host state
+New-Item -ItemType Directory -Path $BackupDir | Out-Null
+Copy-Item "$InstallDir\punktfunk-host.exe", "$InstallDir\punktfunk-capture-worker.exe" $BackupDir -ErrorAction SilentlyContinue
+Copy-Item $DataDir "$BackupDir\data" -Recurse
+
+# 3. Copy PTFEnhanced host binaries into C:\Program Files\Punktfunk
+#    (built via `cargo build --release -p punktfunk-host --features nvenc` & `-p punktfunk-capture-worker`,
+#     or downloaded from the GitHub Actions `windows-binaries` artifact)
+Copy-Item ".\punktfunk-host.exe" "$InstallDir\punktfunk-host.exe" -Force
+Copy-Item ".\punktfunk-capture-worker.exe" "$InstallDir\punktfunk-capture-worker.exe" -Force
+
+# 4. Restart the service (official pf-vdisplay driver stays installed & untouched)
+& "$InstallDir\punktfunk-host.exe" service start
+& "$InstallDir\punktfunk-host.exe" service status
+
+# 5. Enable Client-Side Master Password Pairing (stored as Argon2id verifier, never plaintext)
+& "$InstallDir\punktfunk-host.exe" set-master-password --stdin --max-ttl-secs 604800 --web-pin on
+```
+
+Notes:
+- **Existing clients stay paired:** Your host TLS certificate (`native-cert.pem`/`native-key.pem`) and `native-clients.json` under `%ProgramData%\punktfunk\` remain unchanged.
+- **Web console (optional):** CLI (`set-master-password` / `revoke-all-credentials`) and `host.env` (`PUNKTFUNK_MASTER_PASSWORD`, `PUNKTFUNK_MAX_CREDENTIAL_TTL_SECS`, `PUNKTFUNK_WEB_PIN_PAIRING_ENABLED`) work without modifying the existing bundled `web\` folder. To also get the **Master Password** card inside the Web Console Devices page, rebuild `web/` (`cd web && bun install && bun run build`) and replace `$InstallDir\web\.output` with `web\.output`.
+- **Prevent upstream auto-update overwrite:** Avoid triggering official Punktfunk host self-updates from the web console, as official releases would replace `punktfunk-host.exe` with the unmodified upstream binary.
+- **Rollback:** Stop `PunktfunkHost`, copy `punktfunk-host.exe` and `punktfunk-capture-worker.exe` back from `$BackupDir`, and start `PunktfunkHost` again.
 
 ## Host CLI & Master Password Pairing
 
@@ -30,7 +70,7 @@ cargo test -p punktfunk-core --features quic --lib -- drs master_pair pake regis
 cargo test -p pf-custom-client-core -p pf-custom-client-ui -p pf-custom-android-ui
 
 # Host master-password, limiter, and API tests
-cargo test -p punktfunk-host --lib -- master_password access
+cargo test -p punktfunk-host -- master_password message_ids mgmt::tests::routes native_pairing
 
 # Verify zero conflicts in custom/ when merging newer upstream commits
 ./custom/packaging/upstream-sync-dry-run.sh upstream/main

@@ -335,7 +335,7 @@ mod tests {
             },
             |c| {
                 egui::CentralPanel::default().show(c, |ui| {
-                    ui.label("RelayDeck");
+                    ui.label("PTFEnhanced");
                 });
             },
         );

@@ -35,7 +35,8 @@ jobs:
           toolchain: 1.96.0
       - name: Build modified Windows Host & WGC capture worker
         run: |
-          cargo build --release -p punktfunk-host -p punktfunk-capture-worker
+          cargo build --release -p punktfunk-host --features nvenc
+          cargo build --release -p punktfunk-capture-worker
       - name: Build portable Windows Client (SDL3 + Vulkan + egui, zero WinUI 3)
         shell: pwsh
         run: |
@@ -46,7 +47,7 @@ jobs:
           path: |
             target/release/punktfunk-host.exe
             target/release/punktfunk-capture-worker.exe
-            dist/relaydeck-win-portable-*.zip
+            dist/ptfenhanced-win-portable-*.zip
 
   build-android:
     runs-on: ubuntu-latest

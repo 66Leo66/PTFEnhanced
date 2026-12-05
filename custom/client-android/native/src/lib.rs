@@ -9,7 +9,7 @@ use pf_custom_client_core::{
     ClientStore, EasyTierManager, FailoverOrchestrator, MouseMode, StatsHudMode,
 };
 use pf_custom_client_ui::{
-    apply_relaydeck_theme, fonts, render_ui, AppUiState, PlatformKind, SpecialKeyCombo,
+    apply_ptfenhanced_theme, fonts, render_ui, AppUiState, PlatformKind, SpecialKeyCombo,
     StreamHudTelemetry, UiAction,
 };
 use serde::Serialize;
@@ -20,7 +20,7 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Serializable action bridge from Rust `custom/client-ui` to Kotlin `RelayDeckActivity`.
+/// Serializable action bridge from Rust `custom/client-ui` to Kotlin `PtfEnhancedActivity`.
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AndroidUiBridgeAction {
@@ -91,7 +91,7 @@ impl AndroidCustomRuntime {
         let easytier = Arc::new(EasyTierManager::embedded(keepalive));
         let orchestrator = Arc::new(FailoverOrchestrator::new(easytier.clone()));
         let egui_ctx = egui::Context::default();
-        apply_relaydeck_theme(&egui_ctx);
+        apply_ptfenhanced_theme(&egui_ctx);
         fonts::install_fonts(&egui_ctx, None);
 
         Ok(Self {

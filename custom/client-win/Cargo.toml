@@ -8,7 +8,7 @@ license.workspace = true
 authors.workspace = true
 
 [[bin]]
-name = "relaydeck-client"
+name = "ptfenhanced-client"
 path = "src/main.rs"
 
 [features]

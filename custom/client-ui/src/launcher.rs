@@ -73,7 +73,7 @@ fn render_top_bar(
     data: &ClientConfigData,
     et_status: &dyn Fn(&str) -> EasyTierStatus,
 ) {
-    egui::TopBottomPanel::top("relaydeck_top_nav")
+    egui::TopBottomPanel::top("ptfenhanced_top_nav")
         .frame(
             Frame::new()
                 .fill(theme::SURFACE_LOW)
@@ -83,7 +83,7 @@ fn render_top_bar(
         .show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new("◉  RelayDeck")
+                    RichText::new("◉  PTFEnhanced")
                         .size(17.0)
                         .strong()
                         .color(theme::TEXT_PRIMARY),

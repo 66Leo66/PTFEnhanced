@@ -96,7 +96,7 @@ fn render_stats_hud(ctx: &egui::Context, overlay: &StreamOverlayState) {
         return;
     }
     let t = &overlay.telemetry;
-    egui::Area::new("relaydeck_stats_hud".into())
+    egui::Area::new("ptfenhanced_stats_hud".into())
         .order(Order::Foreground)
         .fixed_pos(Pos2::new(14.0, 14.0))
         .interactable(false)
@@ -160,7 +160,7 @@ fn render_assistive_dock(
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
 
-    egui::Area::new("relaydeck_assistive_dock".into())
+    egui::Area::new("ptfenhanced_assistive_dock".into())
         .order(Order::Foreground)
         .fixed_pos(Pos2::new(x, y))
         .show(ctx, |ui| {
@@ -230,7 +230,7 @@ fn render_slide_over_sidebar(
         DockEdge::Right => egui::panel::Side::Right,
     };
 
-    egui::SidePanel::new(side, "relaydeck_stream_sidebar")
+    egui::SidePanel::new(side, "ptfenhanced_stream_sidebar")
         .exact_width(SIDEBAR_WIDTH)
         .resizable(false)
         .frame(

@@ -25,7 +25,7 @@ struct Slot {
 // SAFETY: `Slot` is owned exclusively by `EguiVkSurface` on the presenter render thread.
 unsafe impl Send for Slot {}
 
-/// Double-buffered Vulkan upload ring owned by `RelayDeckOverlay`.
+/// Double-buffered Vulkan upload ring owned by `PtfEnhancedOverlay`.
 pub struct EguiVkSurface {
     device: ash::Device,
     queue: vk::Queue,

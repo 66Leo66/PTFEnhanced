@@ -1,4 +1,4 @@
-//! `RelayDeckOverlay`: implements `pf_presenter::overlay::Overlay` using `custom/client-ui` + `custom/client-core`.
+//! `PtfEnhancedOverlay`: implements `pf_presenter::overlay::Overlay` using `custom/client-ui` + `custom/client-core`.
 
 use crate::raster::EguiRasterizer;
 use crate::vk_overlay::EguiVkSurface;
@@ -10,7 +10,7 @@ use pf_custom_client_core::{
     StatsHudMode, StreamPrefs,
 };
 use pf_custom_client_ui::{
-    apply_relaydeck_theme, fonts, render_ui, AppUiState, ConnectingModalState, PairingModalState,
+    apply_ptfenhanced_theme, fonts, render_ui, AppUiState, ConnectingModalState, PairingModalState,
     PlatformKind, UiAction,
 };
 use pf_presenter::overlay::{
@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-/// Resolved stream launch specification handed from `RelayDeckOverlay` to `run_browse`'s callback.
+/// Resolved stream launch specification handed from `PtfEnhancedOverlay` to `run_browse`'s callback.
 #[derive(Clone, Debug)]
 pub struct PendingLaunchSpec {
     pub host_name: String,
@@ -65,10 +65,10 @@ enum BgEvent {
     },
 }
 
-/// Shared launch mailbox between `RelayDeckOverlay` and `main.rs`'s `run_browse` callback.
+/// Shared launch mailbox between `PtfEnhancedOverlay` and `main.rs`'s `run_browse` callback.
 pub type LaunchMailbox = Arc<Mutex<Option<PendingLaunchSpec>>>;
 
-pub struct RelayDeckOverlay {
+pub struct PtfEnhancedOverlay {
     store: ClientStore,
     easytier: Arc<EasyTierManager>,
     orchestrator: Arc<FailoverOrchestrator>,
@@ -92,14 +92,14 @@ pub struct RelayDeckOverlay {
     needs_redraw: bool,
 }
 
-impl RelayDeckOverlay {
+impl PtfEnhancedOverlay {
     pub fn new(
         store: ClientStore,
         easytier: Arc<EasyTierManager>,
         launch_mailbox: LaunchMailbox,
     ) -> Self {
         let egui_ctx = egui::Context::default();
-        apply_relaydeck_theme(&egui_ctx);
+        apply_ptfenhanced_theme(&egui_ctx);
         fonts::install_fonts(&egui_ctx, None);
 
         let orchestrator = Arc::new(FailoverOrchestrator::new(easytier.clone()));
@@ -252,7 +252,7 @@ impl RelayDeckOverlay {
         let orch = self.orchestrator.clone();
         let tx = self.bg_tx.clone();
         std::thread::Builder::new()
-            .name("relaydeck-connect".into())
+            .name("ptfenhanced-connect".into())
             .spawn(move || {
                 // Probe reachability & auth via FailoverOrchestrator using LiveNativeDialer, then
                 // hand the winning endpoint + EasyTier lease cleanly to `pf-presenter`.
@@ -395,7 +395,7 @@ impl RelayDeckOverlay {
                     let orch = self.orchestrator.clone();
                     let tx = self.bg_tx.clone();
                     std::thread::Builder::new()
-                        .name("relaydeck-pair".into())
+                        .name("ptfenhanced-pair".into())
                         .spawn(move || {
                             match orch.pair_with_master_password(
                                 &mut host,
@@ -434,7 +434,7 @@ impl RelayDeckOverlay {
                 UiAction::PickTomlFile => {
                     let tx = self.bg_tx.clone();
                     std::thread::Builder::new()
-                        .name("relaydeck-toml-picker".into())
+                        .name("ptfenhanced-toml-picker".into())
                         .spawn(move || {
                             if let Some(path) = rfd::FileDialog::new()
                                 .add_filter("EasyTier TOML", &["toml"])
@@ -503,7 +503,7 @@ impl RelayDeckOverlay {
     }
 }
 
-impl Overlay for RelayDeckOverlay {
+impl Overlay for PtfEnhancedOverlay {
     fn init(&mut self, shared: &SharedDevice) -> Result<()> {
         self.vk_surface = Some(EguiVkSurface::new(shared)?);
         self.needs_redraw = true;

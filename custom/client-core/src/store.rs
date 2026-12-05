@@ -24,7 +24,7 @@ impl ClientStore {
                 if std::env::var_os("PUNKTFUNK_PORTABLE").is_some()
                     || parent.join("portable.marker").exists()
                 {
-                    return parent.join("relaydeck-data");
+                    return parent.join("ptfenhanced-data");
                 }
             }
         }

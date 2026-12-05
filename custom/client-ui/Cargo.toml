@@ -1,6 +1,6 @@
 [package]
 name = "pf-custom-client-ui"
-description = "Shared cross-platform egui UI: RelayDeck launcher, EasyTier TOML manager, AssistiveTouch dock, and icon+text slide-over sidebar"
+description = "Shared cross-platform egui UI: PTFEnhanced launcher, EasyTier TOML manager, AssistiveTouch dock, and icon+text slide-over sidebar"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

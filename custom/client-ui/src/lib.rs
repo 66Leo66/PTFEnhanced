@@ -17,7 +17,7 @@ pub use state::{
     ActiveTab, AppUiState, ConnectingModalState, PairingModalState, PlatformKind, SpecialKeyCombo,
     UiAction,
 };
-pub use theme::apply_relaydeck_theme;
+pub use theme::apply_ptfenhanced_theme;
 
 /// Render the active UI layer (launcher or in-stream overlay) and collect all raised [`UiAction`]s.
 pub fn render_ui(
@@ -81,7 +81,7 @@ mod tests {
     #[test]
     fn headless_egui_renders_every_launcher_screen_and_in_stream_sidebar_cleanly() {
         let ctx = egui::Context::default();
-        theme::apply_relaydeck_theme(&ctx);
+        theme::apply_ptfenhanced_theme(&ctx);
         fonts::install_fonts(&ctx, None);
 
         let data = sample_data();

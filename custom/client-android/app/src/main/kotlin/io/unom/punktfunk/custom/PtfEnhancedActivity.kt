@@ -28,7 +28,7 @@ import java.nio.ByteBuffer
  * 3. Native `ACTION_OPEN_DOCUMENT` `.toml` picker for EasyTier `no-tun` profiles.
  * 4. `InputMethodManager` soft keyboard bridge + Android 13+ sideload `AccessibilityService` onboarding.
  */
-class RelayDeckActivity : ComponentActivity(), SurfaceHolder.Callback {
+class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     private lateinit var videoSurface: SurfaceView
     private lateinit var overlayView: EguiOverlayView
@@ -50,7 +50,7 @@ class RelayDeckActivity : ComponentActivity(), SurfaceHolder.Callback {
 
         val root = FrameLayout(this)
         videoSurface = SurfaceView(this).apply {
-            holder.addCallback(this@RelayDeckActivity)
+            holder.addCallback(this@PtfEnhancedActivity)
         }
         overlayView = EguiOverlayView(this) { actionsJson ->
             handleUiActions(actionsJson)

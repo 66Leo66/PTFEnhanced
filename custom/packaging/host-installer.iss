@@ -17,16 +17,16 @@
 
 [Setup]
 AppId={{8D6B2A14-9F1E-4C4D-9B42-3C72D881C6E1}
-AppName=Punktfunk Custom Host
+AppName=PTFEnhanced Host
 AppVersion={#AppVersion}
 AppPublisher=PTFEnhanced
-DefaultDirName={autopf}\PunktfunkHost
-DefaultGroupName=Punktfunk Host
+DefaultDirName={autopf}\Punktfunk
+DefaultGroupName=PTFEnhanced Host
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 OutputDir=..\..\dist
-OutputBaseFilename=punktfunk-custom-host-{#AppVersion}-x64-setup
+OutputBaseFilename=ptfenhanced-host-{#AppVersion}-x64-setup
 Compression=lzma2/ultra64
 SolidCompression=yes
 MinVersion=10.0.22621

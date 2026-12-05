@@ -13,7 +13,7 @@
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
 
         <activity
-            android:name=".RelayDeckActivity"
+            android:name=".PtfEnhancedActivity"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|density|uiMode|locale"
             android:exported="true"
             android:launchMode="singleTask"

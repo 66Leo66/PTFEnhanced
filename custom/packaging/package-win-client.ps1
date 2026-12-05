@@ -10,22 +10,22 @@ $Features = if ($WithEasyTier) { "--features easytier-embed" } else { "" }
 
 Push-Location $RepoRoot
 try {
-    Write-Host "Building portable relaydeck-client.exe..."
+    Write-Host "Building portable ptfenhanced-client.exe..."
     if ($WithEasyTier) {
         cargo build --release -p pf-custom-client-win --features easytier-embed
     } else {
         cargo build --release -p pf-custom-client-win
     }
 
-    $StageDir = Join-Path $RepoRoot "dist\relaydeck-win-portable-$Version"
+    $StageDir = Join-Path $RepoRoot "dist\ptfenhanced-win-portable-$Version"
     if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
     New-Item -ItemType Directory -Path $StageDir | Out-Null
 
-    Copy-Item (Join-Path $RepoRoot "target\release\relaydeck-client.exe") $StageDir
+    Copy-Item (Join-Path $RepoRoot "target\release\ptfenhanced-client.exe") $StageDir
     # Marker enables portable config/identity storage beside the executable.
     New-Item -ItemType File -Path (Join-Path $StageDir "portable.marker") | Out-Null
 
-    $ZipPath = Join-Path $RepoRoot "dist\relaydeck-win-portable-$Version-x64.zip"
+    $ZipPath = Join-Path $RepoRoot "dist\ptfenhanced-win-portable-$Version-x64.zip"
     if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
     Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath
     Write-Host "Packaged portable client: $ZipPath"

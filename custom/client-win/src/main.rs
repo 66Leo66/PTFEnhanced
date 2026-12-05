@@ -8,7 +8,7 @@ mod overlay;
 mod raster;
 mod vk_overlay;
 
-use crate::overlay::{LaunchMailbox, RelayDeckOverlay};
+use crate::overlay::{LaunchMailbox, PtfEnhancedOverlay};
 use anyhow::Result;
 use pf_client_core::session::{Dial, Probes, SessionParams};
 use pf_client_core::settings::StatsVerbosity;
@@ -39,10 +39,10 @@ fn main() -> Result<()> {
     let easytier = Arc::new(EasyTierManager::embedded(keepalive));
     let launch_mailbox: LaunchMailbox = Arc::new(Mutex::new(None));
 
-    let overlay = RelayDeckOverlay::new(store, easytier.clone(), launch_mailbox.clone());
+    let overlay = PtfEnhancedOverlay::new(store, easytier.clone(), launch_mailbox.clone());
 
     let opts = SessionOpts {
-        window_title: "RelayDeck — Punktfunk Client".to_string(),
+        window_title: "PTFEnhanced".to_string(),
         fullscreen: args.iter().any(|a| a == "--fullscreen"),
         window_pos: None,
         stats_verbosity: StatsVerbosity::Off,

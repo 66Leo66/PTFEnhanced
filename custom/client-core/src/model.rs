@@ -358,7 +358,7 @@ fn default_sidebar_hotkey() -> String {
 fn default_device_name() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "RelayDeck-Client".to_string())
+        .unwrap_or_else(|_| "PTFEnhanced-Client".to_string())
 }
 
 impl Default for AppSettings {
