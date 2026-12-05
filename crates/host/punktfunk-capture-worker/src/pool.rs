@@ -63,21 +63,28 @@ pub struct Pool {
 }
 
 impl Pool {
-    /// Build the targets for `kind` at `size` on the capture's device, converting at
-    /// `full_range`.
+    /// Build the targets for `kind` at `framing.encode` (or `size`) on the capture's device,
+    /// converting at `full_range` with optional GPU pre-encode DRS downscaling via `ReframePass`.
     pub fn build(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         kind: InputKind,
         size: (u32, u32),
+        framing: Option<&pf_driver_proto::encode::Framing>,
         full_range: bool,
     ) -> Result<Self, Fail> {
-        let targets = Targets::new(kind, device, context, size, SLOTS, full_range)?;
+        let mut targets = Targets::new(kind, device, context, size, SLOTS, full_range)?;
+        let want_size = if let Some(f) = framing {
+            targets = targets.framed(f)?;
+            f.source
+        } else {
+            size
+        };
         // SAFETY: plain unnamed auto-reset event creation; the result is checked.
         let event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
             .map_err(|_| (-2, "event"))?;
         Ok(Self {
-            want: (size.0, size.1, source_format(kind)),
+            want: (want_size.0, want_size.1, source_format(kind)),
             state: Mutex::new(State {
                 targets,
                 free: (0..SLOTS).collect(),

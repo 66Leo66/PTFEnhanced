@@ -409,11 +409,14 @@ fn take_env_credentials() {
             .filter(|v| !v.is_empty())
     };
     mgmt_token::adopt_env_tokens(read("PUNKTFUNK_MGMT_TOKEN"), read("PUNKTFUNK_PLUGIN_TOKEN"));
+    native_pairing::master_password::adopt_env_password(read("PUNKTFUNK_MASTER_PASSWORD"));
     for key in mgmt_token::CREDENTIAL_ENV_VARS {
         // SAFETY: the first statement of `real_main`, so this process is still single-threaded and
         // nothing can read the environment concurrently.
         unsafe { std::env::remove_var(key) };
     }
+    // SAFETY: still single-threaded at process start, matching the loop above.
+    unsafe { std::env::remove_var("PUNKTFUNK_MASTER_PASSWORD") };
 }
 
 // Package/service/driver CLI: skip the banner and the Windows GPU-pref hook (its DPI
@@ -434,6 +437,8 @@ fn is_management_cli(args: &[String]) -> bool {
         | Some("openapi")
         | Some("library")
         | Some("detect-conflicts")
+        | Some("set-master-password")
+        | Some("revoke-all-credentials")
         // The per-app audio pin, run as the console user by the capture thread.
         | Some("voice-route")
         // Prints the monitor list itself; skip host startup.
@@ -566,6 +571,8 @@ fn real_main() -> Result<()> {
         #[cfg(target_os = "linux")]
         Some("play") => play::main(),
         Some("settings") => settings_cli(&args[1..]),
+        Some("set-master-password") => set_master_password_cli(&args[1..]),
+        Some("revoke-all-credentials") => revoke_all_credentials_cli(),
         Some("plugins") => plugins::main(&args[1..], library::delete_provider),
         Some("openapi") => {
             print!("{}", mgmt::openapi_json());
@@ -661,6 +668,100 @@ fn settings_cli(args: &[String]) -> Result<()> {
         tray_autostart::apply();
     }
     println!("{id}={value} → {}", pf_host_config::store_path().display());
+    Ok(())
+}
+
+/// Configure or disable the host master password offline without running the web console.
+fn set_master_password_cli(args: &[String]) -> Result<()> {
+    let store = native_pairing::master_password::MasterPasswordStore::open_default();
+    let mut password: Option<String> = None;
+    let mut from_stdin = false;
+    let mut max_ttl_secs: Option<u64> = None;
+    let mut max_ttl_set = false;
+    let mut web_pin: Option<bool> = None;
+    let mut disable = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--password" => {
+                i += 1;
+                password = Some(args.get(i).context("missing value for --password")?.clone());
+            }
+            "--stdin" => from_stdin = true,
+            "--max-ttl-secs" => {
+                i += 1;
+                let v: u64 = args
+                    .get(i)
+                    .context("missing value for --max-ttl-secs")?
+                    .parse()
+                    .context("parse --max-ttl-secs")?;
+                max_ttl_secs = (v > 0).then_some(v);
+                max_ttl_set = true;
+            }
+            "--web-pin" => {
+                i += 1;
+                let v = args.get(i).context("missing value for --web-pin")?;
+                web_pin = Some(matches!(
+                    v.to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "yes"
+                ));
+            }
+            "--disable" => disable = true,
+            "-h" | "--help" => {
+                println!(
+                    "usage: punktfunk-host set-master-password [--password <PWD> | --stdin] \
+                     [--max-ttl-secs <N>] [--web-pin <on|off>] [--disable]"
+                );
+                return Ok(());
+            }
+            other => bail!("unknown flag '{other}' (try --help)"),
+        }
+        i += 1;
+    }
+
+    if disable {
+        let st = store.clear()?;
+        println!(
+            "master password disabled (web_pin_pairing_enabled={})",
+            st.web_pin_pairing_enabled
+        );
+        return Ok(());
+    }
+
+    if from_stdin {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        password = Some(buf.trim_end_matches(&['\r', '\n'][..]).to_string());
+    }
+
+    let status = if let Some(pwd) = password {
+        store.set_password(&pwd, true, max_ttl_secs, web_pin)?
+    } else if max_ttl_set || web_pin.is_some() {
+        store.update_policy(
+            None,
+            max_ttl_set.then_some(max_ttl_secs),
+            web_pin,
+        )?
+    } else {
+        bail!("provide --password <PWD>, --stdin, policy flags, or --disable");
+    };
+    println!(
+        "master password updated: enabled={} configured={} max_ttl={:?} web_pin={}",
+        status.enabled,
+        status.configured,
+        status.max_credential_ttl_secs,
+        status.web_pin_pairing_enabled
+    );
+    Ok(())
+}
+
+/// Revoke every paired native client credential stored on this host.
+fn revoke_all_credentials_cli() -> Result<()> {
+    let np = native_pairing::NativePairing::load_with(None, None, false)?;
+    let removed = np.remove_all()?;
+    println!("revoked {} paired credential(s)", removed.len());
     Ok(())
 }
 

@@ -6380,6 +6380,148 @@
         "x-scope": "box"
       }
     },
+    "/api/v1/native/master-password": {
+      "get": {
+        "tags": [
+          "native"
+        ],
+        "summary": "Get master-password pairing status",
+        "operationId": "getMasterPasswordStatus",
+        "responses": {
+          "200": {
+            "description": "Master-password pairing policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MasterPasswordStatusResp"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Native host not enabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "x-scope": "box"
+      },
+      "put": {
+        "tags": [
+          "native"
+        ],
+        "summary": "Configure or rotate the host master password and TTL policy",
+        "operationId": "setMasterPassword",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetMasterPasswordReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Master-password pairing updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MasterPasswordStatusResp"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid master password or policy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Native host not enabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "x-scope": "box"
+      },
+      "delete": {
+        "tags": [
+          "native"
+        ],
+        "summary": "Disable master-password pairing and wipe stored verifier",
+        "operationId": "clearMasterPassword",
+        "responses": {
+          "200": {
+            "description": "Master-password pairing disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MasterPasswordStatusResp"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Native host not enabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "x-scope": "box"
+      }
+    },
     "/api/v1/native/pair": {
       "get": {
         "tags": [
@@ -17332,6 +17474,34 @@
           }
         }
       },
+      "MasterPasswordStatusResp": {
+        "type": "object",
+        "description": "Host master-password pairing policy and status (never includes secret hashes).",
+        "required": [
+          "enabled",
+          "configured",
+          "web_pin_pairing_enabled"
+        ],
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "max_credential_ttl_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "web_pin_pairing_enabled": {
+            "type": "boolean"
+          }
+        }
+      },
       "Matching": {
         "type": "string",
         "description": "How a source finds its games. A new source lands after the last one of its kind, exact first.",
@@ -20665,6 +20835,43 @@
             "type": "string",
             "description": "`auto` (Windows: env pin, else max dedicated VRAM; Linux: NVIDIA when present, else the\nencode render node) or `manual`.",
             "example": "manual"
+          }
+        }
+      },
+      "SetMasterPasswordReq": {
+        "type": "object",
+        "description": "Request body to configure, rotate, or update policy for master-password pairing.",
+        "properties": {
+          "clear_max_ttl": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "master_password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "New master password (omit when only changing policy toggles)."
+          },
+          "max_credential_ttl_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Maximum credential TTL in seconds; `0` or omitted with `clear_max_ttl` permits no-expire.",
+            "minimum": 0
+          },
+          "web_pin_pairing_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         }
       },

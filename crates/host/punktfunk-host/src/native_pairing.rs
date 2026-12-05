@@ -26,6 +26,7 @@ use tokio::sync::watch;
 
 mod approval;
 mod arming;
+pub mod master_password;
 mod sanitize;
 mod store;
 
@@ -122,6 +123,7 @@ pub const RECONNECT_GRACE: Duration = Duration::from_millis(60);
 pub struct NativePairing {
     arm: arming::ArmState,
     store: store::TrustStore,
+    master: master_password::MasterPasswordStore,
     approval: approval::ApprovalQueue,
     /// Fingerprint (lowercased) → live-session channel. Senders stay after unpair so a
     /// late subscriber cannot race a close; a re-pair publishes on the same channel.
@@ -160,8 +162,18 @@ impl NativePairing {
         fixed_pin: Option<String>,
         arm_at_start: bool,
     ) -> Result<NativePairing> {
+        let master_path = store_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|dir| dir.join("master-password.json"))
+            .unwrap_or_else(master_password::MasterPasswordStore::default_path);
         let store = store::TrustStore::open(store_path)?;
-        let np = NativePairing::with_store(store, fixed_pin, arm_at_start);
+        let np = NativePairing::with_store_and_master(
+            store,
+            master_password::MasterPasswordStore::open(master_path),
+            fixed_pin,
+            arm_at_start,
+        );
         // A host with no seats answers `Some(false)`, and a seat host's read-only store never
         // sweeps. The door, and a Windows host with seats on, ask the seat hosts for 10 s at most.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -169,8 +181,30 @@ impl NativePairing {
         Ok(np)
     }
 
+    #[cfg(test)]
     fn with_store(
         store: store::TrustStore,
+        fixed_pin: Option<String>,
+        arm_at_start: bool,
+    ) -> NativePairing {
+        let dir = std::env::temp_dir().join(format!(
+            "pf-np-master-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        Self::with_store_and_master(
+            store,
+            master_password::MasterPasswordStore::open(dir.join("master-password.json")),
+            fixed_pin,
+            arm_at_start,
+        )
+    }
+
+    fn with_store_and_master(
+        store: store::TrustStore,
+        master: master_password::MasterPasswordStore,
         fixed_pin: Option<String>,
         arm_at_start: bool,
     ) -> NativePairing {
@@ -178,6 +212,7 @@ impl NativePairing {
         NativePairing {
             arm: arming::ArmState::new(arm_at_start && !refused, fixed_pin),
             store,
+            master,
             approval: approval::ApprovalQueue::new(),
             access_watch: Mutex::new(HashMap::new()),
             live: Mutex::new(Live {
@@ -186,6 +221,18 @@ impl NativePairing {
             }),
             kept_at_start: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Access the host's master-password verifier store and rate limiter.
+    pub fn master_password(&self) -> &master_password::MasterPasswordStore {
+        &self.master
+    }
+
+    /// True if `fp_hex` exists in the trust store and its credential has expired at `now_unix`.
+    pub fn is_expired(&self, fp_hex: &str, now_unix: i64) -> bool {
+        self.store
+            .get(fp_hex)
+            .is_some_and(|c| c.expires_unix.is_some_and(|t| now_unix >= t))
     }
 
     /// A host that is starting has no live sessions of its own, so a "this session" grant has

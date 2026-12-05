@@ -30,6 +30,8 @@ impl ControlTask {
             self.on_clip_control(ctl).await
         } else if let Ok(offer) = decode::<ClipOffer>(ty, &body) {
             self.on_clip_offer(offer)
+        } else if let Ok(policy) = decode::<punktfunk_core::quic::StreamPolicy>(ty, &body) {
+            self.on_stream_policy(policy).await
         } else if punktfunk_core::quic::v2::dgram::RetiredFeedback::reads(ty) {
             self.on_retired_feedback(ty, &body)
         } else {
@@ -174,6 +176,66 @@ impl ControlTask {
         self.send(&ack).await?;
         self.task.ends.bitrate_tx.send(want)?;
         Ok(())
+    }
+
+    /// Apply live client bandwidth mode, target FPS, and pre-encode DRS scale policy without
+    /// altering virtual display topology.
+    pub(super) async fn on_stream_policy(
+        &mut self,
+        policy: punktfunk_core::quic::StreamPolicy,
+    ) -> Step {
+        use punktfunk_core::abr::drs::{BandwidthMode, DrsMode, DrsScale};
+        use punktfunk_core::quic::BANDWIDTH_MODE_FIXED;
+
+        let drs_mode = match policy.scale_pct {
+            0 => DrsMode::Auto,
+            pct => DrsScale::from_percent(pct)
+                .map(DrsMode::Manual)
+                .unwrap_or(DrsMode::Auto),
+        };
+        let bw_mode = if policy.bandwidth_mode == BANDWIDTH_MODE_FIXED && policy.target_kbps > 0 {
+            BandwidthMode::Fixed(policy.target_kbps)
+        } else {
+            BandwidthMode::Auto
+        };
+        let max_fps = (policy.max_fps > 0).then_some(policy.max_fps);
+        if self.drs.apply_policy(drs_mode, bw_mode, max_fps) {
+            let st = self.drs.current();
+            self.apply_drs_state(st);
+        }
+        if let BandwidthMode::Fixed(kbps) = bw_mode {
+            self.on_set_bitrate(SetBitrate { bitrate_kbps: kbps }).await?;
+        }
+        Ok(())
+    }
+
+    /// Push a DRS resolution/FPS transition into the live encoder without touching `pf-vdisplay`.
+    pub(super) fn apply_drs_state(&mut self, st: punktfunk_core::abr::drs::DrsState) {
+        let mode = self.held.mode();
+        let fps_cap = if st.fps_cap >= mode.refresh_hz {
+            0
+        } else {
+            st.fps_cap
+        };
+        self.task.shared.fps_cap.store(fps_cap, Ordering::Relaxed);
+
+        let want_view = if st.scale == punktfunk_core::abr::drs::DrsScale::Full {
+            (mode.width, mode.height)
+        } else {
+            st.encode_size
+        };
+        let next = self.held.ask(mode, Some(want_view), self.task.codec);
+        if next != self.held {
+            tracing::info!(
+                scale_pct = st.scale.percent(),
+                encode_w = want_view.0,
+                encode_h = want_view.1,
+                fps_cap,
+                "applying pre-encode DRS state (display topology unchanged)"
+            );
+            self.held = next;
+            let _ = self.task.ends.reconfig_tx.send(next);
+        }
     }
 
     /// The grow gate: the packetizer may exceed the old size only after this ack. A full queue

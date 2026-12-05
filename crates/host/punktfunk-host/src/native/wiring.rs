@@ -81,6 +81,8 @@ pub(crate) struct SessionShared {
     pub(crate) cadence_degraded: Arc<AtomicBool>,
     /// Behind-cadence score for the climb-refusal log (the flag alone has no evidence).
     pub(crate) cadence_behind_score: Arc<AtomicU32>,
+    /// Live encoder FPS pacing cap (`0` = native refresh); never alters virtual display Hz.
+    pub(crate) fps_cap: Arc<AtomicU32>,
     /// Client-received packet count, `u32::MAX` until the first feedback window. Tells a clean
     /// link from a dead one: `loss_ppm = 0` means both.
     pub(crate) client_packets_received: Arc<AtomicU32>,
@@ -293,6 +295,7 @@ impl SessionWiring {
                 encoder_ceiling: Arc::new(std::sync::Mutex::new(EncoderCeiling::new())),
                 cadence_degraded: Arc::new(AtomicBool::new(false)),
                 cadence_behind_score: Arc::new(AtomicU32::new(0)),
+                fps_cap: Arc::new(AtomicU32::new(0)),
                 client_packets_received: Arc::new(AtomicU32::new(u32::MAX)),
                 fec_target,
                 fec_requested,

@@ -61,6 +61,7 @@ pub(super) struct Shared {
     pub(super) encoder_ceiling: Arc<std::sync::Mutex<EncoderCeiling>>,
     pub(super) cadence_degraded: Arc<AtomicBool>,
     pub(super) cadence_behind_score: Arc<AtomicU32>,
+    pub(super) fps_cap: Arc<AtomicU32>,
     pub(super) client_packets_received: Arc<AtomicU32>,
     pub(super) cursor_client_draws: Arc<AtomicBool>,
     /// [`crate::native::wiring::SessionShared::tenure`].

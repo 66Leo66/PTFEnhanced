@@ -518,6 +518,11 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
         .routes(routes!(native::get_native_pairing))
         .routes(routes!(native::arm_native_pairing))
         .routes(routes!(native::disarm_native_pairing))
+        .routes(routes!(
+            native::get_master_password,
+            native::set_master_password,
+            native::clear_master_password
+        ))
         // Same-path pair as `/clients` — one `routes!` for both methods.
         .routes(routes!(
             native::list_native_clients,

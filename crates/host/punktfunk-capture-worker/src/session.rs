@@ -111,7 +111,9 @@ fn run(stop: RawHandle, ctx: ThreadCtx) {
         return fail(wire::SET_ENCODE_POOL, (-4, "fmt"));
     }
     let size = (spec.width, spec.height);
-    if source.size() != size {
+    let framing = session.request.framing();
+    let expected_source = framing.as_ref().map_or(size, |f| f.source);
+    if source.size() != expected_source {
         return fail(wire::SET_ENCODE_POOL, (-4, "size"));
     }
     let pool = match Pool::build(
@@ -119,6 +121,7 @@ fn run(stop: RawHandle, ctx: ThreadCtx) {
         &source.context,
         spec.kind,
         size,
+        framing.as_ref(),
         spec.full_range,
     ) {
         Ok(p) => Arc::new(p),
@@ -130,6 +133,7 @@ fn run(stop: RawHandle, ctx: ThreadCtx) {
         height = spec.height,
         kind = ?spec.kind,
         fps = spec.fps,
+        scaled = framing.as_ref().is_some_and(|f| f.scales()),
         "encoder open"
     );
     // A slot the encoder holds stays out of the arrival handler's reach until its access unit
@@ -141,6 +145,7 @@ fn run(stop: RawHandle, ctx: ThreadCtx) {
         reply.backend_opened,
     );
     section.store_u32(offset_of!(AuHeader, encoder_state), au::ENCODER_OPEN);
+    section.store_u32(offset_of!(AuHeader, frames_input), 1);
     let opened_kbps = reply.applied_bitrate_kbps;
     section.store_u32(offset_of!(AuHeader, applied_bitrate_kbps), opened_kbps);
     // From here the capture fills the pool, starting with the picture it already holds.

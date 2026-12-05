@@ -646,6 +646,7 @@ pub(super) mod tests {
                 encoder_ceiling: Arc::new(Mutex::new(ceiling)),
                 cadence_degraded: Default::default(),
                 cadence_behind_score: Default::default(),
+                fps_cap: Default::default(),
                 client_packets_received: Default::default(),
                 cursor_client_draws: Default::default(),
                 tenure: Arc::new(crate::native::geometry::TenureCell::new(&own)),

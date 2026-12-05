@@ -183,6 +183,20 @@ impl ReframePass {
         }
     }
 
+    /// Build a GPU pre-encode DRS downscale pass from full `source` dimensions at `scale_pct`
+    /// (`50`, `75`, or `100`), even-aligned for hardware encoders without touching `pf-vdisplay`.
+    pub fn for_drs(
+        dev: &ID3D11Device,
+        source: (u32, u32),
+        scale_pct: u8,
+        fp16: bool,
+    ) -> Result<Self> {
+        let pct = u32::from(scale_pct.clamp(50, 100));
+        let out_w = ((source.0.saturating_mul(pct)) / 100 & !1).max(320);
+        let out_h = ((source.1.saturating_mul(pct)) / 100 & !1).max(180);
+        Self::new(dev, [0, 0, source.0, source.1], (out_w, out_h), fp16)
+    }
+
     /// Both draws: `src`, a source picture that holds the crop, into `dst`, an `out`-sized
     /// target in the source's format.
     pub fn scale(

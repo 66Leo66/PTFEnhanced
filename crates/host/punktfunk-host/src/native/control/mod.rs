@@ -445,6 +445,8 @@ struct ControlTask {
     last_window: u32,
     last_ask: u32,
     retired: punktfunk_core::quic::v2::dgram::RetiredFeedback,
+    /// Downstream DRS + FPS step-down controller driven by existing ABR feedback.
+    drs: punktfunk_core::abr::drs::DrsController,
 }
 
 impl Task {
@@ -549,6 +551,19 @@ impl ControlTask {
             });
         let mut link_tick = tokio::time::interval(std::time::Duration::from_secs(60));
         link_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let native_mode = task.terms.intent.mode();
+        let mut drs = punktfunk_core::abr::drs::DrsController::new(
+            native_mode.width,
+            native_mode.height,
+            native_mode.refresh_hz,
+        );
+        if !task.terms.bitrate_auto() {
+            drs.apply_policy(
+                punktfunk_core::abr::drs::DrsMode::Auto,
+                punktfunk_core::abr::drs::BandwidthMode::Fixed(task.terms.hello.bitrate_kbps),
+                None,
+            );
+        }
         ControlTask {
             closed: Closed::default(),
             denied: crate::session_status::GrantDrops::new(task.plane),
@@ -571,6 +586,7 @@ impl ControlTask {
             last_window: 0,
             last_ask: 0,
             retired: Default::default(),
+            drs,
             task,
         }
     }
@@ -695,6 +711,20 @@ impl ControlTask {
         // No-op when FEC is pinned (`PUNKTFUNK_FEC_PCT`).
         if self.task.adaptive_fec {
             self.adapt_fec(fb, unrecovered_run);
+        }
+        // Drive downstream DRS + FPS step-down from existing ABR feedback without modifying
+        // virtual display resolution/refresh.
+        if self.task.codec != crate::encode::Codec::PyroWave {
+            let sample = punktfunk_core::abr::drs::DrsSample {
+                target_kbps: self.task.shared.live_bitrate.load(Ordering::Relaxed),
+                loss_ppm: lost_ppm,
+                rtt_ms: 0,
+                congested: unrecovered_run > 0
+                    || self.task.shared.cadence_degraded.load(Ordering::Relaxed),
+            };
+            if let Some(next_drs) = self.drs.on_abr_window(sample) {
+                self.apply_drs_state(next_drs);
+            }
         }
         // Unconditional: stall diagnosis needs `loss_ppm = 0` even when FEC is pinned or
         // adaptive FEC is off. Saturate into the u32 bridge; the value only matters near zero.

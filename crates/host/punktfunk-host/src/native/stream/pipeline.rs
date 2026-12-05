@@ -584,12 +584,11 @@ pub(super) fn open_session_encoder_with(
     let plan = &plan.captured_by(capturer);
     let captured = (frame.width, frame.height);
     if plan.capture.encodes_remotely() {
-        // Only the display driver frames on the far side, and only a view: a mirrored head and a
-        // capture worker's joiner encode at their own size.
-        let driver = plan.capture == crate::session_plan::CaptureBackend::IddPush;
+        // Both IddPush and the WGC capture worker run GPU pre-encode framing (`ReframePass`)
+        // on the far side when not mirroring.
         return crate::session_plan::open_encoder_fitted(
             captured,
-            framing.filter(|_| driver && !plan.mirrored),
+            framing.filter(|_| !plan.mirrored),
             |framing| {
                 crate::windows::idd::open_driver_encoder(
                     plan,

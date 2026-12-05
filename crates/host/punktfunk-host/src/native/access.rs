@@ -73,16 +73,22 @@ pub(super) async fn access_lifecycle(
         let now = crate::clock::unix_secs();
         if let Some(d) = deadline {
             if now >= d {
-                // Wall clock at fire: `d − now` is recomputed each lap, so an NTP step moves it.
+                // Credential expiration applies only to new connections / reconnect handshakes;
+                // never forcefully terminate an active streaming session mid-stream.
                 tracing::info!(
                     device = %device.name,
                     fingerprint = %device.fingerprint,
-                    "temporary access expired — closing this device's session"
+                    "credential expired during active session — continuing until disconnect"
                 );
-                crate::events::emit(crate::events::EventKind::AccessExpired { device });
-                life.end(operator);
-                close_rejected(&conn, punktfunk_core::reject::RejectReason::AccessExpired).await;
-                return;
+                crate::events::emit(crate::events::EventKind::AccessExpired {
+                    device: device.clone(),
+                });
+                let _ = access_tx.send(AccessUpdate {
+                    grants: controls.grants.load(Ordering::Relaxed),
+                    remaining_secs: 1,
+                });
+                deadline = None;
+                continue;
             }
             let remaining = d - now;
             for (i, w) in ACCESS_WARN_SECS.iter().enumerate() {

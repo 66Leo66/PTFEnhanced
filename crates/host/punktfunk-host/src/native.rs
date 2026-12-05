@@ -1076,6 +1076,18 @@ async fn serve_session(
         let wire = pairing::PairWire::V2 { send, recv };
         return serve_pairing(&conn, wire, req, host_fp, np, pairing_clocks).await;
     }
+    if let Ok(init) = v2msg::decode::<punktfunk_core::quic::MasterPairInit>(ty, &body) {
+        let Some(client_fp) = conn.peer_fingerprint() else {
+            close_rejected(
+                &conn,
+                punktfunk_core::reject::RejectReason::IdentityRequired,
+            )
+            .await;
+            anyhow::bail!("master-password pairing requires a client certificate");
+        };
+        pairing::master_pair_ceremony(&conn, send, recv, init, &client_fp, host_fp, np).await?;
+        return Ok(Served::Session);
+    }
     let first = v2msg::decode::<ClientHello>(ty, &body)
         .map_err(|e| anyhow!("ClientHello decode: {e:?}"))?;
 
@@ -1093,17 +1105,13 @@ async fn serve_session(
     if opts.require_pairing {
         let gate_hello = &first.hello;
         let fp = conn.peer_fingerprint();
-        // `effective`, not `is_paired`: an expired record is listed but not authorized, so it
-        // knocks like an unpaired device and re-approval is the re-grant.
+        let now_unix = crate::clock::unix_secs();
         let authorized = fp
             .as_ref()
-            .map(|fp| {
-                np.effective(&hex::encode(fp), crate::clock::unix_secs())
-                    .is_some()
-            })
+            .map(|fp| np.effective(&hex::encode(fp), now_unix).is_some())
             .unwrap_or(false);
         if !authorized {
-            // Anonymous: no identity to approve. PIN ceremony is the way in.
+            // Anonymous: no identity to approve. PIN or master-password ceremony is the way in.
             let Some(fp) = fp else {
                 close_rejected(
                     &conn,
@@ -1112,10 +1120,25 @@ async fn serve_session(
                 .await;
                 anyhow::bail!(
                     "unpaired anonymous client rejected (this host requires pairing — present a \
-                     client identity and approve it in the console, or run the PIN ceremony)"
+                     client identity and approve it in the console, or run pairing)"
                 );
             };
             let fp_hex = hex::encode(fp);
+            let fail_fast = first
+                .features
+                .has(punktfunk_core::quic::v2::registry::FEATURE_FAIL_FAST_AUTH);
+            let master_on = np.master_password().master_password_enabled();
+            let web_pin_on = np.master_password().web_pin_pairing_enabled();
+            if np.is_expired(&fp_hex, now_unix) && (fail_fast || master_on) {
+                drop(permit);
+                close_rejected(&conn, punktfunk_core::reject::RejectReason::AccessExpired).await;
+                anyhow::bail!("client credential expired ({fp_hex})");
+            }
+            if fail_fast || (master_on && !web_pin_on) {
+                drop(permit);
+                close_rejected(&conn, punktfunk_core::reject::RejectReason::Unpaired).await;
+                anyhow::bail!("unpaired client rejected in fail-fast mode ({fp_hex})");
+            }
             // Sanitize the wire name before log/console (escapes / bidi). Empty → fingerprint label.
             let label = crate::native_pairing::sanitize_device_name(
                 gate_hello.name.as_deref().unwrap_or(""),
@@ -1184,6 +1207,10 @@ where
     R: tokio::io::AsyncRead + Unpin,
 {
     let peer = conn.remote_address();
+    if !np.master_password().web_pin_pairing_enabled() {
+        close_rejected(conn, punktfunk_core::reject::RejectReason::PairingNotArmed).await;
+        anyhow::bail!("web PIN pairing is disabled on this host");
+    }
     // Fingerprint-bound PIN window: only this device may consume (or burn) it.
     let Some(client_fp) = conn.peer_fingerprint() else {
         close_rejected(conn, punktfunk_core::reject::RejectReason::IdentityRequired).await;

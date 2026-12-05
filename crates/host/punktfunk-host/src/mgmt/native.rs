@@ -381,6 +381,129 @@ pub(crate) async fn disarm_native_pairing(State(st): State<Arc<MgmtState>>) -> R
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// Host master-password pairing policy and status (never includes secret hashes).
+#[derive(Serialize, utoipa::ToSchema)]
+pub(crate) struct MasterPasswordStatusResp {
+    pub enabled: bool,
+    pub configured: bool,
+    pub max_credential_ttl_secs: Option<u64>,
+    pub web_pin_pairing_enabled: bool,
+}
+
+/// Request body to configure, rotate, or update policy for master-password pairing.
+#[derive(Deserialize, utoipa::ToSchema)]
+pub(crate) struct SetMasterPasswordReq {
+    /// New master password (omit when only changing policy toggles).
+    #[serde(default)]
+    pub master_password: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Maximum credential TTL in seconds; `0` or omitted with `clear_max_ttl` permits no-expire.
+    #[serde(default)]
+    pub max_credential_ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub clear_max_ttl: bool,
+    #[serde(default)]
+    pub web_pin_pairing_enabled: Option<bool>,
+}
+
+fn master_password_resp(
+    s: crate::native_pairing::master_password::MasterPasswordStatus,
+) -> MasterPasswordStatusResp {
+    MasterPasswordStatusResp {
+        enabled: s.enabled,
+        configured: s.configured,
+        max_credential_ttl_secs: s.max_credential_ttl_secs,
+        web_pin_pairing_enabled: s.web_pin_pairing_enabled,
+    }
+}
+
+/// Get master-password pairing status
+#[utoipa::path(
+    get,
+    path = "/native/master-password",
+    tag = "native",
+    operation_id = "getMasterPasswordStatus",
+    responses(
+        (status = OK, description = "Master-password pairing policy", body = MasterPasswordStatusResp),
+        (status = SERVICE_UNAVAILABLE, description = "Native host not enabled", body = ApiError),
+        (status = UNAUTHORIZED, description = "Missing or invalid bearer token", body = ApiError),
+    )
+)]
+pub(crate) async fn get_master_password(State(st): State<Arc<MgmtState>>) -> Response {
+    let Some(np) = &st.native else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "native host not enabled");
+    };
+    Json(master_password_resp(np.master_password().status())).into_response()
+}
+
+/// Configure or rotate the host master password and TTL policy
+#[utoipa::path(
+    put,
+    path = "/native/master-password",
+    tag = "native",
+    operation_id = "setMasterPassword",
+    request_body = SetMasterPasswordReq,
+    responses(
+        (status = OK, description = "Master-password pairing updated", body = MasterPasswordStatusResp),
+        (status = BAD_REQUEST, description = "Invalid master password or policy", body = ApiError),
+        (status = SERVICE_UNAVAILABLE, description = "Native host not enabled", body = ApiError),
+        (status = UNAUTHORIZED, description = "Missing or invalid bearer token", body = ApiError),
+    )
+)]
+pub(crate) async fn set_master_password(
+    State(st): State<Arc<MgmtState>>,
+    ApiJson(req): ApiJson<SetMasterPasswordReq>,
+) -> Response {
+    let Some(np) = &st.native else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "native host not enabled");
+    };
+    let ttl_patch = if req.clear_max_ttl {
+        Some(None)
+    } else {
+        req.max_credential_ttl_secs
+            .map(|s| (s > 0).then_some(s))
+    };
+    let res = if let Some(pwd) = req.master_password.filter(|s| !s.is_empty()) {
+        let enabled = req.enabled.unwrap_or(true);
+        let max_ttl = match ttl_patch {
+            Some(v) => v,
+            None => np.master_password().status().max_credential_ttl_secs,
+        };
+        np.master_password()
+            .set_password(&pwd, enabled, max_ttl, req.web_pin_pairing_enabled)
+    } else {
+        np.master_password()
+            .update_policy(req.enabled, ttl_patch, req.web_pin_pairing_enabled)
+    };
+    match res {
+        Ok(status) => Json(master_password_resp(status)).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+/// Disable master-password pairing and wipe stored verifier
+#[utoipa::path(
+    delete,
+    path = "/native/master-password",
+    tag = "native",
+    operation_id = "clearMasterPassword",
+    responses(
+        (status = OK, description = "Master-password pairing disabled", body = MasterPasswordStatusResp),
+        (status = SERVICE_UNAVAILABLE, description = "Native host not enabled", body = ApiError),
+        (status = UNAUTHORIZED, description = "Missing or invalid bearer token", body = ApiError),
+    )
+)]
+pub(crate) async fn clear_master_password(State(st): State<Arc<MgmtState>>) -> Response {
+    let Some(np) = &st.native else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "native host not enabled");
+    };
+    match np.master_password().clear() {
+        Ok(status) => Json(master_password_resp(status)).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    }
+}
+
 /// List native paired clients
 #[utoipa::path(
     get,

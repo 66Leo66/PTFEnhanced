@@ -939,6 +939,15 @@ impl StreamState {
     ) -> Result<Flow> {
         use crate::send_pacing::Waited;
         let owed = self.au_owed();
+        let base_interval = self.live.geometry.interval();
+        let fps_cap = self.shared.fps_cap.load(Ordering::Relaxed);
+        let interval = if fps_cap > 0 {
+            base_interval.max(std::time::Duration::from_nanos(
+                1_000_000_000 / u64::from(fps_cap),
+            ))
+        } else {
+            base_interval
+        };
         let mut waited = crate::send_pacing::wait_tick_or_au(
             &mut *self.live.capturer,
             &mut *self.live.enc,
@@ -946,7 +955,7 @@ impl StreamState {
             &mut self.pace,
             &mut self.next,
             (!repeat).then_some(t_cap),
-            self.live.geometry.interval(),
+            interval,
             self.src_period_ns,
             owed,
         );

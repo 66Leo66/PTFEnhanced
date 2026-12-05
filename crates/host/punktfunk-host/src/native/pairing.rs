@@ -166,6 +166,147 @@ fn consume_window(np: &NativePairing, pin: &str) -> Result<Option<crate::native_
         .context("the pairing window lapsed while the ceremony was running")
 }
 
+/// Master-password SPAKE2 ceremony on `punktfunk/2`: sends Argon2id parameters and host SPAKE2
+/// share, verifies client proof, enforces exponential-backoff lockout, clamps TTL to host policy,
+/// and persists trust in `NativePairing`.
+pub(crate) async fn master_pair_ceremony<W>(
+    conn: &super::link::SessionLink,
+    mut send: W,
+    mut recv: super::link::CtlReader,
+    init: punktfunk_core::quic::MasterPairInit,
+    client_fp: &[u8; 32],
+    host_fp: &[u8; 32],
+    np: &NativePairing,
+) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use punktfunk_core::quic::v2::{io as v2io, msg as v2msg};
+    use punktfunk_core::quic::{
+        compute_effective_expiry, pake, MasterPairParams, MasterPairProof, MasterPairResult,
+        GRANT_PRESET_FULL,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    let peer_ip = conn.remote_address().ip();
+    let client_fp_hex = hex::encode(client_fp);
+    let name = sanitize_device_name(&init.name, &client_fp_hex);
+
+    if let Err(retry_after) = np.master_password().limiter().check(peer_ip, &client_fp_hex) {
+        tracing::warn!(
+            name = %name,
+            client = %client_fp_hex,
+            peer = %peer_ip,
+            retry_after,
+            "master-password pairing locked out"
+        );
+        super::close_rejected(
+            conn,
+            punktfunk_core::reject::RejectReason::PairingRateLimited,
+        )
+        .await;
+        anyhow::bail!("master-password pairing rate-limited ({retry_after}s remaining)");
+    }
+
+    let Some(verifier) = np.master_password().active_verifier() else {
+        super::close_rejected(conn, punktfunk_core::reject::RejectReason::PairingNotArmed).await;
+        anyhow::bail!("master-password pairing is not enabled on this host");
+    };
+
+    let (pake_state, spake_b) = pake::start_bytes(false, &verifier.key, client_fp, host_fp);
+    let params = MasterPairParams {
+        salt: verifier.salt,
+        m_cost: verifier.m_cost,
+        t_cost: verifier.t_cost,
+        p_cost: verifier.p_cost,
+        spake_b,
+    };
+    tokio::time::timeout(PAIRING_TIMEOUT, v2io::send(&mut send, &params))
+        .await
+        .map_err(|_| anyhow!("master-password pairing timed out sending params"))??;
+
+    let (ty, body) = tokio::time::timeout(PAIRING_TIMEOUT, recv.read_frame())
+        .await
+        .map_err(|_| anyhow!("master-password pairing timed out waiting for proof"))??;
+    let proof = v2msg::decode::<MasterPairProof>(ty, &body)
+        .map_err(|e| anyhow!("decode MasterPairProof: {e:?}"))?;
+
+    let confirms = pake_state.finish(&proof.spake_a)?;
+    let verified = pake::verify(&confirms.client, &proof.confirm);
+
+    if !verified {
+        let retry_after = np
+            .master_password()
+            .limiter()
+            .record_failure(peer_ip, &client_fp_hex);
+        tracing::warn!(
+            name = %name,
+            client = %client_fp_hex,
+            peer = %peer_ip,
+            lockout_secs = retry_after,
+            "master-password pairing rejected (invalid password)"
+        );
+        let result = MasterPairResult {
+            ok: false,
+            expires_unix: 0,
+            confirm: [0u8; 32],
+            retry_after_secs: retry_after,
+        };
+        let _ = tokio::time::timeout(PAIRING_TIMEOUT, v2io::send(&mut send, &result)).await;
+        let _ = send.shutdown().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn.closed()).await;
+        conn.close(1, b"master pair failed");
+        anyhow::bail!("master-password pairing rejected");
+    }
+
+    np.master_password()
+        .limiter()
+        .record_success(peer_ip, &client_fp_hex);
+    let requested_ttl = (init.requested_ttl_secs > 0).then_some(init.requested_ttl_secs);
+    let now = crate::clock::unix_secs();
+    let effective_expires = compute_effective_expiry(
+        now,
+        requested_ttl,
+        verifier.max_credential_ttl_secs,
+    );
+    let access = crate::native_pairing::Access {
+        grants: GRANT_PRESET_FULL,
+        expires_unix: effective_expires,
+        until_disconnect: false,
+    };
+
+    let saved = match np.add_with_access(&init.name, &client_fp_hex, Some(access)) {
+        Ok(()) => {
+            tracing::info!(
+                name = %name,
+                client = %client_fp_hex,
+                expires_unix = ?effective_expires,
+                "master-password pairing complete — client trusted"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), "paired clients not saved");
+            false
+        }
+    };
+
+    let result = MasterPairResult {
+        ok: saved,
+        expires_unix: effective_expires.unwrap_or(0),
+        confirm: if saved { confirms.host } else { [0u8; 32] },
+        retry_after_secs: 0,
+    };
+    tokio::time::timeout(PAIRING_TIMEOUT, v2io::send(&mut send, &result))
+        .await
+        .map_err(|_| anyhow!("master-password pairing timed out sending result"))??;
+    let _ = send.shutdown().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), conn.closed()).await;
+    conn.close(0, b"master pair done");
+    anyhow::ensure!(saved, "master-password pairing not saved");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
