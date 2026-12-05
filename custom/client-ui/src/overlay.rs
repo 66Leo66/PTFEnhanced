@@ -1,0 +1,442 @@
+//! In-stream AssistiveTouch edge dock, 280dp translucent slide-over icon+text sidebar, and Stats HUD.
+//!
+//! Mandatory invariants (spec §4.5):
+//! - Translucent AssistiveTouch-style dock anchored to left or right edge, auto-dims to ~25%
+//!   opacity after 3 seconds of inactivity, and is vertically draggable along either edge.
+//! - Clicking/tapping it (or pressing `Ctrl+Alt+Shift+O`) opens the ~280dp translucent dark
+//!   slide-over sidebar.
+//! - Every single control in the sidebar displays BOTH an icon AND a clear text label.
+
+use crate::launcher::render_stream_prefs_controls;
+use crate::state::{AppUiState, PlatformKind, SpecialKeyCombo, UiAction};
+use crate::theme;
+use crate::widgets::{icon_text_button, icon_toggle_row, sidebar_action_button, status_badge, ButtonTone};
+use egui::{Color32, CornerRadius, Frame, Margin, Order, Pos2, RichText, ScrollArea, Sense, Stroke, Vec2};
+use pf_custom_client_core::{StatsHudMode, StreamPrefs};
+use std::time::Instant;
+
+const SIDEBAR_WIDTH: f32 = 288.0;
+const DOCK_AUTO_DIM_SECS: f32 = 3.0;
+const DOCK_IDLE_ALPHA: f32 = 0.26;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DockEdge {
+    Left,
+    #[default]
+    Right,
+}
+
+/// Live telemetry shown in the sidebar header badge and optional performance Stats HUD.
+#[derive(Clone, Debug, Default)]
+pub struct StreamHudTelemetry {
+    pub host_name: String,
+    pub route_label: String,
+    pub rtt_ms: u32,
+    pub bitrate_mbps: f32,
+    pub fps: u32,
+    pub drs_scale_pct: u8,
+    pub loss_pct: f32,
+    pub fec_pct: u8,
+    pub decode_ms: f32,
+    pub codec: String,
+}
+
+/// Mutable state for the in-stream AssistiveTouch dock and slide-over sidebar.
+pub struct StreamOverlayState {
+    pub sidebar_open: bool,
+    pub dock_edge: DockEdge,
+    /// Normalized vertical anchor (`0.08..=0.92`) along the anchored edge.
+    pub dock_y_ratio: f32,
+    pub last_dock_interaction: Instant,
+    pub live_prefs: StreamPrefs,
+    pub telemetry: StreamHudTelemetry,
+}
+
+impl Default for StreamOverlayState {
+    fn default() -> Self {
+        Self {
+            sidebar_open: false,
+            dock_edge: DockEdge::Right,
+            dock_y_ratio: 0.45,
+            last_dock_interaction: Instant::now(),
+            live_prefs: StreamPrefs::default(),
+            telemetry: StreamHudTelemetry {
+                drs_scale_pct: 100,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+impl StreamOverlayState {
+    pub fn toggle_sidebar(&mut self) -> bool {
+        self.sidebar_open = !self.sidebar_open;
+        self.last_dock_interaction = Instant::now();
+        self.sidebar_open
+    }
+}
+
+pub fn render_stream_overlay(
+    ctx: &egui::Context,
+    state: &mut AppUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    render_stats_hud(ctx, &state.overlay);
+
+    if state.overlay.sidebar_open {
+        render_slide_over_sidebar(ctx, state, actions);
+    } else {
+        render_assistive_dock(ctx, state, actions);
+    }
+}
+
+fn render_stats_hud(ctx: &egui::Context, overlay: &StreamOverlayState) {
+    let mode = overlay.live_prefs.stats_hud;
+    if mode == StatsHudMode::Off {
+        return;
+    }
+    let t = &overlay.telemetry;
+    egui::Area::new("relaydeck_stats_hud".into())
+        .order(Order::Foreground)
+        .fixed_pos(Pos2::new(14.0, 14.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(Color32::from_rgba_premultiplied(0x0D, 0x10, 0x15, 0xCC))
+                .stroke(Stroke::new(1.0, theme::OUTLINE_STRONG))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "● {} · {} ms · {} FPS · {:.1} Mbps · {}%",
+                            t.route_label,
+                            t.rtt_ms,
+                            t.fps,
+                            t.bitrate_mbps,
+                            t.drs_scale_pct.max(50),
+                        ))
+                        .monospace()
+                        .size(12.0)
+                        .color(theme::TEXT_PRIMARY),
+                    );
+                    if mode == StatsHudMode::Detailed {
+                        ui.label(
+                            RichText::new(format!(
+                                "Codec: {} · Decode: {:.1} ms · Loss: {:.2}% · FEC: {}%",
+                                t.codec, t.decode_ms, t.loss_pct, t.fec_pct
+                            ))
+                            .monospace()
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                        );
+                    }
+                });
+        });
+}
+
+fn render_assistive_dock(
+    ctx: &egui::Context,
+    state: &mut AppUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let screen = ctx.screen_rect();
+    let pill_size = Vec2::new(78.0, 38.0);
+    let edge_pad = 10.0;
+    let y = (screen.height() * state.overlay.dock_y_ratio)
+        .clamp(48.0, (screen.height() - pill_size.y - 48.0).max(48.0));
+    let x = match state.overlay.dock_edge {
+        DockEdge::Left => screen.left() + edge_pad,
+        DockEdge::Right => (screen.right() - pill_size.x - edge_pad).max(edge_pad),
+    };
+
+    let idle_secs = state.overlay.last_dock_interaction.elapsed().as_secs_f32();
+    let alpha = if idle_secs >= DOCK_AUTO_DIM_SECS {
+        DOCK_IDLE_ALPHA
+    } else {
+        0.92
+    };
+    if idle_secs < DOCK_AUTO_DIM_SECS {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+
+    egui::Area::new("relaydeck_assistive_dock".into())
+        .order(Order::Foreground)
+        .fixed_pos(Pos2::new(x, y))
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(pill_size, Sense::click_and_drag());
+            let effective_alpha = if resp.hovered() || resp.dragged() {
+                state.overlay.last_dock_interaction = Instant::now();
+                0.96
+            } else {
+                alpha
+            };
+
+            if resp.dragged() {
+                if let Some(pos) = ctx.pointer_interact_pos() {
+                    state.overlay.dock_y_ratio = (pos.y / screen.height().max(1.0)).clamp(0.08, 0.92);
+                    state.overlay.dock_edge = if pos.x < screen.center().x {
+                        DockEdge::Left
+                    } else {
+                        DockEdge::Right
+                    };
+                    state.overlay.last_dock_interaction = Instant::now();
+                }
+            }
+
+            if resp.clicked() {
+                let open = state.overlay.toggle_sidebar();
+                actions.push(UiAction::SidebarToggled(open));
+            }
+
+            let fill = Color32::from_rgba_unmultiplied(
+                0x18,
+                0x1B,
+                0x22,
+                (effective_alpha * 255.0) as u8,
+            );
+            let stroke = Color32::from_rgba_unmultiplied(
+                0x3B,
+                0x82,
+                0xF6,
+                (effective_alpha * 230.0) as u8,
+            );
+            let fg = Color32::from_rgba_unmultiplied(
+                0xF1,
+                0xF5,
+                0xF9,
+                (effective_alpha * 255.0) as u8,
+            );
+
+            ui.painter()
+                .rect(rect, CornerRadius::same(19), fill, Stroke::new(1.5, stroke), egui::StrokeKind::Inside);
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "☰ Menu",
+                egui::FontId::proportional(13.0),
+                fg,
+            );
+        });
+}
+
+fn render_slide_over_sidebar(
+    ctx: &egui::Context,
+    state: &mut AppUiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let side = match state.overlay.dock_edge {
+        DockEdge::Left => egui::panel::Side::Left,
+        DockEdge::Right => egui::panel::Side::Right,
+    };
+
+    egui::SidePanel::new(side, "relaydeck_stream_sidebar")
+        .exact_width(SIDEBAR_WIDTH)
+        .resizable(false)
+        .frame(
+            Frame::new()
+                .fill(theme::SIDEBAR_BG)
+                .stroke(Stroke::new(1.0, theme::OUTLINE_STRONG))
+                .inner_margin(Margin::same(14)),
+        )
+        .show(ctx, |ui| {
+            // 1. Header — Connection Status Badge
+            let t = state.overlay.telemetry.clone();
+            ui.horizontal(|ui| {
+                let route_icon = if t.route_label.contains("EasyTier") {
+                    "⬡"
+                } else {
+                    "⌁"
+                };
+                status_badge(
+                    ui,
+                    route_icon,
+                    if t.route_label.is_empty() {
+                        "Direct"
+                    } else {
+                        &t.route_label
+                    },
+                    theme::SUCCESS_BG,
+                    theme::SUCCESS_FG,
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_text_button(ui, "✕", "Hide", ButtonTone::Secondary).clicked() {
+                        let open = state.overlay.toggle_sidebar();
+                        actions.push(UiAction::SidebarToggled(open));
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "📊  {} ms · {:.1} Mbps · {}% Scale · {} FPS",
+                    t.rtt_ms,
+                    t.bitrate_mbps,
+                    t.drs_scale_pct.max(50),
+                    t.fps
+                ))
+                .monospace()
+                .size(11.5)
+                .color(theme::TEXT_MUTED),
+            );
+            ui.separator();
+
+            ScrollArea::vertical().show(ui, |ui| {
+                // 2. Network & Quality
+                ui.label(
+                    RichText::new("📶  Network & Quality")
+                        .size(14.0)
+                        .strong()
+                        .color(theme::ON_PRIMARY_CONTAINER),
+                );
+                ui.add_space(4.0);
+                let prev_mouse = state.overlay.live_prefs.mouse_mode;
+                if render_stream_prefs_controls(ui, &mut state.overlay.live_prefs) {
+                    actions.push(UiAction::UpdateLiveStreamPrefs(
+                        state.overlay.live_prefs.clone(),
+                    ));
+                    if state.overlay.live_prefs.mouse_mode != prev_mouse {
+                        actions.push(UiAction::SetMouseMode(state.overlay.live_prefs.mouse_mode));
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+
+                // 3. Input (Android Soft Keyboard, Special Keys & Accessibility Status)
+                if state.platform == PlatformKind::Android {
+                    ui.label(
+                        RichText::new("⌨  Mobile & Keyboard Input")
+                            .size(14.0)
+                            .strong()
+                            .color(theme::ON_PRIMARY_CONTAINER),
+                    );
+                    ui.add_space(4.0);
+                    if sidebar_action_button(ui, "⌨", "Soft Keyboard", ButtonTone::Secondary)
+                        .clicked()
+                    {
+                        actions.push(UiAction::ToggleSoftKeyboard);
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for (combo, icon, label) in [
+                            (SpecialKeyCombo::Esc, "⎋", "Esc"),
+                            (SpecialKeyCombo::Win, "⊞", "Win"),
+                            (SpecialKeyCombo::AltTab, "⇄", "Alt+Tab"),
+                            (SpecialKeyCombo::CtrlAltDel, "🛡", "Ctrl+Alt+Del"),
+                        ] {
+                            if icon_text_button(ui, icon, label, ButtonTone::Secondary).clicked() {
+                                actions.push(UiAction::SendSpecialKey(combo));
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if state.android_accessibility_active {
+                            status_badge(
+                                ui,
+                                "✓",
+                                "Hardware Keyboard Capture: Active",
+                                theme::SUCCESS_BG,
+                                theme::SUCCESS_FG,
+                            );
+                        } else {
+                            status_badge(
+                                ui,
+                                "⚠",
+                                "Hardware Keyboard Capture: Off",
+                                theme::WARNING_BG,
+                                theme::WARNING_FG,
+                            );
+                            if icon_text_button(ui, "⚙", "Enable", ButtonTone::Primary).clicked() {
+                                actions.push(UiAction::OpenAndroidAccessibilitySettings);
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.separator();
+                }
+
+                // 4. Office & Media
+                ui.label(
+                    RichText::new("🎙  Office & Media")
+                        .size(14.0)
+                        .strong()
+                        .color(theme::ON_PRIMARY_CONTAINER),
+                );
+                ui.add_space(4.0);
+                if icon_toggle_row(
+                    ui,
+                    "📋",
+                    "Clipboard Sync",
+                    &mut state.overlay.live_prefs.clipboard_sync,
+                ) {
+                    actions.push(UiAction::SetClipboardSync(
+                        state.overlay.live_prefs.clipboard_sync,
+                    ));
+                }
+                if icon_toggle_row(
+                    ui,
+                    "🎤",
+                    "Microphone",
+                    &mut state.overlay.live_prefs.microphone_enabled,
+                ) {
+                    actions.push(UiAction::SetMicrophone(
+                        state.overlay.live_prefs.microphone_enabled,
+                    ));
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+
+                // 5. Diagnostics — Performance Stats HUD
+                ui.label(
+                    RichText::new("📈  Performance Stats HUD")
+                        .size(14.0)
+                        .strong()
+                        .color(theme::ON_PRIMARY_CONTAINER),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (mode, icon, label) in [
+                        (StatsHudMode::Off, "⊘", "Off"),
+                        (StatsHudMode::Compact, "▤", "Compact"),
+                        (StatsHudMode::Detailed, "📊", "Detailed"),
+                    ] {
+                        let tone = if state.overlay.live_prefs.stats_hud == mode {
+                            ButtonTone::ActiveSegment
+                        } else {
+                            ButtonTone::Secondary
+                        };
+                        if icon_text_button(ui, icon, label, tone).clicked() {
+                            state.overlay.live_prefs.stats_hud = mode;
+                            actions.push(UiAction::SetStatsHud(mode));
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+
+                // 6. Session Controls
+                ui.label(
+                    RichText::new("⏻  Session")
+                        .size(14.0)
+                        .strong()
+                        .color(theme::ON_PRIMARY_CONTAINER),
+                );
+                ui.add_space(4.0);
+                if state.platform == PlatformKind::Desktop {
+                    if sidebar_action_button(ui, "✋", "Release Mouse", ButtonTone::Secondary)
+                        .clicked()
+                    {
+                        actions.push(UiAction::ReleaseMouse);
+                    }
+                    ui.add_space(6.0);
+                }
+                if sidebar_action_button(ui, "⏻", "Disconnect", ButtonTone::Danger).clicked() {
+                    actions.push(UiAction::DisconnectStream);
+                }
+            });
+        });
+}

@@ -1,0 +1,19 @@
+[package]
+name = "pf-custom-client-ui"
+description = "Shared cross-platform egui UI: RelayDeck launcher, EasyTier TOML manager, AssistiveTouch dock, and icon+text slide-over sidebar"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "pf_custom_client_ui"
+
+[dependencies]
+pf-custom-client-core = { path = "../client-core" }
+egui = "0.31"
+tracing = "0.1"
+
+[lints]
+workspace = true

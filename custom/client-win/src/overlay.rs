@@ -1,0 +1,847 @@
+//! `RelayDeckOverlay`: implements `pf_presenter::overlay::Overlay` using `custom/client-ui` + `custom/client-core`.
+
+use crate::raster::EguiRasterizer;
+use crate::vk_overlay::EguiVkSurface;
+use anyhow::Result;
+use pf_client_core::settings::StatsVerbosity;
+use pf_custom_client_core::{
+    AuthErrorKind, ClientStore, ConnectOutcome, ConnectProgress, ConnectTarget, EasyTierManager,
+    FailoverOrchestrator, HostAddress, LiveNativeDialer, MouseMode, PortForwardLease,
+    StatsHudMode, StreamPrefs,
+};
+use pf_custom_client_ui::{
+    apply_relaydeck_theme, fonts, render_ui, AppUiState, ConnectingModalState, PairingModalState,
+    PlatformKind, UiAction,
+};
+use pf_presenter::overlay::{
+    CustomStreamCommand, FrameCtx, Overlay, OverlayAction, OverlayFrame, PointerButton,
+    PointerInput, RingInput, SessionPhase, SharedDevice,
+};
+use punktfunk_core::config::Mode;
+use punktfunk_core::hud::StatsSnapshot;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+/// Resolved stream launch specification handed from `RelayDeckOverlay` to `run_browse`'s callback.
+#[derive(Clone, Debug)]
+pub struct PendingLaunchSpec {
+    pub host_name: String,
+    pub dial_host: String,
+    pub dial_port: u16,
+    pub address: HostAddress,
+    pub route_label: String,
+    pub fp_hex: String,
+    pub prefs: StreamPrefs,
+    pub wire_mtu_cap: Option<u16>,
+    pub easytier_lease: Option<PortForwardLease>,
+}
+
+enum BgEvent {
+    ConnectProgress(ConnectProgress),
+    ConnectReady(PendingLaunchSpec),
+    ConnectNeedsAuth {
+        host_id: String,
+        host_name: String,
+        address: HostAddress,
+        kind: AuthErrorKind,
+        message: String,
+        pinned_fp: Option<String>,
+        easytier_lease: Option<PortForwardLease>,
+    },
+    ConnectFailed(String),
+    PairSucceeded {
+        host_id: String,
+        address: HostAddress,
+        fp_hex: String,
+        expires_unix: Option<i64>,
+        ttl: pf_custom_client_core::CredentialTtlChoice,
+    },
+    PairFailed(String),
+    TomlPicked {
+        stem: String,
+        content: String,
+    },
+}
+
+/// Shared launch mailbox between `RelayDeckOverlay` and `main.rs`'s `run_browse` callback.
+pub type LaunchMailbox = Arc<Mutex<Option<PendingLaunchSpec>>>;
+
+pub struct RelayDeckOverlay {
+    store: ClientStore,
+    easytier: Arc<EasyTierManager>,
+    orchestrator: Arc<FailoverOrchestrator>,
+    egui_ctx: egui::Context,
+    ui_state: AppUiState,
+    rasterizer: EguiRasterizer,
+    vk_surface: Option<EguiVkSurface>,
+    pending_events: Vec<egui::Event>,
+    modifiers: egui::Modifiers,
+    last_scale: f32,
+    pending_actions: VecDeque<OverlayAction>,
+    pending_custom: VecDeque<CustomStreamCommand>,
+    launch_mailbox: LaunchMailbox,
+    active_et_lease: Option<PortForwardLease>,
+    connect_cancel: Option<Arc<AtomicBool>>,
+    bg_tx: mpsc::Sender<BgEvent>,
+    bg_rx: mpsc::Receiver<BgEvent>,
+    cached_frame: Option<OverlayFrame>,
+    last_width: u32,
+    last_height: u32,
+    needs_redraw: bool,
+}
+
+impl RelayDeckOverlay {
+    pub fn new(
+        store: ClientStore,
+        easytier: Arc<EasyTierManager>,
+        launch_mailbox: LaunchMailbox,
+    ) -> Self {
+        let egui_ctx = egui::Context::default();
+        apply_relaydeck_theme(&egui_ctx);
+        fonts::install_fonts(&egui_ctx, None);
+
+        let orchestrator = Arc::new(FailoverOrchestrator::new(easytier.clone()));
+        let (bg_tx, bg_rx) = mpsc::channel();
+        Self {
+            store,
+            easytier,
+            orchestrator,
+            egui_ctx,
+            ui_state: AppUiState::new(PlatformKind::Desktop),
+            rasterizer: EguiRasterizer::new(),
+            vk_surface: None,
+            pending_events: Vec::new(),
+            modifiers: egui::Modifiers::default(),
+            last_scale: 1.0,
+            pending_actions: VecDeque::new(),
+            pending_custom: VecDeque::new(),
+            launch_mailbox,
+            active_et_lease: None,
+            connect_cancel: None,
+            bg_tx,
+            bg_rx,
+            cached_frame: None,
+            last_width: 0,
+            last_height: 0,
+            needs_redraw: true,
+        }
+    }
+
+    fn drain_bg_events(&mut self) {
+        while let Ok(ev) = self.bg_rx.try_recv() {
+            self.needs_redraw = true;
+            match ev {
+                BgEvent::ConnectProgress(p) => {
+                    if let Some(modal) = self.ui_state.connecting_modal.as_mut() {
+                        if let Some(existing) =
+                            modal.steps.iter_mut().find(|s| s.address_id == p.address_id)
+                        {
+                            *existing = p;
+                        } else {
+                            modal.steps.push(p);
+                        }
+                    }
+                }
+                BgEvent::ConnectReady(spec) => {
+                    self.ui_state.connecting_modal = None;
+                    self.ui_state.overlay.live_prefs = spec.prefs.clone();
+                    self.ui_state.overlay.telemetry.host_name = spec.host_name.clone();
+                    self.ui_state.overlay.telemetry.route_label = spec.route_label.clone();
+                    self.active_et_lease = spec.easytier_lease.clone();
+                    let launch = OverlayAction::Launch {
+                        addr: spec.dial_host.clone(),
+                        port: spec.dial_port,
+                        fp_hex: spec.fp_hex.clone(),
+                        launch: None,
+                        title: spec.host_name.clone(),
+                        preset: None,
+                        request_access: false,
+                        profile: None,
+                    };
+                    *self.launch_mailbox.lock().unwrap() = Some(spec);
+                    self.pending_actions.push_back(launch);
+                }
+                BgEvent::ConnectNeedsAuth {
+                    host_id,
+                    host_name,
+                    address,
+                    kind,
+                    message,
+                    pinned_fp,
+                    easytier_lease,
+                } => {
+                    self.ui_state.connecting_modal = None;
+                    if let Some(lease) = easytier_lease {
+                        self.easytier.release_session(&lease.et_net_id);
+                    }
+                    let prev_ttl = self
+                        .store
+                        .host(&host_id)
+                        .map(|h| h.last_ttl_choice)
+                        .unwrap_or_default();
+                    self.ui_state.pairing_modal = Some(PairingModalState {
+                        host_id,
+                        host_name,
+                        address,
+                        reason: kind,
+                        verified_fingerprint: pinned_fp,
+                        password_input: String::new(),
+                        reveal_password: false,
+                        ttl_choice: prev_ttl,
+                        submitting: false,
+                        error_message: (!message.is_empty()).then_some(message),
+                    });
+                }
+                BgEvent::ConnectFailed(msg) => {
+                    self.ui_state.connecting_modal = None;
+                    self.ui_state.banner_error = Some(msg);
+                }
+                BgEvent::PairSucceeded {
+                    host_id,
+                    address,
+                    fp_hex,
+                    expires_unix,
+                    ttl,
+                } => {
+                    self.ui_state.pairing_modal = None;
+                    if let Some(h) = self.store.host_mut(&host_id) {
+                        h.pinned_fingerprint = Some(fp_hex);
+                        h.credential_expires_at = expires_unix;
+                        h.last_ttl_choice = ttl;
+                        let _ = self.store.save();
+                    }
+                    self.start_connect(host_id, ConnectTarget::SpecificAddress(address.id().into()));
+                }
+                BgEvent::PairFailed(err) => {
+                    if let Some(modal) = self.ui_state.pairing_modal.as_mut() {
+                        modal.submitting = false;
+                        modal.error_message = Some(err);
+                    }
+                }
+                BgEvent::TomlPicked { stem, content } => {
+                    self.ui_state.apply_imported_toml(&stem, content);
+                }
+            }
+        }
+    }
+
+    fn start_connect(&mut self, host_id: String, target: ConnectTarget) {
+        let Some(host) = self.store.host(&host_id).cloned() else {
+            return;
+        };
+        let profiles = self.store.data().easytier_profiles.clone();
+        let settings = self.store.data().settings.clone();
+        let identity = self.store.identity_owned();
+        let prefs = host.default_stream_prefs.clone();
+        let mode_label = match &target {
+            ConnectTarget::AutoFailover => "Sequential Failover".to_string(),
+            ConnectTarget::SpecificAddress(_) => "Direct Address Connect".to_string(),
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.connect_cancel = Some(cancel.clone());
+        self.ui_state.connecting_modal = Some(ConnectingModalState {
+            host_id: host.id.clone(),
+            host_name: host.name.clone(),
+            mode_label,
+            steps: Vec::new(),
+        });
+
+        let orch = self.orchestrator.clone();
+        let tx = self.bg_tx.clone();
+        std::thread::Builder::new()
+            .name("relaydeck-connect".into())
+            .spawn(move || {
+                // Probe reachability & auth via FailoverOrchestrator using LiveNativeDialer, then
+                // hand the winning endpoint + EasyTier lease cleanly to `pf-presenter`.
+                let dialer = LiveNativeDialer;
+                let tx_prog = tx.clone();
+                let outcome = orch.connect(
+                    &dialer,
+                    &host,
+                    target,
+                    &profiles,
+                    &prefs,
+                    &settings,
+                    Mode::exact(1920, 1080, 60_000),
+                    punktfunk_core::quic::CODEC_H264
+                        | punktfunk_core::quic::CODEC_HEVC
+                        | punktfunk_core::quic::CODEC_AV1,
+                    (&identity.0, &identity.1),
+                    cancel,
+                    move |p| {
+                        let _ = tx_prog.send(BgEvent::ConnectProgress(p));
+                    },
+                );
+                match outcome {
+                    ConnectOutcome::Connected {
+                        connection,
+                        address,
+                        easytier_lease,
+                    } => {
+                        let fp_hex = hex::encode(connection.host_fingerprint);
+                        // Close the probe connection so `pf-presenter`'s session takes over cleanly
+                        // while the EasyTier port_forward lease stays warm & active.
+                        drop(connection);
+                        let (dial_host, dial_port, route_label, wire_mtu_cap) = match &address {
+                            HostAddress::Direct { host, port, .. } => {
+                                (host.clone(), *port, format!("Direct · {host}"), None)
+                            }
+                            HostAddress::EasyTier { et_net_id, .. } => {
+                                let lease = easytier_lease.as_ref().expect("easytier lease");
+                                let net_name = profiles
+                                    .iter()
+                                    .find(|p| p.id == *et_net_id)
+                                    .map(|p| p.name.as_str())
+                                    .unwrap_or("EasyTier");
+                                (
+                                    lease.local_addr.ip().to_string(),
+                                    lease.local_addr.port(),
+                                    format!("EasyTier · {net_name}"),
+                                    Some(settings.clamped_easytier_mtu()),
+                                )
+                            }
+                        };
+                        let _ = tx.send(BgEvent::ConnectReady(PendingLaunchSpec {
+                            host_name: host.name,
+                            dial_host,
+                            dial_port,
+                            address,
+                            route_label,
+                            fp_hex,
+                            prefs,
+                            wire_mtu_cap,
+                            easytier_lease,
+                        }));
+                    }
+                    ConnectOutcome::NeedsAuth {
+                        address,
+                        kind,
+                        message,
+                        easytier_lease,
+                    } => {
+                        let _ = tx.send(BgEvent::ConnectNeedsAuth {
+                            host_id: host.id,
+                            host_name: host.name,
+                            address,
+                            kind,
+                            message,
+                            pinned_fp: host.pinned_fingerprint,
+                            easytier_lease,
+                        });
+                    }
+                    ConnectOutcome::AllFailed { attempts } => {
+                        let summary = attempts
+                            .into_iter()
+                            .map(|(a, r)| format!("{a}: {r}"))
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        let _ = tx.send(BgEvent::ConnectFailed(summary));
+                    }
+                    ConnectOutcome::Cancelled => {}
+                }
+            })
+            .ok();
+    }
+
+    fn execute_actions(&mut self, actions: Vec<UiAction>) {
+        for action in actions {
+            self.needs_redraw = true;
+            match action {
+                UiAction::AddHost(host) | UiAction::SaveHost(host) => {
+                    if let Err(e) = self.store.upsert_host(host) {
+                        self.ui_state.banner_error = Some(format!("{e:#}"));
+                    }
+                }
+                UiAction::DeleteHost(id) => {
+                    let _ = self.store.remove_host(&id);
+                }
+                UiAction::ForgetHostCredential(id) => {
+                    if let Some(h) = self.store.host_mut(&id) {
+                        h.pinned_fingerprint = None;
+                        h.credential_expires_at = None;
+                        let _ = self.store.save();
+                    }
+                }
+                UiAction::ConnectAuto(host_id) => {
+                    self.start_connect(host_id, ConnectTarget::AutoFailover);
+                }
+                UiAction::ConnectSpecific {
+                    host_id,
+                    address_id,
+                } => {
+                    self.start_connect(host_id, ConnectTarget::SpecificAddress(address_id));
+                }
+                UiAction::CancelConnect => {
+                    if let Some(flag) = self.connect_cancel.take() {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    self.pending_actions.push_back(OverlayAction::CancelConnect);
+                }
+                UiAction::SubmitMasterPair {
+                    host_id,
+                    address,
+                    password,
+                    ttl_choice,
+                } => {
+                    let Some(mut host) = self.store.host(&host_id).cloned() else {
+                        continue;
+                    };
+                    let profiles = self.store.data().easytier_profiles.clone();
+                    let identity = self.store.identity_owned();
+                    let device_name = self.store.data().settings.device_name.clone();
+                    let orch = self.orchestrator.clone();
+                    let tx = self.bg_tx.clone();
+                    std::thread::Builder::new()
+                        .name("relaydeck-pair".into())
+                        .spawn(move || {
+                            match orch.pair_with_master_password(
+                                &mut host,
+                                &address,
+                                &profiles,
+                                (&identity.0, &identity.1),
+                                &password,
+                                &device_name,
+                                ttl_choice,
+                                Duration::from_secs(10),
+                            ) {
+                                Ok(info) => {
+                                    let _ = tx.send(BgEvent::PairSucceeded {
+                                        host_id,
+                                        address,
+                                        fp_hex: info.host_fingerprint_hex,
+                                        expires_unix: info.expires_unix,
+                                        ttl: ttl_choice,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(BgEvent::PairFailed(format!("{e:#}")));
+                                }
+                            }
+                        })
+                        .ok();
+                }
+                UiAction::SaveEasyTierProfile(profile) => {
+                    if let Err(e) = self.store.upsert_easytier_profile(profile) {
+                        self.ui_state.banner_error = Some(format!("{e:#}"));
+                    }
+                }
+                UiAction::DeleteEasyTierProfile(id) => {
+                    let _ = self.store.remove_easytier_profile(&id);
+                }
+                UiAction::PickTomlFile => {
+                    let tx = self.bg_tx.clone();
+                    std::thread::Builder::new()
+                        .name("relaydeck-toml-picker".into())
+                        .spawn(move || {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("EasyTier TOML", &["toml"])
+                                .pick_file()
+                            {
+                                if let Ok(content) = std::fs::read_to_string(&path) {
+                                    let stem = path
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("EasyTierNet")
+                                        .to_string();
+                                    let _ = tx.send(BgEvent::TomlPicked { stem, content });
+                                }
+                            }
+                        })
+                        .ok();
+                }
+                UiAction::SaveSettings(settings) => {
+                    self.easytier
+                        .set_keepalive(Duration::from_secs(settings.easytier_keepalive_secs));
+                    self.store.data_mut().settings = settings;
+                    let _ = self.store.save();
+                }
+                UiAction::UpdateLiveStreamPrefs(prefs) => {
+                    self.pending_custom
+                        .push_back(CustomStreamCommand::SetStreamPolicy(prefs.to_wire_policy()));
+                }
+                UiAction::SetMouseMode(mode) => {
+                    self.pending_custom.push_back(
+                        CustomStreamCommand::SetMouseCapture(mode == MouseMode::GameCapture),
+                    );
+                }
+                UiAction::SetClipboardSync(on) => {
+                    self.pending_custom
+                        .push_back(CustomStreamCommand::SetClipboard(on));
+                }
+                UiAction::SetMicrophone(on) => {
+                    self.pending_custom.push_back(CustomStreamCommand::SetMic(on));
+                }
+                UiAction::SetStatsHud(mode) => {
+                    let tier = match mode {
+                        StatsHudMode::Off => StatsVerbosity::Off,
+                        StatsHudMode::Compact => StatsVerbosity::Compact,
+                        StatsHudMode::Detailed => StatsVerbosity::Detailed,
+                    };
+                    self.pending_custom
+                        .push_back(CustomStreamCommand::SetStatsTier(tier));
+                }
+                UiAction::ReleaseMouse => {
+                    self.ui_state.overlay.sidebar_open = false;
+                    self.pending_custom
+                        .push_back(CustomStreamCommand::ReleaseMouse);
+                }
+                UiAction::DisconnectStream => {
+                    self.ui_state.overlay.sidebar_open = false;
+                    self.pending_custom
+                        .push_back(CustomStreamCommand::Disconnect);
+                }
+                UiAction::SidebarToggled(_)
+                | UiAction::OpenAndroidAppInfo
+                | UiAction::OpenAndroidAccessibilitySettings
+                | UiAction::ToggleSoftKeyboard
+                | UiAction::SendSpecialKey(_) => {}
+            }
+        }
+    }
+}
+
+impl Overlay for RelayDeckOverlay {
+    fn init(&mut self, shared: &SharedDevice) -> Result<()> {
+        self.vk_surface = Some(EguiVkSurface::new(shared)?);
+        self.needs_redraw = true;
+        Ok(())
+    }
+
+    fn handle_event(&mut self, event: &sdl3::event::Event) -> bool {
+        use sdl3::event::Event;
+        use sdl3::keyboard::{Keycode, Mod};
+
+        let active = !self.ui_state.in_stream || self.ui_state.overlay.sidebar_open;
+        match event {
+            Event::TextInput { text, .. } if active => {
+                self.pending_events.push(egui::Event::Text(text.clone()));
+                self.needs_redraw = true;
+                true
+            }
+            Event::KeyDown {
+                keycode: Some(code),
+                keymod,
+                repeat,
+                ..
+            } => {
+                let ctrl = keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD);
+                let alt = keymod.intersects(Mod::LALTMOD | Mod::RALTMOD);
+                let shift = keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD);
+                self.modifiers = egui::Modifiers {
+                    alt,
+                    ctrl,
+                    shift,
+                    mac_cmd: false,
+                    command: ctrl,
+                };
+                // Ctrl+Alt+Shift+O toggles the in-stream sidebar cleanly.
+                if self.ui_state.in_stream && ctrl && alt && shift && *code == Keycode::O && !repeat
+                {
+                    self.ui_state.overlay.toggle_sidebar();
+                    self.needs_redraw = true;
+                    return true;
+                }
+                if !active {
+                    return false;
+                }
+                if let Some(key) = sdl_key_to_egui(*code) {
+                    self.pending_events.push(egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: *repeat,
+                        modifiers: self.modifiers,
+                    });
+                    self.needs_redraw = true;
+                }
+                true
+            }
+            Event::KeyUp {
+                keycode: Some(code),
+                keymod,
+                ..
+            } => {
+                let ctrl = keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD);
+                let alt = keymod.intersects(Mod::LALTMOD | Mod::RALTMOD);
+                let shift = keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD);
+                self.modifiers = egui::Modifiers {
+                    alt,
+                    ctrl,
+                    shift,
+                    mac_cmd: false,
+                    command: ctrl,
+                };
+                if !active {
+                    return false;
+                }
+                if let Some(key) = sdl_key_to_egui(*code) {
+                    self.pending_events.push(egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: false,
+                        repeat: false,
+                        modifiers: self.modifiers,
+                    });
+                    self.needs_redraw = true;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_pointer(&mut self, input: PointerInput) -> bool {
+        let scale = self.last_scale.max(0.5);
+        let to_pos = |x: f32, y: f32| egui::Pos2::new(x / scale, y / scale);
+        match input {
+            PointerInput::Move { x, y } => {
+                let pos = to_pos(x, y);
+                self.pending_events.push(egui::Event::PointerMoved(pos));
+                self.needs_redraw = true;
+                !self.ui_state.in_stream
+                    || self.ui_state.overlay.sidebar_open
+                    || self.egui_ctx.is_pointer_over_area()
+            }
+            PointerInput::Down {
+                x, y, button, ..
+            } => {
+                let pos = to_pos(x, y);
+                let wants = !self.ui_state.in_stream
+                    || self.ui_state.overlay.sidebar_open
+                    || self.egui_ctx.is_pointer_over_area();
+                if wants {
+                    self.pending_events.push(egui::Event::PointerButton {
+                        pos,
+                        button: match button {
+                            PointerButton::Primary => egui::PointerButton::Primary,
+                            PointerButton::Secondary => egui::PointerButton::Secondary,
+                        },
+                        pressed: true,
+                        modifiers: self.modifiers,
+                    });
+                    self.needs_redraw = true;
+                }
+                wants
+            }
+            PointerInput::Up { x, y, button } => {
+                let pos = to_pos(x, y);
+                let wants = !self.ui_state.in_stream
+                    || self.ui_state.overlay.sidebar_open
+                    || self.egui_ctx.is_pointer_over_area()
+                    || self.egui_ctx.is_using_pointer();
+                if wants {
+                    self.pending_events.push(egui::Event::PointerButton {
+                        pos,
+                        button: match button {
+                            PointerButton::Primary => egui::PointerButton::Primary,
+                            PointerButton::Secondary => egui::PointerButton::Secondary,
+                        },
+                        pressed: false,
+                        modifiers: self.modifiers,
+                    });
+                    self.needs_redraw = true;
+                }
+                wants
+            }
+            PointerInput::Wheel { dy, .. } => {
+                let wants = !self.ui_state.in_stream || self.ui_state.overlay.sidebar_open;
+                if wants {
+                    self.pending_events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: egui::vec2(0.0, dy),
+                        modifiers: self.modifiers,
+                    });
+                    self.needs_redraw = true;
+                }
+                wants
+            }
+            PointerInput::Cancel => {
+                self.pending_events.push(egui::Event::PointerGone);
+                false
+            }
+        }
+    }
+
+    fn take_action(&mut self) -> Option<OverlayAction> {
+        self.pending_actions.pop_front()
+    }
+
+    fn session_phase(&mut self, phase: SessionPhase) {
+        self.needs_redraw = true;
+        match phase {
+            SessionPhase::Streaming => {
+                self.ui_state.in_stream = true;
+                self.ui_state.overlay.sidebar_open = false;
+            }
+            SessionPhase::Ended(_) | SessionPhase::Failed(_) => {
+                self.ui_state.in_stream = false;
+                self.ui_state.overlay.sidebar_open = false;
+                // Keep EasyTier warm for rapid reconnects instead of tearing it down immediately.
+                if let Some(lease) = self.active_et_lease.take() {
+                    self.easytier.release_session(&lease.et_net_id);
+                }
+                if let SessionPhase::Failed(msg) = phase {
+                    self.ui_state.banner_error = Some(msg.to_string());
+                }
+            }
+            SessionPhase::Connecting
+            | SessionPhase::AwaitingApproval
+            | SessionPhase::Reconnecting(_) => {}
+        }
+    }
+
+    fn text_input_active(&self) -> bool {
+        (!self.ui_state.in_stream || self.ui_state.overlay.sidebar_open)
+            && self.egui_ctx.wants_keyboard_input()
+    }
+
+    fn ring_input(&mut self, input: RingInput) {
+        if matches!(input, RingInput::Toggle { .. }) && self.ui_state.in_stream {
+            self.ui_state.overlay.toggle_sidebar();
+            self.needs_redraw = true;
+        }
+    }
+
+    fn ring_open(&self) -> bool {
+        self.ui_state.wants_pointer_release()
+    }
+
+    fn take_custom_command(&mut self) -> Option<CustomStreamCommand> {
+        self.pending_custom.pop_front()
+    }
+
+    fn update_live_telemetry(&mut self, snap: &StatsSnapshot) {
+        let t = &mut self.ui_state.overlay.telemetry;
+        t.rtt_ms = snap.rtt_us.unwrap_or(0) / 1000;
+        t.bitrate_mbps = snap.mbps() as f32;
+        t.fps = snap
+            .presented_fps()
+            .unwrap_or_else(|| snap.received_fps())
+            .round() as u32;
+        t.loss_pct = snap.lost_pct() as f32;
+        let total = snap.received.saturating_add(snap.lost);
+        t.fec_pct = if total > 0 {
+            ((snap.fec as f32 * 100.0) / total as f32)
+                .round()
+                .clamp(0.0, 100.0) as u8
+        } else {
+            0
+        };
+        t.decode_ms = snap.decode.p50_us as f32 / 1000.0;
+        t.codec = snap.codec.clone();
+        if let Some((pw, _)) = snap.picture {
+            if snap.width > 0 {
+                let pct = ((u64::from(pw) * 100) / u64::from(snap.width)).clamp(50, 100) as u8;
+                t.drs_scale_pct = pct;
+            }
+        }
+        self.needs_redraw = true;
+    }
+
+    fn frame(&mut self, ctx: &FrameCtx) -> Result<Option<OverlayFrame>> {
+        self.easytier.reap_expired();
+        self.drain_bg_events();
+
+        if ctx.width == 0 || ctx.height == 0 {
+            return Ok(None);
+        }
+        let scale = ctx.scale.clamp(0.5, 4.0);
+        self.last_scale = scale;
+
+        let resized = ctx.width != self.last_width || ctx.height != self.last_height;
+        if !self.needs_redraw && !resized && self.pending_events.is_empty() {
+            if let Some(ref cached) = self.cached_frame {
+                return Ok(Some(OverlayFrame {
+                    image: cached.image,
+                    view: cached.view,
+                    format: cached.format,
+                    width: cached.width,
+                    height: cached.height,
+                    rects: cached.rects.clone(),
+                }));
+            }
+        }
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(ctx.width as f32 / scale, ctx.height as f32 / scale),
+            )),
+            events: std::mem::take(&mut self.pending_events),
+            modifiers: self.modifiers,
+            ..Default::default()
+        };
+
+        let mut raised = Vec::new();
+        let data_snapshot = self.store.data().clone();
+        let easytier_ref = self.easytier.clone();
+        let out = self.egui_ctx.run(raw_input, |c| {
+            raised = render_ui(c, &mut self.ui_state, &data_snapshot, &|id| {
+                easytier_ref.status(id)
+            });
+        });
+
+        self.execute_actions(raised);
+        self.rasterizer.apply_textures(&out.textures_delta);
+        let primitives = self.egui_ctx.tessellate(out.shapes, scale);
+        let (pixels, rects) = self
+            .rasterizer
+            .rasterize(ctx.width, ctx.height, scale, &primitives);
+
+        self.last_width = ctx.width;
+        self.last_height = ctx.height;
+        self.needs_redraw = out
+            .viewport_output
+            .values()
+            .any(|v| v.repaint_delay <= Duration::from_millis(50));
+
+        if rects.is_empty() {
+            self.cached_frame = None;
+            return Ok(None);
+        }
+
+        let Some(vk_surf) = self.vk_surface.as_mut() else {
+            return Ok(None);
+        };
+        let frame = vk_surf.upload(ctx.width, ctx.height, pixels, rects)?;
+        self.cached_frame = Some(OverlayFrame {
+            image: frame.image,
+            view: frame.view,
+            format: frame.format,
+            width: frame.width,
+            height: frame.height,
+            rects: frame.rects.clone(),
+        });
+        Ok(Some(frame))
+    }
+}
+
+fn sdl_key_to_egui(code: sdl3::keyboard::Keycode) -> Option<egui::Key> {
+    use egui::Key as K;
+    use sdl3::keyboard::Keycode as S;
+    Some(match code {
+        S::Return | S::KpEnter => K::Enter,
+        S::Backspace => K::Backspace,
+        S::Delete => K::Delete,
+        S::Tab => K::Tab,
+        S::Escape => K::Escape,
+        S::Left => K::ArrowLeft,
+        S::Right => K::ArrowRight,
+        S::Up => K::ArrowUp,
+        S::Down => K::ArrowDown,
+        S::Home => K::Home,
+        S::End => K::End,
+        S::PageUp => K::PageUp,
+        S::PageDown => K::PageDown,
+        S::Space => K::Space,
+        S::A => K::A,
+        S::C => K::C,
+        S::V => K::V,
+        S::X => K::X,
+        S::Z => K::Z,
+        _ => return None,
+    })
+}

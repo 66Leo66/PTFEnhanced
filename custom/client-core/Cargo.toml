@@ -1,0 +1,32 @@
+[package]
+name = "pf-custom-client-core"
+description = "Shared custom Punktfunk client core: multi-address failover, strict no-tun EasyTier manager, master-password credential store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "pf_custom_client_core"
+
+[features]
+default = []
+# In-process embedded EasyTier crate strictly WITHOUT the `tun` feature (zero WinTun / VpnService).
+easytier-embed = ["dep:easytier", "dep:tokio"]
+
+[dependencies]
+punktfunk-core = { path = "../../crates/core/punktfunk-core", features = ["quic", "serde"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tracing = "0.1"
+hex = "0.4"
+rand = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"], optional = true }
+# Strictly `default-features = false` WITHOUT `tun` — guarantees zero TUN/WinTun/VpnService code.
+easytier = { git = "https://github.com/EasyTier/EasyTier", tag = "v2.7.1", default-features = false, features = ["smoltcp", "socks5", "websocket", "quic", "kcp", "zstd", "endpoint-discovery", "tcp-hole-punch"], optional = true }
+
+[lints]
+workspace = true

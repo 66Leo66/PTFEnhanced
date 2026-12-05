@@ -1,0 +1,73 @@
+name: Build Custom Host, Portable Windows Client & Android APK
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test-core-and-custom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.0
+      - name: Test punktfunk-core, custom/client-core, custom/client-ui, custom/client-android/native
+        run: |
+          cargo test -p punktfunk-core --features quic --lib -- drs master_pair pake registry reject
+          cargo test -p pf-custom-client-core -p pf-custom-client-ui -p pf-custom-android-ui
+      - name: Verify pf-vdisplay and pf-driver-proto untouched
+        run: |
+          if git rev-parse --verify v0.48.0 >/dev/null 2>&1; then
+            test -z "$(git diff --name-only v0.48.0..HEAD -- crates/host/pf-vdisplay crates/host/pf-driver-proto)"
+          fi
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.0
+      - name: Build modified Windows Host & WGC capture worker
+        run: |
+          cargo build --release -p punktfunk-host -p punktfunk-capture-worker
+      - name: Build portable Windows Client (SDL3 + Vulkan + egui, zero WinUI 3)
+        shell: pwsh
+        run: |
+          ./custom/packaging/package-win-client.ps1 -WithEasyTier
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-binaries
+          path: |
+            target/release/punktfunk-host.exe
+            target/release/punktfunk-capture-worker.exe
+            dist/relaydeck-win-portable-*.zip
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.0
+          targets: aarch64-linux-android
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Build Android native libraries & APK
+        run: |
+          cargo ndk -t arm64-v8a --platform 29 -o custom/client-android/app/src/main/jniLibs build --release -p pf-custom-android-ui --features easytier-embed
+          cargo ndk -t arm64-v8a --platform 29 -o custom/client-android/app/src/main/jniLibs build --release --manifest-path clients/android/native/Cargo.toml
+          cd custom/client-android && gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: custom/client-android/app/build/outputs/apk/debug/*.apk

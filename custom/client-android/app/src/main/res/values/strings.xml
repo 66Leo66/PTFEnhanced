@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RelayDeck</string>
+    <string name="key_capture_service_label">RelayDeck Hardware Keyboard Capture</string>
+    <string name="key_capture_service_desc">Forwards Alt+Tab, Win/Meta, Esc, and language-switch keys from an external keyboard directly to your remote desktop while streaming is in the foreground.</string>
+</resources>

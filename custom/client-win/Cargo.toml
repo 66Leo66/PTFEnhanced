@@ -1,0 +1,39 @@
+[package]
+name = "pf-custom-client-win"
+description = "Portable Windows/Desktop Punktfunk client: SDL3 + Vulkan + pf-presenter + shared egui UI + no-tun EasyTier (zero WinUI 3)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "relaydeck-client"
+path = "src/main.rs"
+
+[features]
+default = []
+easytier-embed = ["pf-custom-client-core/easytier-embed"]
+
+[dependencies]
+pf-custom-client-core = { path = "../client-core" }
+pf-custom-client-ui = { path = "../client-ui" }
+pf-presenter = { path = "../../crates/client/pf-presenter", default-features = false }
+pf-client-core = { path = "../../crates/client/pf-client-core", default-features = false, features = ["desktop"] }
+punktfunk-core = { path = "../../crates/core/punktfunk-core", features = ["quic", "serde"] }
+egui = "0.31"
+ash = { workspace = true, features = ["loaded"] }
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+hex = "0.4"
+rfd = "0.15"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sdl3 = { version = "0.20", features = ["hidapi", "ash"] }
+
+[target.'cfg(windows)'.dependencies]
+sdl3 = { version = "0.20", features = ["hidapi", "ash", "build-from-source"] }
+
+[lints]
+workspace = true
