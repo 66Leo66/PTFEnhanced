@@ -165,6 +165,9 @@ impl Shell {
             replaced,
             self.stats_verbosity,
         );
+        if let (Some(o), Some(snap)) = (self.overlay.as_mut(), st.last_snap.as_ref()) {
+            o.update_live_telemetry(snap);
+        }
         // Submit → our GPU done (latch) and GPU done → glass (floor), p50 and the window's
         // worst: a hold after the present call lands in one of the two.
         let ms = |us: u32| us as f32 / 1000.0;

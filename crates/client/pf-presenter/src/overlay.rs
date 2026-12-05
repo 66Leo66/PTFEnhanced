@@ -254,6 +254,27 @@ pub trait Overlay {
     fn take_ring_command(&mut self) -> Option<RingCommand> {
         None
     }
+
+    /// Drain one custom sidebar stream command (live bandwidth/FPS/DRS policy, clipboard,
+    /// mouse mode, mic, stats HUD, release mouse, disconnect).
+    fn take_custom_command(&mut self) -> Option<CustomStreamCommand> {
+        None
+    }
+
+    /// Receive 1 Hz live stream telemetry (`StatsSnapshot`) for sidebar badges and Stats HUD.
+    fn update_live_telemetry(&mut self, _snapshot: &punktfunk_core::hud::StatsSnapshot) {}
+}
+
+/// Live mid-stream commands emitted by custom overlays (e.g. `custom/client-ui` sidebar).
+#[derive(Clone, Debug)]
+pub enum CustomStreamCommand {
+    SetStreamPolicy(punktfunk_core::quic::StreamPolicy),
+    SetMouseCapture(bool),
+    SetClipboard(bool),
+    SetMic(bool),
+    SetStatsTier(pf_client_core::settings::StatsVerbosity),
+    ReleaseMouse,
+    Disconnect,
 }
 
 #[cfg(test)]

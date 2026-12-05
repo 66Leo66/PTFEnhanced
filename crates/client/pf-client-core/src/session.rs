@@ -171,6 +171,12 @@ pub struct SessionParams {
     /// The unlock the next dial sends, taken by it. Clones share the slot, so a re-dial sends
     /// none.
     pub unlock: Arc<std::sync::Mutex<Option<punktfunk_core::quic::v2::msg::ProfileUnlock>>>,
+    /// Optional conservative wire MTU cap (e.g. EasyTier `no_tun` 1240 B).
+    pub max_wire_mtu: Option<u16>,
+    /// Refuse unpaired/expired connects immediately instead of parking in operator approval.
+    pub fail_fast_unpaired: bool,
+    /// Optional initial live `StreamPolicy` sent immediately after handshake completes.
+    pub initial_stream_policy: Option<punktfunk_core::quic::StreamPolicy>,
 }
 
 /// Host, pin, launch, and budget for one dial.
@@ -317,6 +323,9 @@ impl SessionParams {
             shows_screens: settings.all_screens(),
             prompts_unlock: false,
             unlock: Arc::default(),
+            max_wire_mtu: None,
+            fail_fast_unpaired: false,
+            initial_stream_policy: None,
         }
     }
 
@@ -752,6 +761,8 @@ fn dial(
             })
         }),
         view: params.view,
+        max_wire_mtu: params.max_wire_mtu,
+        fail_fast_unpaired: params.fail_fast_unpaired,
         ..ConnectParams::new(
             &params.host,
             params.port,
@@ -759,7 +770,12 @@ fn dial(
             params.connect_timeout,
         )
     })
-    .map(Arc::new)
+    .map(|client| {
+        if let Some(policy) = params.initial_stream_policy {
+            let _ = client.set_stream_policy(policy);
+        }
+        Arc::new(client)
+    })
     .map_err(|e| {
         let trust_rejected = matches!(e, PunktfunkError::Crypto);
         let refused = match e {

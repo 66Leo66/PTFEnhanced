@@ -956,14 +956,79 @@ impl Shell {
     /// The ring's commands this pass ([`Shell::run_ring_command`]).
     pub(super) fn ring_tick(&mut self, stream: &mut Option<StreamState>) {
         let mut ring_cmds = Vec::new();
+        let mut custom_cmds = Vec::new();
         if let (Some(o), true) = (self.overlay.as_mut(), stream.is_some()) {
             while let Some(cmd) = o.take_ring_command() {
                 ring_cmds.push(cmd);
+            }
+            while let Some(cmd) = o.take_custom_command() {
+                custom_cmds.push(cmd);
             }
         }
         for cmd in ring_cmds {
             tracing::info!(?cmd, "ring");
             self.run_ring_command(stream, cmd, self.ring_opener);
+        }
+        for cmd in custom_cmds {
+            self.run_custom_command(stream, cmd);
+        }
+    }
+
+    fn run_custom_command(
+        &mut self,
+        stream: &mut Option<StreamState>,
+        cmd: crate::overlay::CustomStreamCommand,
+    ) {
+        use crate::overlay::CustomStreamCommand as C;
+        match cmd {
+            C::SetStreamPolicy(policy) => {
+                if let Some(c) = stream.as_ref().and_then(|st| st.connector.as_ref()) {
+                    let _ = c.set_stream_policy(policy);
+                }
+            }
+            C::SetMouseCapture(game_capture) => {
+                if let Some(st) = stream.as_mut() {
+                    if let Some(cap) = st.capture.as_mut() {
+                        let currently_game = !cap.desktop();
+                        if currently_game != game_capture && cap.toggle_desktop().is_some() {
+                            if cap.captured() {
+                                self.capture_on(cap);
+                            }
+                            st.cursor.manual_flip();
+                        }
+                    }
+                }
+            }
+            C::SetClipboard(enabled) => {
+                if let Some(c) = stream.as_ref().and_then(|st| st.connector.as_ref()) {
+                    let _ = c.clip_control(enabled, 0);
+                }
+            }
+            C::SetMic(enabled) => {
+                if let Some(st) = stream.as_ref() {
+                    st.handle.mic.set_muted(!enabled);
+                }
+            }
+            C::SetStatsTier(tier) => {
+                self.stats_verbosity = tier;
+                if let Some(st) = stream.as_mut() {
+                    super::pace::render_osd(st, tier);
+                }
+            }
+            C::ReleaseMouse => {
+                if let Some(st) = stream.as_mut() {
+                    if let Some(cap) = st.capture.as_mut() {
+                        cap.release(false);
+                    }
+                }
+                self.capture_off();
+            }
+            C::Disconnect => {
+                if let Some(st) = stream.as_mut() {
+                    st.request_quit();
+                }
+                self.capture_off();
+            }
         }
     }
 

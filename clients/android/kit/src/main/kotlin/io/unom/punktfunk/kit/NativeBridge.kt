@@ -149,6 +149,29 @@ object NativeBridge {
     ): String
 
     /**
+     * Run SPAKE2 + Argon2id master-password pairing. Returns `"<64-hex-fp>|<expires_unix>"` or `""`.
+     */
+    external fun nativePairMasterPassword(
+        host: String,
+        port: Int,
+        pinHex: String,
+        certPem: String,
+        keyPem: String,
+        password: String,
+        name: String,
+        ttlSecs: Long,
+    ): String
+
+    /** Push live bandwidth mode (0=Auto, 1=Fixed), target FPS (0=Native), and DRS scale (0=Auto/50/75/100). */
+    external fun nativeSetStreamPolicy(
+        handle: Long,
+        maxFps: Int,
+        scalePct: Int,
+        bandwidthMode: Int,
+        targetKbps: Int,
+    ): Boolean
+
+    /**
      * Ask for access with no PIN and wait (up to `pf_client_core::trust::REQUEST_ACCESS_TIMEOUT`)
      * for the host's operator to approve. [pinHex] is the host's advertised fingerprint; a host
      * that advertised none pairs by PIN, and `""` comes back for it at once. Otherwise returns the

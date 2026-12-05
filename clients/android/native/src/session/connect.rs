@@ -1130,6 +1130,91 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativePair<'local
     .resolve::<LogErrorAndDefault>()
 }
 
+/// `NativeBridge.nativePairMasterPassword(host, port, pinHex, certPem, keyPem, password, name, ttlSecs): String`
+/// — run SPAKE2 + Argon2id master-password pairing. Returns `"<64-hex-fp>|<expires_unix>"` or `""`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativePairMasterPassword<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    host: JString<'local>,
+    port: jint,
+    pin_hex: JString<'local>,
+    cert_pem: JString<'local>,
+    key_pem: JString<'local>,
+    password: JString<'local>,
+    name: JString<'local>,
+    ttl_secs: jlong,
+) -> JString<'local> {
+    env.with_env(|env| -> jni::errors::Result<JString<'local>> {
+        let g = |e: &jni::Env<'local>, j: &JString<'local>| -> String {
+            j.try_to_string(e).unwrap_or_default()
+        };
+        let host = g(env, &host);
+        let pin_str = g(env, &pin_hex);
+        let cert = g(env, &cert_pem);
+        let key = g(env, &key_pem);
+        let password = g(env, &password);
+        let name = g(env, &name);
+        let pin = (!pin_str.is_empty()).then(|| punktfunk_core::fp::parse_hex32(&pin_str)).flatten();
+        let req_ttl = (ttl_secs > 0).then_some(ttl_secs as u64);
+
+        let out = if host.is_empty() || cert.is_empty() || key.is_empty() {
+            log::error!("nativePairMasterPassword: missing host/identity");
+            String::new()
+        } else {
+            match NativeClient::pair_with_master_password(
+                &host,
+                port as u16,
+                pin,
+                (&cert, &key),
+                &password,
+                &name,
+                req_ttl,
+                Duration::from_secs(30),
+            ) {
+                Ok(outcome) => format!(
+                    "{}|{}",
+                    hex(&outcome.host_fingerprint),
+                    outcome.expires_unix.unwrap_or(0)
+                ),
+                Err(e) => {
+                    log::error!("nativePairMasterPassword to {host}:{port} failed: {e}");
+                    note_error(&e);
+                    String::new()
+                }
+            }
+        };
+        env.new_string(out)
+    })
+    .resolve::<LogErrorAndDefault>()
+}
+
+/// `NativeBridge.nativeSetStreamPolicy(handle, maxFps, scalePct, bandwidthMode, targetKbps): Boolean`
+/// — push live bandwidth mode, target FPS, and pre-encode DRS scale without reconnecting.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSetStreamPolicy(
+    _env: EnvUnowned,
+    _this: JObject,
+    handle: jlong,
+    max_fps: jint,
+    scale_pct: jint,
+    bandwidth_mode: jint,
+    target_kbps: jint,
+) -> jboolean {
+    jni_guard("nativeSetStreamPolicy", false, || {
+        let policy = punktfunk_core::quic::StreamPolicy {
+            max_fps: max_fps.max(0) as u32,
+            scale_pct: scale_pct.clamp(0, 100) as u8,
+            bandwidth_mode: bandwidth_mode.clamp(0, 1) as u8,
+            target_kbps: target_kbps.max(0) as u32,
+        };
+        SESSIONS
+            .with(handle, |s| s.client.set_stream_policy(policy).is_ok())
+            .unwrap_or(false)
+    })
+}
+
 /// `NativeBridge.nativeRequestAccess(host, port, certPem, keyPem, pinHex, name): String` — ask
 /// for access with no PIN and wait for the host's operator. `pinHex` is the advertised
 /// fingerprint, `""` to trust on first use. Returns the host fingerprint (64-hex) to persist as
