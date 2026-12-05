@@ -16,6 +16,7 @@
 	"reject_seat_unavailable": "Quel profilo non può giocare su questo host in questo momento.",
 	"reject_setup_failed": "L’host ha accettato la connessione ma non è riuscito ad avviare lo streaming — la causa è nel log dell’host (console web → Diagnostica → Log).",
 	"reject_superseded": "Una richiesta più recente di questo dispositivo ha sostituito questa — approva l’ultima richiesta sull’host.",
+	"reject_unpaired": "Questo dispositivo non è associato all’host — inserisci la password principale o associalo prima.",
 	"reject_wire_version": "Le versioni di client e host non coincidono — aggiornali entrambi alla stessa release.",
 	"host_power_sleep": "Sospendi host",
 	"host_power_reboot": "Riavvia host",

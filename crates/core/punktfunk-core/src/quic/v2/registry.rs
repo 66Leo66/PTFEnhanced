@@ -53,6 +53,14 @@ pub const MSG_PAIR_RESULT: u64 = 0x13;
 pub const MSG_AUTH_CHALLENGE: u64 = 0x14;
 /// `client → host`: the device key and its signature over the challenge.
 pub const MSG_AUTH_RESPONSE: u64 = 0x15;
+/// `client → host`: begin master-password SPAKE2 pairing (`MasterPairInit`).
+pub const MSG_MASTER_PAIR_INIT: u64 = 0x16;
+/// `host → client`: Argon2id params and host SPAKE2 share (`MasterPairParams`).
+pub const MSG_MASTER_PAIR_PARAMS: u64 = 0x17;
+/// `client → host`: client SPAKE2 share and confirm MAC (`MasterPairProof`).
+pub const MSG_MASTER_PAIR_PROOF: u64 = 0x18;
+/// `host → client`: master-password pairing result and expiry (`MasterPairResult`).
+pub const MSG_MASTER_PAIR_RESULT: u64 = 0x19;
 
 /// `client → host`: switch display mode without reconnecting.
 pub const MSG_RECONFIGURE: u64 = 0x20;
@@ -98,6 +106,8 @@ pub const MSG_SHARD_PAYLOAD_ACK: u64 = 0x39;
 pub const MSG_CLOCK_PROBE: u64 = 0x3A;
 /// `host → client`: the answer to a clock round (`ClockEcho`).
 pub const MSG_CLOCK_ECHO: u64 = 0x3B;
+/// `client → host`: live adaptive bandwidth, FPS cap, and DRS scale policy (`StreamPolicy`).
+pub const MSG_STREAM_POLICY: u64 = 0x3C;
 
 /// `client → host`, control stream: turn the shared clipboard on or off.
 pub const MSG_CLIP_CONTROL: u64 = 0x40;
@@ -136,6 +146,10 @@ pub const FRAMES: &[(&str, u64, usize)] = &[
     ("MSG_PAIR_RESULT", MSG_PAIR_RESULT, 256),
     ("MSG_AUTH_CHALLENGE", MSG_AUTH_CHALLENGE, 256),
     ("MSG_AUTH_RESPONSE", MSG_AUTH_RESPONSE, 1024),
+    ("MSG_MASTER_PAIR_INIT", MSG_MASTER_PAIR_INIT, 4096),
+    ("MSG_MASTER_PAIR_PARAMS", MSG_MASTER_PAIR_PARAMS, 1024),
+    ("MSG_MASTER_PAIR_PROOF", MSG_MASTER_PAIR_PROOF, 1024),
+    ("MSG_MASTER_PAIR_RESULT", MSG_MASTER_PAIR_RESULT, 256),
     ("MSG_RECONFIGURE", MSG_RECONFIGURE, 1024),
     ("MSG_RECONFIGURED", MSG_RECONFIGURED, 1024),
     ("MSG_STREAM_CONFIG", MSG_STREAM_CONFIG, 4096),
@@ -158,6 +172,7 @@ pub const FRAMES: &[(&str, u64, usize)] = &[
     ("MSG_SHARD_PAYLOAD_ACK", MSG_SHARD_PAYLOAD_ACK, 256),
     ("MSG_CLOCK_PROBE", MSG_CLOCK_PROBE, 256),
     ("MSG_CLOCK_ECHO", MSG_CLOCK_ECHO, 256),
+    ("MSG_STREAM_POLICY", MSG_STREAM_POLICY, 256),
     ("MSG_CLIP_CONTROL", MSG_CLIP_CONTROL, 256),
     ("MSG_CLIP_STATE", MSG_CLIP_STATE, 256),
     ("MSG_CLIP_OFFER", MSG_CLIP_OFFER, 8 * 1024),
@@ -286,6 +301,11 @@ pub const FEATURE_TOUCHPAD: u32 = 45;
 /// Without it a source with no button of its own makes its own clicks and retracts its taps.
 /// The client offers it to read it.
 pub const FEATURE_TOUCHPAD_TAPS: u32 = 46;
+/// Client: refuse unpaired/expired connects immediately with `Unpaired`/`AccessExpired` instead
+/// of parking in the operator approval queue.
+pub const FEATURE_FAIL_FAST_AUTH: u32 = 47;
+/// Both ends: client may send [`MSG_STREAM_POLICY`] for live bandwidth, FPS cap, and DRS scale.
+pub const FEATURE_STREAM_POLICY: u32 = 48;
 
 #[cfg(test)]
 mod tests {
@@ -332,6 +352,8 @@ mod tests {
         ("FEATURE_PCM_PARTS", FEATURE_PCM_PARTS),
         ("FEATURE_TOUCHPAD", FEATURE_TOUCHPAD),
         ("FEATURE_TOUCHPAD_TAPS", FEATURE_TOUCHPAD_TAPS),
+        ("FEATURE_FAIL_FAST_AUTH", FEATURE_FAIL_FAST_AUTH),
+        ("FEATURE_STREAM_POLICY", FEATURE_STREAM_POLICY),
     ];
 
     /// Every close and stop code either wire uses: v1's live on, and v2 adds its own.
@@ -414,6 +436,10 @@ mod tests {
         (
             "PROFILE_LOCKED_CLOSE_CODE",
             crate::reject::PROFILE_LOCKED_CLOSE_CODE,
+        ),
+        (
+            "PAIR_UNPAIRED_CLOSE_CODE",
+            crate::reject::PAIR_UNPAIRED_CLOSE_CODE,
         ),
         ("CLIP_CANCELLED_CODE", 0x70),
         ("STOP_UNKNOWN_STREAM", STOP_UNKNOWN_STREAM),

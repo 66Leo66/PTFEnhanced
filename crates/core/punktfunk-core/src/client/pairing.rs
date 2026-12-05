@@ -126,6 +126,140 @@ impl NativeClient {
         })
     }
 
+    /// Pair or renew trust using the host's master password over `punktfunk/2` QUIC.
+    ///
+    /// Runs Argon2id (with host-supplied salt/cost bounded client-side) followed by mutually
+    /// authenticated SPAKE2 bound to both certificate fingerprints. Returns the host fingerprint
+    /// and effective credential expiration (`None` = non-expiring).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pair_with_master_password(
+        host: &str,
+        port: u16,
+        pin: Option<[u8; 32]>,
+        identity: (&str, &str),
+        password: &str,
+        name: &str,
+        requested_ttl_secs: Option<u64>,
+        timeout: Duration,
+    ) -> Result<crate::quic::MasterPairOutcome> {
+        use crate::quic::{
+            pake, MasterPairInit, MasterPairOutcome, MasterPairParams, MasterPairProof,
+            MasterPairResult,
+        };
+
+        let client_fp = endpoint::fingerprint_of_pem(identity.0)
+            .map_err(|_| PunktfunkError::InvalidArg("client cert pem"))?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(PunktfunkError::Io)?;
+        let password = password.to_string();
+        let name = name.to_string();
+        let ttl = requested_ttl_secs.unwrap_or(0);
+
+        rt.block_on(async move {
+            let remote = dial_addr(host, port).await?;
+            let (ep, observed) =
+                endpoint::client_pinned_with_identity(pin, Some(identity), remote.ip());
+            let ep = ep.map_err(|e| PunktfunkError::Io(std::io::Error::other(e.to_string())))?;
+
+            let exchange = |conn: quinn::Connection, host_fp: [u8; 32]| async move {
+                use crate::quic::v2::{io as v2io, msg::decode, registry};
+                let (mut send, recv) = conn
+                    .open_bi()
+                    .await
+                    .map_err(|e| PunktfunkError::Io(std::io::Error::other(e.to_string())))?;
+                v2io::write_stream_type(&mut send, registry::STREAM_CONTROL).await?;
+                let mut recv = v2io::FrameReader::new(recv);
+
+                let init = MasterPairInit {
+                    name,
+                    requested_ttl_secs: ttl,
+                    device_key: Vec::new(),
+                };
+                v2io::send(&mut send, &init).await?;
+
+                let (ty, body) = recv.read_frame().await?;
+                let params = decode::<MasterPairParams>(ty, &body)?;
+                let derived = pake::derive_master_key(
+                    &password,
+                    &params.salt,
+                    params.m_cost,
+                    params.t_cost,
+                    params.p_cost,
+                )?;
+                let (pake_state, spake_a) =
+                    pake::start_bytes(true, &derived, &client_fp, &host_fp);
+                let confirms = pake_state.finish(&params.spake_b)?;
+
+                let proof = MasterPairProof {
+                    spake_a,
+                    confirm: confirms.client,
+                };
+                v2io::send(&mut send, &proof).await?;
+
+                let (ty, body) = recv.read_frame().await?;
+                let result = decode::<MasterPairResult>(ty, &body)?;
+                if !result.ok {
+                    if result.retry_after_secs > 0 {
+                        return Err(PunktfunkError::Rejected(
+                            crate::reject::RejectReason::PairingRateLimited,
+                            format!("retry after {}s", result.retry_after_secs),
+                        ));
+                    }
+                    return Err(PunktfunkError::Crypto);
+                }
+                if !pake::verify(&confirms.host, &result.confirm) {
+                    return Err(PunktfunkError::Crypto);
+                }
+                Ok(MasterPairOutcome {
+                    host_fingerprint: host_fp,
+                    expires_unix: (result.expires_unix > 0).then_some(result.expires_unix),
+                })
+            };
+
+            let ceremony = async {
+                let conn = ep
+                    .connect(remote, "punktfunk")
+                    .map_err(|_| PunktfunkError::InvalidArg("connect"))?
+                    .await
+                    .map_err(|e| match endpoint::refused_alpn(&e) {
+                        true => PunktfunkError::Rejected(
+                            crate::reject::RejectReason::WireVersionMismatch,
+                            String::new(),
+                        ),
+                        false => PunktfunkError::Io(std::io::Error::other(e.to_string())),
+                    })?;
+                let host_fp = observed.lock().unwrap().ok_or(PunktfunkError::Crypto)?;
+                let outcome = match exchange(conn.clone(), host_fp).await {
+                    Err(e) => {
+                        if conn.close_reason().is_none() {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(300),
+                                conn.closed(),
+                            )
+                            .await;
+                        }
+                        Err(match reject_from_close(&conn) {
+                            Some((r, said)) => PunktfunkError::Rejected(r, said),
+                            None => e,
+                        })
+                    }
+                    ok => ok,
+                };
+                let code: u32 = if outcome.is_ok() { 0 } else { 1 };
+                conn.close(code.into(), b"master pair done");
+                outcome
+            };
+
+            let outcome = tokio::time::timeout(timeout, ceremony)
+                .await
+                .map_err(|_| PunktfunkError::Timeout)?;
+            let _ = tokio::time::timeout(Duration::from_secs(2), ep.wait_idle()).await;
+            outcome
+        })
+    }
+
     /// Ask for access without a PIN: the host parks the request until its operator approves
     /// this device, then answers. Returns the host fingerprint to pin as paired, and never
     /// starts a stream. An older host admits a session instead; that admission is the

@@ -690,6 +690,12 @@ pub struct ConnectParams {
     /// deciding about this device. From then the dial waits for the host's verdict, up to
     /// [`APPROVAL_WAIT`], not `timeout`; `cancel` still ends it. `None`: `timeout` stands.
     pub on_pending: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Optional conservative wire MTU cap (e.g. `1240` bytes over EasyTier `no_tun`) to prevent
+    /// IP fragmentation inside encrypted tunnels.
+    pub max_wire_mtu: Option<u16>,
+    /// Ask the host to refuse unpaired or expired connects immediately (`Unpaired` /
+    /// `AccessExpired`) instead of parking in the operator approval queue.
+    pub fail_fast_unpaired: bool,
 }
 
 /// Longest a dial waits on an operator once the host said it is asking. The host answers
@@ -740,6 +746,8 @@ impl ConnectParams {
             timeout,
             cancel: None,
             on_pending: None,
+            max_wire_mtu: None,
+            fail_fast_unpaired: false,
         }
     }
 }
@@ -1010,6 +1018,17 @@ impl NativeClient {
         let view = view.unwrap_or((mode.width, mode.height));
         self.ctrl_tx
             .try_send(CtrlRequest::Mode(mode, Some(view)))
+            .map_err(|_| PunktfunkError::Closed)
+    }
+
+    /// Push live adaptive bandwidth, target FPS, and pre-encode DRS scale preferences without
+    /// altering virtual display topology.
+    pub fn set_stream_policy(&self, policy: crate::quic::StreamPolicy) -> Result<()> {
+        if !policy.valid() {
+            return Err(PunktfunkError::InvalidArg("bad StreamPolicy"));
+        }
+        self.ctrl_tx
+            .try_send(CtrlRequest::StreamPolicy(policy))
             .map_err(|_| PunktfunkError::Closed)
     }
 

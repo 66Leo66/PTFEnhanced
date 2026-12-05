@@ -16,6 +16,7 @@
 	"reject_seat_unavailable": "Ce profil ne peut pas jouer sur cet hôte pour le moment.",
 	"reject_setup_failed": "L’hôte a accepté la connexion mais n’a pas pu démarrer le flux — la cause figure dans le journal de l’hôte (console web → Diagnostics → Journaux).",
 	"reject_superseded": "Une demande plus récente de cet appareil a remplacé celle-ci — approuvez la dernière demande sur l’hôte.",
+	"reject_unpaired": "Cet appareil n’est pas appairé avec l’hôte — saisissez le mot de passe principal ou appairez-le d’abord.",
 	"reject_wire_version": "Les versions du client et de l’hôte ne correspondent pas — mettez les deux à jour vers la même version.",
 	"host_power_sleep": "Mettre l’hôte en veille",
 	"host_power_reboot": "Redémarrer l’hôte",

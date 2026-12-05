@@ -26,6 +26,7 @@ mod sim;
 pub mod budget;
 mod cap;
 mod controller;
+pub mod drs;
 pub mod feed;
 pub mod governor;
 mod growth;

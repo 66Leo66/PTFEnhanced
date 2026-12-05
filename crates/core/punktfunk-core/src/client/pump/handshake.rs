@@ -93,6 +93,10 @@ fn client_features(p: &ConnectParams) -> crate::quic::v2::features::FeatureSet {
     if p.prompts_unlock {
         set = set.with(registry::FEATURE_PROFILE_UNLOCK);
     }
+    set = set.with(registry::FEATURE_STREAM_POLICY);
+    if p.fail_fast_unpaired {
+        set = set.with(registry::FEATURE_FAIL_FAST_AUTH);
+    }
     set
 }
 
@@ -149,12 +153,13 @@ async fn dial(
     let io_err = |e: endpoint::anyhow_result::Error| {
         PunktfunkError::Io(std::io::Error::other(e.to_string()))
     };
-    let (r, observed) = endpoint::client_shared(
+    let (r, observed) = endpoint::client_shared_with_mtu(
         pin,
         identity,
         &[crate::quic::v2::registry::ALPN],
         remote.ip(),
         true,
+        p.max_wire_mtu,
     );
     let (ep, media) = r.map_err(io_err)?;
     // Retry silence across the connect budget. One quinn dial dies after the ~8 s idle
@@ -260,7 +265,15 @@ async fn dial(
                 client_caps: p.client_caps,
                 // Unconditional: receive buffers are `MAX_DATAGRAM_BYTES`, so every
                 // embedder accepts a mid-session shard grow (design/shard-payload-reneg.md).
-                max_shard_payload: crate::config::max_shard_payload() as u16,
+                max_shard_payload: match p.max_wire_mtu {
+                    Some(mtu) => crate::config::shard_payload_for_wire_mtu(
+                        usize::from(mtu),
+                        remote.ip(),
+                    )
+                    .min(crate::config::max_shard_payload())
+                        as u16,
+                    None => crate::config::max_shard_payload() as u16,
+                },
                 // Asked-for format; `0` reads back as `SAMPLE_RATE_HZ` / `BITS_16`. Non-zero
                 // travels with CLIENT_CAP_AUDIO_HIRES — the bit is the opt-in, these are
                 // its parameters.

@@ -323,13 +323,44 @@ pub fn client_shared(
     remote: std::net::IpAddr,
     video: bool,
 ) -> SharedClient {
+    client_shared_with_mtu(pin, identity, alpns, remote, video, None)
+}
+
+/// [`client_shared`] with an optional wire MTU cap (e.g. `1240` bytes over an EasyTier tunnel)
+/// to avoid IP fragmentation inside encrypted mesh tunnels.
+pub fn client_shared_with_mtu(
+    pin: Option<[u8; 32]>,
+    identity: Option<(&str, &str)>,
+    alpns: &[&[u8]],
+    remote: std::net::IpAddr,
+    video: bool,
+    max_wire_mtu: Option<u16>,
+) -> SharedClient {
     let observed = Arc::new(Mutex::new(None));
     let ep = (|| {
-        let client_cfg = client_config(pin, identity, &observed, alpns)?;
+        let mut client_cfg = client_config(pin, identity, &observed, alpns)?;
         let (socket, media) = crate::transport::shared::client_socket(client_bind(remote))?;
         let runtime = quinn::default_runtime()
             .ok_or_else(|| anyhow_result::Error::msg("no async runtime found".into()))?;
-        let mut cfg = endpoint_config(video.then_some(remote));
+        let mut cfg = if max_wire_mtu.is_some() {
+            quinn::EndpointConfig::default()
+        } else {
+            endpoint_config(video.then_some(remote))
+        };
+        if let Some(mtu) = max_wire_mtu {
+            let overhead = if remote.is_ipv6() { 48u16 } else { 28u16 };
+            let udp_cap = mtu.saturating_sub(overhead).clamp(1200, 1472);
+            let _ = cfg.max_udp_payload_size(udp_cap);
+            let mut transport = stream_transport_idle(DEFAULT_IDLE_TIMEOUT, None);
+            let mut ack = quinn::AckFrequencyConfig::default();
+            ack.max_ack_delay(Some(std::time::Duration::from_millis(2)))
+                .reordering_threshold(quinn::VarInt::from_u32(1));
+            transport.ack_frequency_config(Some(ack));
+            let mut mtud = quinn::MtuDiscoveryConfig::default();
+            mtud.upper_bound(udp_cap);
+            transport.mtu_discovery_config(Some(mtud));
+            client_cfg.transport_config(Arc::new(transport));
+        }
         cfg.grease_quic_bit(false);
         let mut ep = quinn::Endpoint::new_with_abstract_socket(cfg, None, socket, runtime)?;
         ep.set_default_client_config(client_cfg);

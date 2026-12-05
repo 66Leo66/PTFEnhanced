@@ -16,6 +16,7 @@
 	"reject_seat_unavailable": "Mit diesem Profil kann auf diesem Host gerade niemand spielen.",
 	"reject_setup_failed": "Der Host hat die Verbindung angenommen, konnte den Stream aber nicht starten – die Ursache steht im Log des Hosts (Web-Konsole → Diagnose → Logs).",
 	"reject_superseded": "Eine neuere Anfrage dieses Geräts hat diese ersetzt – gib auf dem Host die neueste Anfrage frei.",
+	"reject_unpaired": "Dieses Gerät ist nicht mit dem Host gekoppelt — gib das Master-Passwort ein oder kopple es zuerst.",
 	"reject_wire_version": "Die Versionen von Client und Host passen nicht zusammen – bring beide auf denselben Stand.",
 	"host_power_sleep": "Host schlafen legen",
 	"host_power_reboot": "Host neu starten",

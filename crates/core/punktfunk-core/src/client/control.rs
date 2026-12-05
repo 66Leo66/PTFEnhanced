@@ -32,6 +32,8 @@ pub(crate) enum CtrlRequest {
     PadIdentity(crate::quic::PadIdentity),
     /// The screens the embedder shows now, screen 0 first.
     Screens(Vec<crate::quic::v2::msg::Screen>),
+    /// Live adaptive bandwidth, target FPS, and DRS scale policy.
+    StreamPolicy(crate::quic::StreamPolicy),
 }
 
 /// Handshake snapshot the worker reports to [`NativeClient::connect`]: the host's offer as sent,

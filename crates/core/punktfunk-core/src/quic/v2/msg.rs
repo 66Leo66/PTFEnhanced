@@ -95,6 +95,25 @@ impl FieldValue for Vec<u8> {
     }
 }
 
+impl FieldValue for [u8; 16] {
+    fn put(&self, f: Fields, tag: u64) -> Fields {
+        f.bytes(tag, self)
+    }
+    fn get(v: &[u8]) -> Result<Self> {
+        v.try_into()
+            .map_err(|_| PunktfunkError::InvalidArg("16-byte field of another length"))
+    }
+}
+
+impl FieldValue for i64 {
+    fn put(&self, f: Fields, tag: u64) -> Fields {
+        f.u64(tag, *self as u64)
+    }
+    fn get(v: &[u8]) -> Result<Self> {
+        u64_of(v).map(|n| n as i64)
+    }
+}
+
 impl FieldValue for [u8; 32] {
     fn put(&self, f: Fields, tag: u64) -> Fields {
         f.bytes(tag, self)
@@ -250,6 +269,15 @@ v2_message!(PairProof = reg::MSG_PAIR_PROOF, { 1 => confirm });
 v2_message!(PairResult = reg::MSG_PAIR_RESULT, { 1 => ok });
 v2_message!(AuthChallenge = reg::MSG_AUTH_CHALLENGE, { 1 => nonce });
 v2_message!(AuthResponse = reg::MSG_AUTH_RESPONSE, { 1 => device_key, 2 => signature });
+v2_message!(MasterPairInit = reg::MSG_MASTER_PAIR_INIT,
+    { 1 => name, 2 => requested_ttl_secs, 3 => device_key },
+    check |m| m.bounded());
+v2_message!(MasterPairParams = reg::MSG_MASTER_PAIR_PARAMS,
+    { 1 => salt, 2 => m_cost, 3 => t_cost, 4 => p_cost, 5 => spake_b });
+v2_message!(MasterPairProof = reg::MSG_MASTER_PAIR_PROOF,
+    { 1 => spake_a, 2 => confirm });
+v2_message!(MasterPairResult = reg::MSG_MASTER_PAIR_RESULT,
+    { 1 => ok, 2 => expires_unix, 3 => confirm, 4 => retry_after_secs });
 v2_message!(Refused = reg::MSG_REFUSED,
     { 1 => code, 2 => reason, 3 => reason_id, 4 => reason_params },
     check |m| m.bounded());
@@ -280,6 +308,9 @@ v2_message!(ShardPayloadChanged = reg::MSG_SHARD_PAYLOAD_CHANGED, { 1 => shard_p
 v2_message!(ShardPayloadAck = reg::MSG_SHARD_PAYLOAD_ACK, { 1 => shard_payload });
 v2_message!(ClockProbe = reg::MSG_CLOCK_PROBE, { 1 => t1_ns });
 v2_message!(ClockEcho = reg::MSG_CLOCK_ECHO, { 1 => t1_ns, 2 => t2_ns, 3 => t3_ns });
+v2_message!(StreamPolicy = reg::MSG_STREAM_POLICY,
+    { 1 => max_fps, 2 => scale_pct, 3 => bandwidth_mode, 4 => target_kbps },
+    check |m| m.valid());
 v2_message!(PadIdentity = reg::MSG_PAD_IDENTITY,
     { 1 => pad, 2 => serial, 3 => replies, 4 => slot },
     check |m| m.slot < 4

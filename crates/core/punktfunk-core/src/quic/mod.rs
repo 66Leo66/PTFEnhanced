@@ -19,6 +19,7 @@ mod clock;
 mod control;
 mod datagram;
 mod handshake;
+mod master_pair;
 mod pairing;
 mod pen;
 /// The C surface is `punktfunk-ffi`'s own touchpad types, not these.
@@ -57,6 +58,7 @@ pub use clock::*;
 pub use control::*;
 pub use datagram::*;
 pub use handshake::*;
+pub use master_pair::*;
 pub use pairing::*;
 pub use pen::*;
 pub use touchpad::*;

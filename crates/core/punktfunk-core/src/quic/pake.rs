@@ -16,16 +16,48 @@ pub struct PairingPake {
     transcript: Vec<u8>,
 }
 
-/// Start the exchange. `is_client` selects SPAKE2 role A vs B (identities are
-/// ordered). Fingerprints are the identities (client: observed TOFU; host: own
-/// + client's presented cert).
-pub fn start(
+/// Default Argon2id parameters (19 MiB, 2 iterations, 1 lane) — memory-hard yet fast on mobile.
+pub const MASTER_KDF_M_COST: u32 = 19 * 1024;
+pub const MASTER_KDF_T_COST: u32 = 2;
+pub const MASTER_KDF_P_COST: u32 = 1;
+
+/// Safe client-side bounds for host-supplied Argon2id parameters.
+pub const MASTER_KDF_M_MIN: u32 = 4 * 1024;
+pub const MASTER_KDF_M_MAX: u32 = 64 * 1024;
+pub const MASTER_KDF_T_MAX: u32 = 6;
+pub const MASTER_KDF_P_MAX: u32 = 4;
+
+/// Derive a 32-byte Argon2id key from a master password and 16-byte salt.
+pub fn derive_master_key(
+    password: &str,
+    salt: &[u8; 16],
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<[u8; 32]> {
+    if !(MASTER_KDF_M_MIN..=MASTER_KDF_M_MAX).contains(&m_cost)
+        || !(1..=MASTER_KDF_T_MAX).contains(&t_cost)
+        || !(1..=MASTER_KDF_P_MAX).contains(&p_cost)
+    {
+        return Err(PunktfunkError::InvalidArg("argon2id params out of bounds"));
+    }
+    let params = argon2::Params::new(m_cost, t_cost, p_cost, Some(32))
+        .map_err(|_| PunktfunkError::InvalidArg("argon2id params"))?;
+    let a2 = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut out = [0u8; 32];
+    a2.hash_password_into(password.as_bytes(), salt, &mut out)
+        .map_err(|_| PunktfunkError::Crypto)?;
+    Ok(out)
+}
+
+/// Start the exchange from an arbitrary shared secret byte slice.
+pub fn start_bytes(
     is_client: bool,
-    pin: &str,
+    secret: &[u8],
     client_fp: &[u8; 32],
     host_fp: &[u8; 32],
 ) -> (PairingPake, Vec<u8>) {
-    let pw = Password::new(pin.as_bytes());
+    let pw = Password::new(secret);
     let id_client = Identity::new(client_fp);
     let id_host = Identity::new(host_fp);
     let (state, msg) = if is_client {
@@ -37,6 +69,18 @@ pub fn start(
     transcript.extend_from_slice(client_fp);
     transcript.extend_from_slice(host_fp);
     (PairingPake { state, transcript }, msg)
+}
+
+/// Start the exchange. `is_client` selects SPAKE2 role A vs B (identities are
+/// ordered). Fingerprints are the identities (client: observed TOFU; host: own
+/// + client's presented cert).
+pub fn start(
+    is_client: bool,
+    pin: &str,
+    client_fp: &[u8; 32],
+    host_fp: &[u8; 32],
+) -> (PairingPake, Vec<u8>) {
+    start_bytes(is_client, pin.as_bytes(), client_fp, host_fp)
 }
 
 /// One-direction key-confirmation MAC (`label` is host vs client), keyed by the

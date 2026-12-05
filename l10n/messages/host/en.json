@@ -16,6 +16,7 @@
 	"reject_seat_unavailable": "That profile can't play on this host right now.",
 	"reject_setup_failed": "The host accepted the connection but couldn't start the stream — the host's log (web console → Diagnostics → Logs) has the cause.",
 	"reject_superseded": "A newer request from this device replaced this one — approve the latest request on the host.",
+	"reject_unpaired": "This device is not paired with the host — enter the host master password or pair it first.",
 	"reject_wire_version": "Client and host versions don't match — update both to the same release.",
 	"host_power_sleep": "Sleep host",
 	"host_power_reboot": "Restart host",

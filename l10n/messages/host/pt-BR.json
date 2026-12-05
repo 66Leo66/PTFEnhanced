@@ -16,6 +16,7 @@
 	"reject_seat_unavailable": "Esse perfil não pode jogar neste host agora.",
 	"reject_setup_failed": "O host aceitou a conexão, mas não conseguiu iniciar a transmissão — o log do host (console web → Diagnósticos → Logs) mostra a causa.",
 	"reject_superseded": "Uma solicitação mais recente deste dispositivo substituiu esta — aprove a solicitação mais recente no host.",
+	"reject_unpaired": "Este dispositivo não está pareado com o host — digite a senha mestra ou pareie primeiro.",
 	"reject_wire_version": "As versões do cliente e do host não são compatíveis — atualize os dois para a mesma versão.",
 	"host_power_sleep": "Suspender host",
 	"host_power_reboot": "Reiniciar host",
