@@ -1,74 +1,258 @@
-name: Build Custom Host, Portable Windows Client & Android APK
+name: Build & Release PTFEnhanced (Host, Windows Client & Android APK)
 
 on:
   push:
-    branches: [main]
+    tags:
+      - "v*"
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to create or update (e.g. v0.48.0-ptfenhanced)"
+        required: false
+        default: "v0.48.0-ptfenhanced"
+        type: string
+      publish_release:
+        description: "Publish built host & clients to GitHub Releases"
+        required: false
+        default: true
+        type: boolean
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
 
 jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      version: ${{ steps.ver.outputs.version }}
+      should_release: ${{ steps.ver.outputs.should_release }}
+      prerelease: ${{ steps.ver.outputs.prerelease }}
+    steps:
+      - id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            SHOULD_RELEASE="true"
+            PRERELEASE="false"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.release_tag }}"
+            TAG="${TAG:-v0.48.0-ptfenhanced}"
+            SHOULD_RELEASE="${{ inputs.publish_release }}"
+            PRERELEASE="${{ inputs.prerelease }}"
+          else
+            TAG="v0.48.0-ci-${GITHUB_SHA::7}"
+            SHOULD_RELEASE="false"
+            PRERELEASE="true"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
   test-core-and-custom:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - uses: arduino/setup-protoc@v3
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.96.0
-      - name: Test punktfunk-core, custom/client-core, custom/client-ui, custom/client-android/native
+      - uses: Swatinem/rust-cache@v2
+      - name: Test punktfunk-core, custom/client-core (easytier-embed), custom/client-ui, custom/client-android/native
         run: |
           cargo test -p punktfunk-core --features quic --lib -- drs master_pair pake registry reject
-          cargo test -p pf-custom-client-core -p pf-custom-client-ui -p pf-custom-android-ui
+          cargo test -p pf-custom-client-core --features easytier-embed
+          cargo test -p pf-custom-client-ui -p pf-custom-android-ui
       - name: Verify pf-vdisplay and pf-driver-proto untouched
         run: |
           if git rev-parse --verify v0.48.0 >/dev/null 2>&1; then
             test -z "$(git diff --name-only v0.48.0..HEAD -- crates/host/pf-vdisplay crates/host/pf-driver-proto)"
           fi
 
-  build-windows:
+  build-windows-host:
+    needs: meta
     runs-on: windows-latest
+    env:
+      RUSTFLAGS: "-C target-feature=+crt-static"
+      LIBCLANG_PATH: "C:\\Program Files\\LLVM\\bin"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.96.0
-      - name: Build modified Windows Host & WGC capture worker
-        run: |
-          cargo build --release -p punktfunk-host --features nvenc
-          cargo build --release -p punktfunk-capture-worker
-      - name: Build portable Windows Client (SDL3 + Vulkan + egui, zero WinUI 3)
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: win-host
+      - uses: oven-sh/setup-bun@v2
+      - name: Ensure NASM is available
         shell: pwsh
         run: |
-          ./custom/packaging/package-win-client.ps1 -WithEasyTier
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+      - name: Build PTFEnhanced Windows Host (NVENC + QSV + AMF + MF) & WGC capture worker
+        shell: pwsh
+        run: |
+          cargo build --release -p punktfunk-host --features nvenc,qsv
+          cargo build --release -p punktfunk-capture-worker
+      - name: Build PTFEnhanced Web Console bundle (optional drop-in update)
+        shell: pwsh
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - name: Package Windows Host & Web Console archives
+        shell: pwsh
+        run: |
+          $Ver = "${{ needs.meta.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path dist\host-stage | Out-Null
+          Copy-Item target\release\punktfunk-host.exe dist\host-stage\
+          Copy-Item target\release\punktfunk-capture-worker.exe dist\host-stage\
+          Copy-Item custom\README.md dist\host-stage\README.md
+          Compress-Archive -Path dist\host-stage\* -DestinationPath "dist\ptfenhanced-host-win-x64-$Ver.zip" -Force
+          Compress-Archive -Path web\.output\* -DestinationPath "dist\ptfenhanced-web-console-$Ver.zip" -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-binaries
+          name: windows-host-release
           path: |
-            target/release/punktfunk-host.exe
-            target/release/punktfunk-capture-worker.exe
-            dist/ptfenhanced-win-portable-*.zip
+            dist/ptfenhanced-host-win-x64-*.zip
+            dist/ptfenhanced-web-console-*.zip
 
-  build-android:
+  build-windows-client:
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-protoc@v3
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: win-client
+      - name: Ensure NASM is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+      - name: Build portable PTFEnhanced Windows Client (SDL3 + Vulkan + egui + no-tun EasyTier)
+        shell: pwsh
+        run: |
+          ./custom/packaging/package-win-client.ps1 -Version "${{ needs.meta.outputs.version }}" -WithEasyTier
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-client-release
+          path: |
+            dist/ptfenhanced-win-portable-*-x64.zip
+
+  build-android-client:
+    needs: meta
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: arduino/setup-protoc@v3
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.96.0
           targets: aarch64-linux-android
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
-      - name: Build Android native libraries & APK
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-arm64
+      - uses: taiki-e/install-action@cargo-ndk
+      - name: Build Android arm64-v8a native libraries (strict no-tun EasyTier + upstream decode/audio)
         run: |
-          cargo ndk -t arm64-v8a --platform 29 -o custom/client-android/app/src/main/jniLibs build --release -p pf-custom-android-ui --features easytier-embed
-          cargo ndk -t arm64-v8a --platform 29 -o custom/client-android/app/src/main/jniLibs build --release --manifest-path clients/android/native/Cargo.toml
-          cd custom/client-android && gradle assembleDebug
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          echo "Using ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          cargo ndk -t arm64-v8a --platform 29 \
+            -o custom/client-android/app/src/main/jniLibs \
+            build --release -p pf-custom-android-ui --features easytier-embed
+          cargo ndk -t arm64-v8a --platform 29 \
+            -o custom/client-android/app/src/main/jniLibs \
+            build --release -p punktfunk-client-android
+      - name: Assemble sideloadable Android APK
+        run: |
+          Ver="${{ needs.meta.outputs.version }}"
+          cd custom/client-android
+          gradle assembleRelease --stacktrace
+          mkdir -p ../../dist
+          cp app/build/outputs/apk/release/app-release.apk "../../dist/ptfenhanced-android-arm64-v8a-${Ver}.apk"
       - uses: actions/upload-artifact@v4
         with:
-          name: android-apk
-          path: custom/client-android/app/build/outputs/apk/debug/*.apk
+          name: android-client-release
+          path: |
+            dist/ptfenhanced-android-arm64-v8a-*.apk
+
+  publish-release:
+    needs:
+      - meta
+      - test-core-and-custom
+      - build-windows-host
+      - build-windows-client
+      - build-android-client
+    if: needs.meta.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Compute SHA-256 checksums
+        run: |
+          cd release-artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VER: ${{ needs.meta.outputs.version }}
+          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+        run: |
+          printf '%s\n' \
+            "## PTFEnhanced ${TAG}" \
+            "" \
+            "Customized Punktfunk fork (v0.48.0 baseline) with zero-web-panel Master Password pairing (SPAKE2 + Argon2id), multi-address sequential failover, strict \`no-tun\` embedded EasyTier, GPU pre-encode DRS (with untouched official \`pf-vdisplay\`), portable Windows client (zero WinUI 3), and thin \`arm64-v8a\` Android APK." \
+            "" \
+            "### Included Assets" \
+            "- **\`ptfenhanced-host-win-x64-${VER}.zip\`** — Modified Windows 11 22H2+ Host (\`punktfunk-host.exe\` with NVENC/QSV/AMF/MF + \`punktfunk-capture-worker.exe\`). Drop-in replacement over official \`C:\\Program Files\\Punktfunk\` keeping your official signed \`pf-vdisplay\` driver and \`%ProgramData%\\punktfunk\` state intact (see bundled \`README.md\`)." \
+            "- **\`ptfenhanced-web-console-${VER}.zip\`** — Optional updated Web Console (\`.output\`) adding the Master Password card under Devices." \
+            "- **\`ptfenhanced-win-portable-${VER}-x64.zip\`** — Single portable Windows 10/11 client (\`ptfenhanced-client.exe\` + \`portable.marker\`, SDL3 + Vulkan + \`egui\` + strict \`no-tun\` EasyTier, zero WinUI 3 / MSIX / WebView2)." \
+            "- **\`ptfenhanced-android-arm64-v8a-${VER}.apk\`** — Sideloadable Android 10+ (\`arm64-v8a\`) client with zero-copy decode, transparent \`egui\` AssistiveTouch sidebar, strict \`no-tun\` EasyTier, and foreground \`KeyCaptureService\`." \
+            "- **\`SHA256SUMS.txt\`** — SHA-256 checksums for all release artifacts." \
+            > release-notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "PTFEnhanced ${TAG}" --notes-file release-notes.md
+            gh release upload "$TAG" release-artifacts/* --clobber
+          else
+            EXTRA=""
+            if [[ "$PRERELEASE" == "true" ]]; then
+              EXTRA="--prerelease"
+            fi
+            gh release create "$TAG" release-artifacts/* \
+              --title "PTFEnhanced ${TAG}" \
+              --notes-file release-notes.md \
+              --target "$GITHUB_SHA" \
+              $EXTRA
+          fi
