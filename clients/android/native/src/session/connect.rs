@@ -1212,6 +1212,21 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativePairMasterP
     .resolve::<LogErrorAndDefault>()
 }
 
+/// `NativeBridge.nativeHostSupportsStreamPolicy(handle): Boolean` — whether the connected host
+/// advertised `FEATURE_STREAM_POLICY` (PTFEnhanced live bitrate/FPS/DRS policy control).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeHostSupportsStreamPolicy(
+    _env: EnvUnowned,
+    _this: JObject,
+    handle: jlong,
+) -> jboolean {
+    jni_guard(false, || {
+        SESSIONS
+            .get(handle)
+            .is_some_and(|h| h.client.supports_stream_policy())
+    })
+}
+
 /// `NativeBridge.nativeSetStreamPolicy(handle, maxFps, scalePct, bandwidthMode, targetKbps): Boolean`
 /// — push live bandwidth mode, target FPS, and pre-encode DRS scale without reconnecting.
 #[unsafe(no_mangle)]

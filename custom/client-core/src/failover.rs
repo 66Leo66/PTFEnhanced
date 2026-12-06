@@ -10,11 +10,10 @@ use crate::model::{
     AppSettings, CredentialTtlChoice, EasyTierNetworkProfile, HostAddress, HostEntry, StreamPrefs,
 };
 use anyhow::{anyhow, Result};
-use punktfunk_core::abr::drs::filter_codecs_for_policy;
-use punktfunk_core::client::{ConnectParams, NativeClient};
+use punktfunk_core::client::NativeClient;
 use punktfunk_core::config::Mode;
 use punktfunk_core::error::PunktfunkError;
-use punktfunk_core::quic::{MasterPairOutcome, VIDEO_CAP_444};
+use punktfunk_core::quic::MasterPairOutcome;
 use punktfunk_core::reject::RejectReason;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -106,12 +105,19 @@ pub struct PairResultInfo {
     pub expires_unix: Option<i64>,
 }
 
-/// Production [`HostDialer`] backed by `punktfunk_core::client::NativeClient`.
+/// Result of an `access_only` route probe: verified host fingerprint with no display allocated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbedHost {
+    pub host_fingerprint: [u8; 32],
+}
+
+/// Production [`HostDialer`] backed by `NativeClient::probe_access` so failover verifies
+/// reachability and auth without creating a throwaway host virtual display.
 #[derive(Default)]
 pub struct LiveNativeDialer;
 
 impl HostDialer for LiveNativeDialer {
-    type Connection = NativeClient;
+    type Connection = ProbedHost;
 
     fn dial(
         &self,
@@ -119,31 +125,24 @@ impl HostDialer for LiveNativeDialer {
         dial_port: u16,
         address: &HostAddress,
         host_entry: &HostEntry,
-        prefs: &StreamPrefs,
+        _prefs: &StreamPrefs,
         settings: &AppSettings,
-        mode: Mode,
-        available_codecs: u8,
+        _mode: Mode,
+        _available_codecs: u8,
         identity: (&str, &str),
         timeout: Duration,
         cancel: Arc<AtomicBool>,
-    ) -> DialAttemptResult<NativeClient> {
-        let mut params = ConnectParams::new(dial_host, dial_port, mode, timeout);
-        params.pin = host_entry.pinned_bytes();
-        params.identity = Some((identity.0.to_string(), identity.1.to_string()));
-        params.name = Some(settings.device_name.clone());
-        params.bitrate_kbps = prefs.initial_bitrate_kbps();
-        params.fail_fast_unpaired = true;
-
-        // Official Punktfunk hosts ignore `fail_fast_unpaired` and reply with `MSG_PENDING`.
-        // Cancel this dial immediately on `MSG_PENDING` so the UI opens Host PIN pairing right away.
+    ) -> DialAttemptResult<ProbedHost> {
+        // Official hosts ignore `fail_fast_unpaired` and reply with `MSG_PENDING`.
+        // Cancel immediately on `MSG_PENDING` so the UI opens Host PIN pairing right away.
         let saw_pending = Arc::new(AtomicBool::new(false));
         let dial_cancel = Arc::new(AtomicBool::new(cancel.load(Ordering::SeqCst)));
         let saw_pending_cb = saw_pending.clone();
         let dial_cancel_cb = dial_cancel.clone();
-        params.on_pending = Some(Arc::new(move || {
+        let on_pending: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             saw_pending_cb.store(true, Ordering::SeqCst);
             dial_cancel_cb.store(true, Ordering::SeqCst);
-        }));
+        });
         let user_cancel = cancel.clone();
         let mirror_cancel = dial_cancel.clone();
         let mirror_stop = Arc::new(AtomicBool::new(false));
@@ -157,23 +156,22 @@ impl HostDialer for LiveNativeDialer {
                 std::thread::sleep(Duration::from_millis(25));
             }
         });
-        params.cancel = Some(dial_cancel);
 
-        let (codecs, preferred) = filter_codecs_for_policy(
-            available_codecs,
-            address.is_easytier(),
-            prefs.is_auto_bandwidth(),
+        let max_wire_mtu = address
+            .is_easytier()
+            .then(|| settings.clamped_easytier_mtu());
+        let res = NativeClient::probe_access(
+            dial_host,
+            dial_port,
+            identity,
+            host_entry.pinned_bytes(),
+            &settings.device_name,
+            timeout,
+            max_wire_mtu,
+            true,
+            Some(on_pending),
+            Some(dial_cancel),
         );
-        params.video_codecs = codecs;
-        params.preferred_codec = preferred;
-        if prefs.hevc_444 {
-            params.video_caps |= VIDEO_CAP_444;
-        }
-        if address.is_easytier() {
-            params.max_wire_mtu = Some(settings.clamped_easytier_mtu());
-        }
-
-        let res = NativeClient::connect(params);
         mirror_stop.store(true, Ordering::Relaxed);
 
         if saw_pending.load(Ordering::SeqCst) {
@@ -185,11 +183,7 @@ impl HostDialer for LiveNativeDialer {
         }
 
         match res {
-            Ok(client) => {
-                // Immediately push the host's live StreamPolicy (FPS cap / DRS scale / BW mode).
-                let _ = client.set_stream_policy(prefs.to_wire_policy());
-                DialAttemptResult::Connected(client)
-            }
+            Ok(host_fingerprint) => DialAttemptResult::Connected(ProbedHost { host_fingerprint }),
             Err(PunktfunkError::Rejected(RejectReason::AccessExpired, msg)) => {
                 DialAttemptResult::AuthRequired {
                     kind: AuthErrorKind::CredentialExpired,

@@ -15,7 +15,7 @@ pub use easytier::{
 };
 pub use failover::{
     AuthErrorKind, ConnectOutcome, ConnectProgress, ConnectTarget, DialAttemptResult,
-    FailoverOrchestrator, HostDialer, LiveNativeDialer, PairResultInfo,
+    FailoverOrchestrator, HostDialer, LiveNativeDialer, PairResultInfo, ProbedHost,
 };
 pub use model::{
     AppSettings, BandwidthMode, ClientConfigData, CredentialTtlChoice, DrsMode, DrsScale,

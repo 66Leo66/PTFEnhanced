@@ -539,9 +539,6 @@ impl AndroidCustomRuntime {
                             .iter()
                             .map(|b| format!("{b:02x}"))
                             .collect();
-                        // Drop the probe session so `libpunktfunk_android.so` owns the live video/audio
-                        // session while the EasyTier port_forward lease stays active.
-                        drop(connection);
                         let (dial_host, dial_port, route_label, wire_mtu_cap) = match &address {
                             HostAddress::Direct { host, port, .. } => {
                                 (host.clone(), *port, format!("Direct · {host}"), 0)
@@ -1290,24 +1287,48 @@ mod jni_exports {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeUpdateTelemetry(
+    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeSetHostCapabilities(
         _env: EnvUnowned,
         _this: JObject,
+        supports_stream_policy: jboolean,
+    ) {
+        with_runtime(|rt| {
+            rt.ui_state.overlay.host_supports_stream_policy = supports_stream_policy;
+        });
+    }
+
+    #[unsafe(no_mangle)]
+    #[allow(clippy::too_many_arguments)]
+    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeUpdateTelemetry<
+        'local,
+    >(
+        mut env: EnvUnowned<'local>,
+        _this: JObject<'local>,
         rtt_ms: jint,
         bitrate_mbps: jfloat,
         fps: jint,
         decode_ms: jfloat,
         loss_pct: jfloat,
         fec_pct: jint,
+        drs_scale_pct: jint,
+        codec: JString<'local>,
     ) {
-        with_runtime(|rt| {
-            let t = &mut rt.ui_state.overlay.telemetry;
-            t.rtt_ms = rtt_ms.max(0) as u32;
-            t.bitrate_mbps = bitrate_mbps.max(0.0);
-            t.fps = fps.max(0) as u32;
-            t.decode_ms = decode_ms.max(0.0);
-            t.loss_pct = loss_pct.max(0.0);
-            t.fec_pct = fec_pct.clamp(0, 100) as u8;
+        let _ = env.with_env(|env| -> jni::errors::Result<()> {
+            let codec_str = codec.try_to_string(env).unwrap_or_default();
+            with_runtime(|rt| {
+                let t = &mut rt.ui_state.overlay.telemetry;
+                t.rtt_ms = rtt_ms.max(0) as u32;
+                t.bitrate_mbps = bitrate_mbps.max(0.0);
+                t.fps = fps.max(0) as u32;
+                t.decode_ms = decode_ms.max(0.0);
+                t.loss_pct = loss_pct.max(0.0);
+                t.fec_pct = fec_pct.clamp(0, 100) as u8;
+                t.drs_scale_pct = drs_scale_pct.clamp(50, 100) as u8;
+                if !codec_str.is_empty() {
+                    t.codec = codec_str;
+                }
+            });
+            Ok(())
         });
     }
 

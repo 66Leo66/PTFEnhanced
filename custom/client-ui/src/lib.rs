@@ -359,4 +359,44 @@ mod tests {
         state.selected_host_id = Some("h1".into());
         check_no_overflow(&ctx, &mut state, "ime_open_host_detail");
     }
+
+    #[test]
+    fn standard_host_sidebar_renders_without_stream_policy_controls() {
+        let ctx = egui::Context::default();
+        theme::apply_ptfenhanced_theme(&ctx);
+        fonts::install_fonts(&ctx, None);
+
+        let data = sample_data();
+        let status_fn = |_: &str| EasyTierStatus::Idle;
+        let mut state = AppUiState::new(PlatformKind::Android);
+        state.in_stream = true;
+        state.overlay.sidebar_open = true;
+        state.overlay.host_supports_stream_policy = false;
+        state.overlay.live_prefs.stats_hud = pf_custom_client_core::StatsHudMode::Detailed;
+        state.overlay.telemetry = StreamHudTelemetry {
+            host_name: "OfficialHost".into(),
+            route_label: "Direct · 10.0.0.5".into(),
+            rtt_ms: 6,
+            bitrate_mbps: 18.4,
+            fps: 60,
+            drs_scale_pct: 100,
+            loss_pct: 0.0,
+            fec_pct: 0,
+            decode_ms: 1.8,
+            codec: "HEVC".into(),
+        };
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(840.0, 390.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |c| {
+            let actions = render_ui(c, &mut state, &data, &status_fn);
+            assert!(actions.is_empty());
+        });
+        assert!(!out.shapes.is_empty());
+    }
 }

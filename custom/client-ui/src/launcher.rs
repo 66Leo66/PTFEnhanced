@@ -1101,7 +1101,162 @@ pub fn render_stream_prefs_controls(ui: &mut Ui, prefs: &mut StreamPrefs) -> boo
     );
 
     ui.add_space(6.0);
-    ui.label(RichText::new("Default Mouse Mode").strong().size(13.0));
+    if render_mouse_mode_controls(ui, prefs) {
+        changed = true;
+    }
+
+    changed
+}
+
+/// Live in-stream Network & Quality controls inside the slide-over sidebar.
+/// Hides PTFEnhanced-only mid-stream policy controls when connected to a standard host.
+pub fn render_in_stream_prefs_controls(
+    ui: &mut Ui,
+    prefs: &mut StreamPrefs,
+    host_supports_stream_policy: bool,
+) -> bool {
+    let mut changed = false;
+
+    if host_supports_stream_policy {
+        ui.label(RichText::new("Bandwidth Mode").strong().size(13.0));
+        ui.horizontal_wrapped(|ui| {
+            let is_auto = matches!(prefs.bandwidth_mode, BandwidthMode::Auto);
+            if icon_text_button(
+                ui,
+                "✦",
+                "Auto (Adaptive)",
+                if is_auto {
+                    ButtonTone::ActiveSegment
+                } else {
+                    ButtonTone::Secondary
+                },
+            )
+            .clicked()
+                && !is_auto
+            {
+                prefs.bandwidth_mode = BandwidthMode::Auto;
+                changed = true;
+            }
+            if icon_text_button(
+                ui,
+                "⚡",
+                "Fixed (Manual)",
+                if !is_auto {
+                    ButtonTone::ActiveSegment
+                } else {
+                    ButtonTone::Secondary
+                },
+            )
+            .clicked()
+                && is_auto
+            {
+                prefs.bandwidth_mode = BandwidthMode::Fixed(prefs.fixed_bitrate_kbps.max(5_000));
+                changed = true;
+            }
+        });
+
+        if let BandwidthMode::Fixed(ref mut kbps) = prefs.bandwidth_mode {
+            let mut mbps = (*kbps / 1_000).clamp(5, 150);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(egui::Slider::new(&mut mbps, 5..=150).suffix(" Mbps"))
+                    .changed()
+                {
+                    *kbps = mbps * 1_000;
+                    prefs.fixed_bitrate_kbps = *kbps;
+                    changed = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for preset in BANDWIDTH_PRESETS_MBPS {
+                    let active = *kbps == preset * 1_000;
+                    if icon_text_button(
+                        ui,
+                        "⚡",
+                        &format!("{preset}M"),
+                        if active {
+                            ButtonTone::ActiveSegment
+                        } else {
+                            ButtonTone::Secondary
+                        },
+                    )
+                    .clicked()
+                    {
+                        *kbps = preset * 1_000;
+                        prefs.fixed_bitrate_kbps = *kbps;
+                        changed = true;
+                    }
+                }
+            });
+        }
+
+        ui.add_space(6.0);
+        ui.label(RichText::new("Target Framerate (FPS)").strong().size(13.0));
+        ui.horizontal_wrapped(|ui| {
+            for fps in TargetFps::ALL {
+                let icon = match fps {
+                    TargetFps::Native => "🖥",
+                    TargetFps::Fps120 => "⚡",
+                    _ => "⏱",
+                };
+                let tone = if prefs.target_fps == fps {
+                    ButtonTone::ActiveSegment
+                } else {
+                    ButtonTone::Secondary
+                };
+                if icon_text_button(ui, icon, fps.label(), tone).clicked() && prefs.target_fps != fps
+                {
+                    prefs.target_fps = fps;
+                    changed = true;
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.label(RichText::new("Quality Scale (DRS Clarity)").strong().size(13.0));
+        ui.horizontal_wrapped(|ui| {
+            for (mode, icon, label) in [
+                (DrsMode::Auto, "✦", "Auto"),
+                (DrsMode::Manual(DrsScale::Full), "▣", "100%"),
+                (DrsMode::Manual(DrsScale::ThreeQuarter), "◩", "75%"),
+                (DrsMode::Manual(DrsScale::Half), "◫", "50%"),
+            ] {
+                let tone = if prefs.quality_scale == mode {
+                    ButtonTone::ActiveSegment
+                } else {
+                    ButtonTone::Secondary
+                };
+                if icon_text_button(ui, icon, label, tone).clicked() && prefs.quality_scale != mode
+                {
+                    prefs.quality_scale = mode;
+                    changed = true;
+                }
+            }
+        });
+    } else {
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Standard Punktfunk host detected — live bitrate, FPS & scale controls require a PTFEnhanced host.",
+                )
+                .size(12.0)
+                .color(theme::TEXT_MUTED),
+            )
+            .wrap(),
+        );
+    }
+
+    ui.add_space(6.0);
+    if render_mouse_mode_controls(ui, prefs) {
+        changed = true;
+    }
+
+    changed
+}
+
+fn render_mouse_mode_controls(ui: &mut Ui, prefs: &mut StreamPrefs) -> bool {
+    let mut changed = false;
+    ui.label(RichText::new("Mouse Mode").strong().size(13.0));
     ui.horizontal_wrapped(|ui| {
         for (mode, icon, label) in [
             (MouseMode::Desktop, "🖱", "Desktop"),
@@ -1118,7 +1273,6 @@ pub fn render_stream_prefs_controls(ui: &mut Ui, prefs: &mut StreamPrefs) -> boo
             }
         }
     });
-
     changed
 }
 

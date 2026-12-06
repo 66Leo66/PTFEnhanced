@@ -25,13 +25,16 @@ object CustomUiBridge {
     external fun nativeToggleSidebar(): Boolean
     external fun nativeSetInStream(inStream: Boolean, hostName: String, routeLabel: String)
     external fun nativeStreamEnded(errorMsg: String)
+    external fun nativeSetHostCapabilities(supportsStreamPolicy: Boolean)
     external fun nativeUpdateTelemetry(
         rttMs: Int,
         bitrateMbps: Float,
         fps: Int,
         decodeMs: Float,
         lossPct: Float,
-        fecPct: Int
+        fecPct: Int,
+        drsScalePct: Int,
+        codec: String
     )
     external fun nativeRenderGlFrame(
         width: Int,

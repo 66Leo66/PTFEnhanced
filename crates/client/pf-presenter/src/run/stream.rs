@@ -739,11 +739,13 @@ impl Shell {
         // Read the mgmt port before `c` is moved into `st` — the Welcome's
         // library address, which the binary persists so it survives without mDNS.
         let mgmt_port = c.mgmt_port();
+        let supports_policy = c.supports_stream_policy();
         st.connector = Some(c);
         if let Some(f) = self.opts.on_connected.as_mut() {
             f(fingerprint, mgmt_port);
         }
         if let Some(o) = self.overlay.as_mut() {
+            o.set_host_supports_stream_policy(supports_policy);
             o.session_phase(SessionPhase::Streaming);
         }
     }

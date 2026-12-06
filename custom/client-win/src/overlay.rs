@@ -292,9 +292,6 @@ impl PtfEnhancedOverlay {
                         easytier_lease,
                     } => {
                         let fp_hex = hex::encode(connection.host_fingerprint);
-                        // Close the probe connection so `pf-presenter`'s session takes over cleanly
-                        // while the EasyTier port_forward lease stays warm & active.
-                        drop(connection);
                         let (dial_host, dial_port, route_label, wire_mtu_cap) = match &address {
                             HostAddress::Direct { host, port, .. } => {
                                 (host.clone(), *port, format!("Direct · {host}"), None)
@@ -827,6 +824,11 @@ impl Overlay for PtfEnhancedOverlay {
                 t.drs_scale_pct = pct;
             }
         }
+        self.needs_redraw = true;
+    }
+
+    fn set_host_supports_stream_policy(&mut self, supported: bool) {
+        self.ui_state.overlay.host_supports_stream_policy = supported;
         self.needs_redraw = true;
     }
 

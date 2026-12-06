@@ -18,6 +18,7 @@ object NativeBridge {
     external fun nativeDisconnectQuit(handle: Long)
     external fun nativeClose(handle: Long)
 
+    external fun nativeHostSupportsStreamPolicy(handle: Long): Boolean
     external fun nativeSetStreamPolicy(
         handle: Long,
         maxFps: Int,
@@ -44,6 +45,10 @@ object NativeBridge {
         surfaceH: Int
     )
 
+    external fun nativeVideoSize(handle: Long): IntArray?
+    external fun nativeVideoDecodedSize(handle: Long): IntArray?
+    external fun nativeVideoCodecLabel(handle: Long): String
+    external fun nativeVideoSourceCrop(handle: Long, left: Float, top: Float, right: Float, bottom: Float)
     external fun nativeVideoSurfaceSize(handle: Long, width: Int, height: Int)
     external fun nativeStopVideo(handle: Long)
 
@@ -86,6 +91,9 @@ object NativeBridge {
     external fun nativeSendPointerButton(handle: Long, button: Int, down: Boolean)
     external fun nativeSendKey(handle: Long, vk: Int, down: Boolean, mods: Int)
 
+    const val STAT_WINDOW_MS = 0
+    const val STAT_RECEIVED_FPS = 1
+    const val STAT_DECODED_FPS = 2
     const val STAT_PRESENTED_FPS = 3
     const val STAT_MBPS = 4
     const val STAT_DECODE_MS = 11

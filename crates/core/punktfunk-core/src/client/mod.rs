@@ -1021,9 +1021,19 @@ impl NativeClient {
             .map_err(|_| PunktfunkError::Closed)
     }
 
+    /// Whether the connected host advertised `FEATURE_STREAM_POLICY` (live bitrate, FPS cap, and
+    /// pre-encode DRS scale updates). False on unmodified official hosts.
+    pub fn supports_stream_policy(&self) -> bool {
+        self.features
+            .has(crate::quic::v2::registry::FEATURE_STREAM_POLICY)
+    }
+
     /// Push live adaptive bandwidth, target FPS, and pre-encode DRS scale preferences without
     /// altering virtual display topology.
     pub fn set_stream_policy(&self, policy: crate::quic::StreamPolicy) -> Result<()> {
+        if !self.supports_stream_policy() {
+            return Err(PunktfunkError::Unsupported("stream policy"));
+        }
         if !policy.valid() {
             return Err(PunktfunkError::InvalidArg("bad StreamPolicy"));
         }

@@ -7,7 +7,7 @@
 //!   slide-over sidebar.
 //! - Every single control in the sidebar displays BOTH an icon AND a clear text label.
 
-use crate::launcher::render_stream_prefs_controls;
+use crate::launcher::render_in_stream_prefs_controls;
 use crate::state::{AppUiState, PlatformKind, SpecialKeyCombo, UiAction};
 use crate::theme;
 use crate::widgets::{icon_text_button, icon_toggle_row, sidebar_action_button, status_badge, ButtonTone};
@@ -50,6 +50,8 @@ pub struct StreamOverlayState {
     pub last_dock_interaction: Instant,
     pub live_prefs: StreamPrefs,
     pub telemetry: StreamHudTelemetry,
+    /// Whether the connected host advertised `FEATURE_STREAM_POLICY`.
+    pub host_supports_stream_policy: bool,
 }
 
 impl Default for StreamOverlayState {
@@ -64,6 +66,7 @@ impl Default for StreamOverlayState {
                 drs_scale_pct: 100,
                 ..Default::default()
             },
+            host_supports_stream_policy: true,
         }
     }
 }
@@ -98,6 +101,22 @@ fn render_stats_hud(ctx: &egui::Context, state: &AppUiState) {
     }
     let t = &overlay.telemetry;
     let insets = state.safe_insets;
+    let summary = if overlay.host_supports_stream_policy {
+        format!(
+            "● {} · {} ms · {} FPS · {:.1} Mbps · {}%",
+            t.route_label,
+            t.rtt_ms,
+            t.fps,
+            t.bitrate_mbps,
+            t.drs_scale_pct.max(50),
+        )
+    } else {
+        format!(
+            "● {} · {} ms · {} FPS · {:.1} Mbps",
+            t.route_label, t.rtt_ms, t.fps, t.bitrate_mbps,
+        )
+    };
+    let codec_label = if t.codec.is_empty() { "—" } else { &t.codec };
     egui::Area::new("ptfenhanced_stats_hud".into())
         .order(Order::Foreground)
         .fixed_pos(Pos2::new(14.0 + insets.left, 14.0 + insets.top))
@@ -110,23 +129,16 @@ fn render_stats_hud(ctx: &egui::Context, state: &AppUiState) {
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new(format!(
-                            "● {} · {} ms · {} FPS · {:.1} Mbps · {}%",
-                            t.route_label,
-                            t.rtt_ms,
-                            t.fps,
-                            t.bitrate_mbps,
-                            t.drs_scale_pct.max(50),
-                        ))
-                        .monospace()
-                        .size(12.0)
-                        .color(theme::TEXT_PRIMARY),
+                        RichText::new(summary)
+                            .monospace()
+                            .size(12.0)
+                            .color(theme::TEXT_PRIMARY),
                     );
                     if mode == StatsHudMode::Detailed {
                         ui.label(
                             RichText::new(format!(
                                 "Codec: {} · Decode: {:.1} ms · Loss: {:.2}% · FEC: {}%",
-                                t.codec, t.decode_ms, t.loss_pct, t.fec_pct
+                                codec_label, t.decode_ms, t.loss_pct, t.fec_pct
                             ))
                             .monospace()
                             .size(11.5)
@@ -296,18 +308,26 @@ fn render_slide_over_sidebar(
                     }
                 });
             });
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!(
+            let header_stats = if state.overlay.host_supports_stream_policy {
+                format!(
                     "📊  {} ms · {:.1} Mbps · {}% Scale · {} FPS",
                     t.rtt_ms,
                     t.bitrate_mbps,
                     t.drs_scale_pct.max(50),
                     t.fps
-                ))
-                .monospace()
-                .size(11.5)
-                .color(theme::TEXT_MUTED),
+                )
+            } else {
+                format!(
+                    "📊  {} ms · {:.1} Mbps · {} FPS",
+                    t.rtt_ms, t.bitrate_mbps, t.fps
+                )
+            };
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(header_stats)
+                    .monospace()
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
             );
             ui.separator();
 
@@ -321,10 +341,17 @@ fn render_slide_over_sidebar(
                 );
                 ui.add_space(4.0);
                 let prev_mouse = state.overlay.live_prefs.mouse_mode;
-                if render_stream_prefs_controls(ui, &mut state.overlay.live_prefs) {
-                    actions.push(UiAction::UpdateLiveStreamPrefs(
-                        state.overlay.live_prefs.clone(),
-                    ));
+                let supports_policy = state.overlay.host_supports_stream_policy;
+                if render_in_stream_prefs_controls(
+                    ui,
+                    &mut state.overlay.live_prefs,
+                    supports_policy,
+                ) {
+                    if supports_policy {
+                        actions.push(UiAction::UpdateLiveStreamPrefs(
+                            state.overlay.live_prefs.clone(),
+                        ));
+                    }
                     if state.overlay.live_prefs.mouse_mode != prev_mouse {
                         actions.push(UiAction::SetMouseMode(state.overlay.live_prefs.mouse_mode));
                     }

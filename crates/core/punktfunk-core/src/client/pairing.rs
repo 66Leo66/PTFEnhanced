@@ -304,7 +304,7 @@ impl NativeClient {
                         }
                     })?;
                 let host_fp = observed.lock().unwrap().ok_or(PunktfunkError::Crypto)?;
-                match knock_once(&conn, name).await {
+                match knock_once(&conn, name, false, None).await {
                     Ok(()) => {
                         conn.close(crate::quic::QUIT_CLOSE_CODE.into(), b"access only");
                         Ok(host_fp)
@@ -345,11 +345,107 @@ impl NativeClient {
             outcome
         })
     }
+
+    /// Lightweight `access_only` probe for route failover: verifies reachability, host
+    /// fingerprint, and pairing status without taking a session slot or creating a host display.
+    #[allow(clippy::too_many_arguments)]
+    pub fn probe_access(
+        host: &str,
+        port: u16,
+        identity: (&str, &str),
+        pin: Option<[u8; 32]>,
+        name: &str,
+        timeout: Duration,
+        max_wire_mtu: Option<u16>,
+        fail_fast_unpaired: bool,
+        on_pending: Option<Arc<dyn Fn() + Send + Sync>>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<[u8; 32]> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(PunktfunkError::Io)?;
+        rt.block_on(async move {
+            let remote = dial_addr(host, port).await?;
+            let (ep_res, observed) = endpoint::client_shared_with_mtu(
+                pin,
+                Some(identity),
+                &[crate::quic::v2::registry::ALPN],
+                remote.ip(),
+                false,
+                max_wire_mtu,
+            );
+            let (ep, _media) =
+                ep_res.map_err(|e| PunktfunkError::Io(std::io::Error::other(e.to_string())))?;
+            let knock = async {
+                let conn = ep
+                    .connect(remote, "punktfunk")
+                    .map_err(|_| PunktfunkError::InvalidArg("connect"))?
+                    .await
+                    .map_err(|e| {
+                        let seen = *observed.lock().unwrap();
+                        if let (Some(expected), Some(got)) = (pin, seen) {
+                            if got != expected {
+                                return PunktfunkError::Crypto;
+                            }
+                        }
+                        if endpoint::refused_alpn(&e) {
+                            PunktfunkError::Rejected(
+                                crate::reject::RejectReason::WireVersionMismatch,
+                                String::new(),
+                            )
+                        } else {
+                            PunktfunkError::Io(std::io::Error::other(e.to_string()))
+                        }
+                    })?;
+                let host_fp = observed.lock().unwrap().ok_or(PunktfunkError::Crypto)?;
+                match knock_once(&conn, name, fail_fast_unpaired, on_pending.as_deref()).await {
+                    Ok(()) => {
+                        conn.close(crate::quic::QUIT_CLOSE_CODE.into(), b"access probe");
+                        Ok(host_fp)
+                    }
+                    Err(e) => {
+                        if conn.close_reason().is_none() {
+                            let _ = tokio::time::timeout(Duration::from_millis(300), conn.closed())
+                                .await;
+                        }
+                        if access_granted(&conn) {
+                            return Ok(host_fp);
+                        }
+                        Err(match reject_from_close(&conn) {
+                            Some((r, said)) => PunktfunkError::Rejected(r, said),
+                            None => e,
+                        })
+                    }
+                }
+            };
+            let cancelled = async {
+                let Some(cancel) = &cancel else {
+                    return std::future::pending().await;
+                };
+                while !cancel.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            };
+            let outcome = tokio::select! {
+                r = tokio::time::timeout(timeout, knock) => r.unwrap_or(Err(PunktfunkError::Timeout)),
+                () = cancelled => Err(PunktfunkError::Timeout),
+            };
+            ep.close(crate::quic::QUIT_CLOSE_CODE.into(), b"access probe done");
+            let _ = tokio::time::timeout(Duration::from_millis(300), ep.wait_idle()).await;
+            outcome
+        })
+    }
 }
 
 /// Send an access-only hello and wait. `Ok` is an older host's `ServerHello`; a host that
 /// knows the field answers by closing, which surfaces here as the read error.
-async fn knock_once(conn: &quinn::Connection, name: &str) -> Result<()> {
+async fn knock_once(
+    conn: &quinn::Connection,
+    name: &str,
+    fail_fast_unpaired: bool,
+    on_pending: Option<&(dyn Fn() + Send + Sync)>,
+) -> Result<()> {
     use crate::quic::v2::hello::{ClientHello, ServerHello};
     use crate::quic::v2::{io as v2io, msg::V2Message, registry};
     let (mut send, recv) = conn
@@ -358,6 +454,10 @@ async fn knock_once(conn: &quinn::Connection, name: &str) -> Result<()> {
         .map_err(|e| PunktfunkError::Io(std::io::Error::other(e.to_string())))?;
     v2io::write_stream_type(&mut send, registry::STREAM_CONTROL).await?;
     let mut recv = v2io::FrameReader::new(recv);
+    let mut features = crate::quic::v2::features::FeatureSet::default();
+    if fail_fast_unpaired {
+        features = features.with(registry::FEATURE_FAIL_FAST_AUTH);
+    }
     // A mode, codec and suite an older host can admit, so it reaches its `ServerHello`.
     let hello = ClientHello {
         hello: crate::quic::Hello {
@@ -394,7 +494,7 @@ async fn knock_once(conn: &quinn::Connection, name: &str) -> Result<()> {
         slices: 0,
         resume: None,
         suites: vec![crate::crypto::MediaSuite::Aes128Gcm],
-        features: Default::default(),
+        features,
         profile: None,
         access_only: true,
         screens: Vec::new(),
@@ -409,6 +509,9 @@ async fn knock_once(conn: &quinn::Connection, name: &str) -> Result<()> {
             ServerHello::TYPE => return Ok(()),
             registry::MSG_PENDING if !std::mem::replace(&mut waiting, true) => {
                 tracing::info!("the host is waiting for this device to be approved");
+                if let Some(cb) = on_pending {
+                    cb();
+                }
             }
             _ => {}
         }

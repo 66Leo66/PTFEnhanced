@@ -263,6 +263,9 @@ pub trait Overlay {
 
     /// Receive 1 Hz live stream telemetry (`StatsSnapshot`) for sidebar badges and Stats HUD.
     fn update_live_telemetry(&mut self, _snapshot: &punktfunk_core::hud::StatsSnapshot) {}
+
+    /// Tell the overlay whether the connected host supports live `StreamPolicy` updates.
+    fn set_host_supports_stream_policy(&mut self, _supported: bool) {}
 }
 
 /// Live mid-stream commands emitted by custom overlays (e.g. `custom/client-ui` sidebar).

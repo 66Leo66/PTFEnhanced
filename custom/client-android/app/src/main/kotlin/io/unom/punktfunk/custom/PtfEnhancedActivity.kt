@@ -4,6 +4,7 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Color
+import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -11,6 +12,8 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.view.Display
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
@@ -67,9 +70,19 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     @Volatile
     private var hostSupportsTouch = false
     @Volatile
+    private var hostSupportsStreamPolicy = false
+    @Volatile
     private var gameCaptureMode = false
     @Volatile
     private var statsHudTier = 0
+    @Volatile
+    private var streamModeWidth = 0
+    @Volatile
+    private var streamModeHeight = 0
+    @Volatile
+    private var streamVideoWidth = 0
+    @Volatile
+    private var streamVideoHeight = 0
 
     private var lastTouchX = 0f
     private var lastTouchY = 0f
@@ -82,27 +95,66 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 teardownStream(deliberate = false, errorMsg = "Stream disconnected.")
                 return
             }
-            if (statsHudTier > 0) {
-                val panelHz = panelRefreshRateHz()
-                NativeBridge.nativeVideoStatsLines(h, statsHudTier, false, panelHz, panelHz, null)
-                val sample = NativeBridge.nativeVideoStatsSample(h)
-                if (sample != null && sample.size > NativeBridge.STAT_RTT_MS) {
-                    val fps = sample[NativeBridge.STAT_PRESENTED_FPS].coerceAtLeast(0f).roundToInt()
-                    val mbps = sample[NativeBridge.STAT_MBPS].coerceAtLeast(0f)
-                    val decodeMs = sample[NativeBridge.STAT_DECODE_MS].coerceAtLeast(0f)
-                    val lost = sample[NativeBridge.STAT_LOST].coerceAtLeast(0f)
-                    val fec = sample[NativeBridge.STAT_FEC].coerceAtLeast(0f)
-                    val rtt = sample[NativeBridge.STAT_RTT_MS].coerceAtLeast(0f).roundToInt()
-                    CustomUiBridge.nativeUpdateTelemetry(
-                        rtt,
-                        mbps,
-                        fps,
-                        decodeMs,
-                        lost,
-                        fec.roundToInt().coerceIn(0, 100)
-                    )
-                    overlayView.requestRedraw()
+
+            // Refresh aspect-fit layout if decoded picture dimensions changed (e.g., mode switch).
+            val decoded = NativeBridge.nativeVideoDecodedSize(h)
+            if (decoded != null && decoded.size >= 2 && decoded[0] > 0 && decoded[1] > 0) {
+                if (decoded[0] != streamVideoWidth || decoded[1] != streamVideoHeight) {
+                    streamVideoWidth = decoded[0]
+                    streamVideoHeight = decoded[1]
+                    updateVideoSurfaceLayout()
                 }
+            }
+
+            // Always sample 1 Hz telemetry so both the sidebar header and optional HUD stay live.
+            val panelHz = panelRefreshRateHz()
+            val queryTier = statsHudTier.coerceAtLeast(1)
+            NativeBridge.nativeVideoStatsLines(h, queryTier, false, panelHz, panelHz, "")
+            val sample = NativeBridge.nativeVideoStatsSample(h)
+            if (sample != null && sample.size > NativeBridge.STAT_RTT_MS) {
+                val rawFps = when {
+                    sample[NativeBridge.STAT_PRESENTED_FPS] >= 0f -> sample[NativeBridge.STAT_PRESENTED_FPS]
+                    sample[NativeBridge.STAT_DECODED_FPS] >= 0f -> sample[NativeBridge.STAT_DECODED_FPS]
+                    else -> sample[NativeBridge.STAT_RECEIVED_FPS]
+                }
+                val fps = rawFps.coerceAtLeast(0f).roundToInt()
+                val mbps = sample[NativeBridge.STAT_MBPS].coerceAtLeast(0f)
+                val decodeMs = sample[NativeBridge.STAT_DECODE_MS].coerceAtLeast(0f)
+                val windowSecs = (sample[NativeBridge.STAT_WINDOW_MS].coerceAtLeast(1f)) / 1000f
+                val receivedFrames = sample[NativeBridge.STAT_RECEIVED_FPS].coerceAtLeast(0f) * windowSecs
+                val lostFrames = sample[NativeBridge.STAT_LOST].coerceAtLeast(0f)
+                val fecFrames = sample[NativeBridge.STAT_FEC].coerceAtLeast(0f)
+                val totalFrames = receivedFrames + lostFrames
+                val lossPct = if (totalFrames > 0f) {
+                    (lostFrames * 100f / totalFrames).coerceIn(0f, 100f)
+                } else {
+                    0f
+                }
+                val fecPct = if (totalFrames > 0f) {
+                    (fecFrames * 100f / totalFrames).roundToInt().coerceIn(0, 100)
+                } else {
+                    0
+                }
+                val rtt = sample[NativeBridge.STAT_RTT_MS].coerceAtLeast(0f).roundToInt()
+                val drsScalePct = if (hostSupportsStreamPolicy &&
+                    decoded != null && decoded.size >= 2 && decoded[0] > 0 && streamModeWidth > 0
+                ) {
+                    ((decoded[0] * 100L) / streamModeWidth.toLong()).toInt().coerceIn(50, 100)
+                } else {
+                    100
+                }
+                val codec = NativeBridge.nativeVideoCodecLabel(h)
+                CustomUiBridge.nativeUpdateTelemetry(
+                    rtt,
+                    mbps,
+                    fps,
+                    decodeMs,
+                    lossPct,
+                    fecPct,
+                    drsScalePct,
+                    codec
+                )
+                overlayView.requestRedraw()
             }
             mainHandler.postDelayed(this, 1000L)
         }
@@ -144,7 +196,8 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             videoSurface,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
             )
         )
         rootLayout.addView(
@@ -154,6 +207,11 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
+        rootLayout.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+            if (r - l != or - ol || b - t != ob - ot) {
+                updateVideoSurfaceLayout()
+            }
+        }
         setContentView(rootLayout)
 
         onBackPressedDispatcher.addCallback(
@@ -268,14 +326,77 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     private fun isTablet(): Boolean = resources.configuration.smallestScreenWidthDp >= 600
 
-    private fun panelRefreshRateHz(): Float {
-        val hz = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            display?.refreshRate
+    private fun activeDisplay(): Display? {
+        val attached = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display
         } else {
             @Suppress("DEPRECATION")
-            windowManager.defaultDisplay?.refreshRate
+            windowManager.defaultDisplay
+        }
+        return attached ?: getSystemService(DisplayManager::class.java)
+            ?.getDisplay(Display.DEFAULT_DISPLAY)
+    }
+
+    private fun panelRefreshRateHz(): Float {
+        val d = activeDisplay()
+        val mode = d?.mode
+        val hz = if (d != null && mode != null) {
+            d.supportedModes
+                .filter { it.physicalWidth == mode.physicalWidth && it.physicalHeight == mode.physicalHeight }
+                .maxOfOrNull { it.refreshRate }
+                ?: d.refreshRate
+        } else {
+            d?.refreshRate
         }
         return (hz ?: 60f).coerceIn(30f, 240f)
+    }
+
+    private fun resolveNativeDisplayMode(): Triple<Int, Int, Int> {
+        val d = activeDisplay()
+        val rawW: Int
+        val rawH: Int
+        if (d != null) {
+            val m = d.mode
+            rawW = m.physicalWidth
+            rawH = m.physicalHeight
+        } else {
+            val dm = resources.displayMetrics
+            rawW = dm.widthPixels
+            rawH = dm.heightPixels
+        }
+        var longEdge = max(rawW, rawH).coerceAtLeast(1280)
+        var shortEdge = min(rawW, rawH).coerceAtLeast(720)
+        // Cap proportionally above 4K so the aspect ratio never distorts.
+        if (longEdge > 3840 || shortEdge > 2160) {
+            val scale = min(3840f / longEdge.toFloat(), 2160f / shortEdge.toFloat())
+            longEdge = (longEdge * scale).roundToInt()
+            shortEdge = (shortEdge * scale).roundToInt()
+        }
+        val reqW = (longEdge and 1.inv()).coerceAtLeast(640)
+        val reqH = (shortEdge and 1.inv()).coerceAtLeast(360)
+        val hz = panelRefreshRateHz().roundToInt().coerceIn(30, 240)
+        return Triple(reqW, reqH, hz)
+    }
+
+    private fun updateVideoSurfaceLayout() {
+        if (!streamingForeground) return
+        val vw = streamVideoWidth
+        val vh = streamVideoHeight
+        val containerW = rootLayout.width
+        val containerH = rootLayout.height
+        if (vw <= 0 || vh <= 0 || containerW <= 0 || containerH <= 0) return
+
+        val scale = min(containerW.toFloat() / vw.toFloat(), containerH.toFloat() / vh.toFloat())
+        val dstW = (vw * scale).roundToInt().coerceIn(1, containerW)
+        val dstH = (vh * scale).roundToInt().coerceIn(1, containerH)
+        val cur = videoSurface.layoutParams as? FrameLayout.LayoutParams
+        if (cur == null || cur.width != dstW || cur.height != dstH || cur.gravity != Gravity.CENTER) {
+            videoSurface.layoutParams = FrameLayout.LayoutParams(dstW, dstH, Gravity.CENTER)
+        }
+        val h = sessionHandle
+        if (h != 0L) {
+            NativeBridge.nativeVideoSourceCrop(h, 0f, 0f, 1f, 1f)
+        }
     }
 
     private fun setStreamingUiState(active: Boolean) {
@@ -288,6 +409,9 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
         applyOrientationAndSystemBars()
+        if (active) {
+            updateVideoSurfaceLayout()
+        }
         overlayView.requestRedraw()
     }
 
@@ -339,14 +463,12 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             else -> 0
         }
 
-        val dm = resources.displayMetrics
-        val longEdge = max(dm.widthPixels, dm.heightPixels).coerceAtLeast(1280)
-        val shortEdge = min(dm.widthPixels, dm.heightPixels).coerceAtLeast(720)
-        // Request standard landscape resolution aligned to even dimensions.
-        val reqW = (longEdge and 1.inv()).coerceAtMost(2560)
-        val reqH = (shortEdge and 1.inv()).coerceAtMost(1440)
-        val panelHz = panelRefreshRateHz().roundToInt().coerceIn(30, 120)
+        val (reqW, reqH, panelHz) = resolveNativeDisplayMode()
         val reqFps = if (maxFps > 0) min(maxFps, panelHz) else panelHz
+        streamModeWidth = reqW
+        streamModeHeight = reqH
+        streamVideoWidth = reqW
+        streamVideoHeight = reqH
 
         setStreamingUiState(true)
 
@@ -397,14 +519,28 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
 
             sessionHandle = handle
             hostSupportsTouch = NativeBridge.nativeHostSupportsTouch(handle)
-            NativeBridge.nativeSetStreamPolicy(handle, maxFps, scalePct, bandwidthMode, targetKbps)
-            NativeBridge.nativeSetVideoStatsEnabled(handle, statsHudTier > 0)
+            val supportsPolicy = NativeBridge.nativeHostSupportsStreamPolicy(handle)
+            hostSupportsStreamPolicy = supportsPolicy
+            CustomUiBridge.nativeSetHostCapabilities(supportsPolicy)
+            if (supportsPolicy) {
+                NativeBridge.nativeSetStreamPolicy(handle, maxFps, scalePct, bandwidthMode, targetKbps)
+            }
+            val mode = NativeBridge.nativeVideoSize(handle)
+            if (mode != null && mode.size >= 2 && mode[0] > 0 && mode[1] > 0) {
+                streamModeWidth = mode[0]
+                streamModeHeight = mode[1]
+                streamVideoWidth = mode[0]
+                streamVideoHeight = mode[1]
+            }
+            NativeBridge.nativeSetVideoStatsEnabled(handle, true)
             NativeBridge.nativeStartAudio(handle, true, false)
             if (micEnabled) {
                 NativeBridge.nativeStartMic(handle, true)
             }
             mainHandler.post {
+                updateVideoSurfaceLayout()
                 tryStartVideoOnSurface()
+                overlayView.requestRedraw()
                 mainHandler.removeCallbacks(watchdogRunnable)
                 mainHandler.postDelayed(watchdogRunnable, 1000L)
             }
@@ -449,6 +585,11 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         val h = sessionHandle
         sessionHandle = 0L
         videoStarted = false
+        hostSupportsStreamPolicy = false
+        streamModeWidth = 0
+        streamModeHeight = 0
+        streamVideoWidth = 0
+        streamVideoHeight = 0
         if (h != 0L) {
             streamExecutor.execute {
                 if (deliberate) {
@@ -469,6 +610,10 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (h == 0L) return
         val sw = videoSurface.width.coerceAtLeast(1)
         val sh = videoSurface.height.coerceAtLeast(1)
+        val left = videoSurface.left.toFloat()
+        val top = videoSurface.top.toFloat()
+        fun mapX(rawX: Float): Int = (rawX - left).roundToInt().coerceIn(0, sw)
+        fun mapY(rawY: Float): Int = (rawY - top).roundToInt().coerceIn(0, sh)
         val action = event.actionMasked
 
         if (hostSupportsTouch && !gameCaptureMode) {
@@ -479,8 +624,8 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                         h,
                         event.getPointerId(idx),
                         0,
-                        event.getX(idx).roundToInt(),
-                        event.getY(idx).roundToInt(),
+                        mapX(event.getX(idx)),
+                        mapY(event.getY(idx)),
                         sw,
                         sh
                     )
@@ -491,8 +636,8 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                             h,
                             event.getPointerId(i),
                             1,
-                            event.getX(i).roundToInt(),
-                            event.getY(i).roundToInt(),
+                            mapX(event.getX(i)),
+                            mapY(event.getY(i)),
                             sw,
                             sh
                         )
@@ -504,8 +649,8 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                         h,
                         event.getPointerId(idx),
                         2,
-                        event.getX(idx).roundToInt(),
-                        event.getY(idx).roundToInt(),
+                        mapX(event.getX(idx)),
+                        mapY(event.getY(idx)),
                         sw,
                         sh
                     )
@@ -522,8 +667,8 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 if (!gameCaptureMode) {
                     NativeBridge.nativeSendPointerAbs(
                         h,
-                        event.x.roundToInt(),
-                        event.y.roundToInt(),
+                        mapX(event.x),
+                        mapY(event.y),
                         sw,
                         sh
                     )
@@ -542,8 +687,8 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 } else {
                     NativeBridge.nativeSendPointerAbs(
                         h,
-                        event.x.roundToInt(),
-                        event.y.roundToInt(),
+                        mapX(event.x),
+                        mapY(event.y),
                         sw,
                         sh
                     )
@@ -628,7 +773,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 "send_special_key" -> sendSpecialCombo(obj.optString("combo"))
                 "update_stream_policy" -> {
                     val h = sessionHandle
-                    if (h != 0L) {
+                    if (h != 0L && hostSupportsStreamPolicy) {
                         NativeBridge.nativeSetStreamPolicy(
                             h,
                             obj.optInt("max_fps", 0),
@@ -663,7 +808,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                     statsHudTier = tier
                     val h = sessionHandle
                     if (h != 0L) {
-                        NativeBridge.nativeSetVideoStatsEnabled(h, tier > 0)
+                        NativeBridge.nativeSetVideoStatsEnabled(h, true)
                     }
                 }
                 "disconnect" -> teardownStream(deliberate = true, errorMsg = "")

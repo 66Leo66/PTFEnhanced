@@ -1099,6 +1099,7 @@ fn server_hello(n: &Negotiation<'_>, t: &SessionTerms, welcome: Welcome) -> Serv
         .with(punktfunk_core::quic::v2::registry::FEATURE_SCROLL_AXIS_UNITS)
         .with(punktfunk_core::quic::v2::registry::FEATURE_STUDIO_RANGE)
         .with(punktfunk_core::quic::v2::registry::FEATURE_STUDIO_RANGE_HDR)
+        .with(punktfunk_core::quic::v2::registry::FEATURE_STREAM_POLICY)
         .union(touchpad_offer(
             t.compositor,
             crate::inject::touchpad_supported() && uinput_reaches(t.compositor),
