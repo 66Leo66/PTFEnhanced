@@ -559,6 +559,7 @@ public final class StreamViewController: StreamViewControllerBase {
         // A monitor attached before the session starts shows the picture from the first frame.
         onExternal = ExternalDisplay.shared.screen != nil
         if onExternal { ExternalDisplay.shared.show(externalVideo) }
+        #if compiler(>=6.4)
         // iOS 27 connects the monitor's scene only for this; `routeVideo` takes it when it lands.
         if #available(iOS 27, *) {
             let config = UISceneConfiguration(
@@ -567,6 +568,7 @@ public final class StreamViewController: StreamViewControllerBase {
             let accessory = UISceneAccessory.externalNonInteractive(sceneConfiguration: config)
             monitorAccessory = registerSceneAccessory(accessory)
         }
+        #endif
         #endif
 
         // SessionPresenter picks stage 2 or the stage-1 fallback and owns their lifecycle. The
@@ -929,9 +931,11 @@ public final class StreamViewController: StreamViewControllerBase {
             ExternalDisplay.shared.hide(externalVideo) // the monitor mirrors the phone again
             onExternal = false
         }
+        #if compiler(>=6.4)
         if #available(iOS 27, *), let accessory = monitorAccessory as? UISceneAccessoryRegistration {
             unregisterSceneAccessory(accessory)
         }
+        #endif
         monitorAccessory = nil
         #endif
         #if os(tvOS)

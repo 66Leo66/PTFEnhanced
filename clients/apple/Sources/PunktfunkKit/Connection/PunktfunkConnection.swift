@@ -2378,7 +2378,7 @@ public final class PunktfunkConnection: @unchecked Sendable {
 
     /// Send a single Windows virtual-key press or release without importing `PunktfunkCore`.
     public func sendKey(vk: UInt32, down: Bool) {
-        send(InputEvents.key(vk, down: down))
+        send(PunktfunkInputEvent.key(vk, down: down))
     }
 
     /// Send one stylus sample batch (≤ `PUNKTFUNK_PEN_BATCH_MAX`, oldest first) on the pen
