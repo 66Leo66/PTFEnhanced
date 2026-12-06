@@ -5,6 +5,8 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Color
 import android.hardware.display.DisplayManager
+import android.media.MediaCodecList
+import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -14,6 +16,7 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.Display
 import android.view.Gravity
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
@@ -72,6 +75,8 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     @Volatile
     private var hostSupportsStreamPolicy = false
     @Volatile
+    private var hostSupportsClipboard = false
+    @Volatile
     private var gameCaptureMode = false
     @Volatile
     private var statsHudTier = 0
@@ -84,6 +89,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     @Volatile
     private var streamVideoHeight = 0
 
+    private var clipboardSync: CustomClipboardSync? = null
     private var lastTouchX = 0f
     private var lastTouchY = 0f
 
@@ -189,7 +195,10 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         overlayView = EguiGlView(
             context = this,
             onActions = { actionsJson -> handleUiActions(actionsJson) },
-            onStreamTouch = { ev -> forwardStreamTouch(ev) }
+            onStreamTouch = { ev -> forwardStreamTouch(ev) },
+            shouldRouteKeysToStream = { streamingForeground && sessionHandle != 0L },
+            onStreamText = { text -> forwardStreamText(text) },
+            onStreamKey = { ev -> forwardStreamKey(ev) }
         )
 
         rootLayout.addView(
@@ -252,7 +261,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         super.onResume()
         overlayView.onResume()
         CustomUiBridge.nativeSetAccessibilityActive(KeyCaptureService.isConnected())
-        KeyCaptureService.onStreamKeyEvent = { ev -> forwardHardwareKey(ev) }
+        KeyCaptureService.onStreamKeyEvent = { ev -> forwardStreamKey(ev) }
         KeyCaptureService.setStreamingFocus(streamingForeground)
         applyOrientationAndSystemBars()
         overlayView.requestRedraw()
@@ -302,8 +311,12 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         val h = sessionHandle
         if (h != 0L && videoStarted) {
             videoStarted = false
+            val keepDraining = streamingForeground
             streamExecutor.execute {
                 NativeBridge.nativeStopVideo(h)
+                if (keepDraining && sessionHandle == h) {
+                    NativeBridge.nativeVideoDrain(h, true)
+                }
             }
         }
     }
@@ -439,6 +452,37 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun decodableVideoCodecs(): Int {
+        var bits = 0x01 or 0x02 // H.264 | HEVC
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val hasHwAv1 = runCatching {
+                MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+                    !info.isEncoder &&
+                        info.isHardwareAccelerated &&
+                        info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AV1, ignoreCase = true) }
+                }
+            }.getOrDefault(false)
+            if (hasHwAv1) {
+                bits = bits or 0x04 // AV1
+            }
+        }
+        return bits
+    }
+
+    private fun setClipboardSyncEnabled(handle: Long, enabled: Boolean) {
+        if (enabled && hostSupportsClipboard && handle != 0L) {
+            if (clipboardSync == null) {
+                clipboardSync = CustomClipboardSync(this, handle).also { it.start() }
+            }
+        } else {
+            clipboardSync?.stop()
+            clipboardSync = null
+            if (handle != 0L && hostSupportsClipboard) {
+                NativeBridge.nativeClipControl(handle, false)
+            }
+        }
+    }
+
     private fun launchNativeStream(obj: JSONObject) {
         val dialHost = obj.optString("dial_host")
         val dialPort = obj.optInt("dial_port", 9777)
@@ -451,7 +495,9 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         val scalePct = obj.optInt("scale_pct", 0)
         val bandwidthMode = obj.optInt("bandwidth_mode", 0)
         val targetKbps = obj.optInt("target_kbps", 0)
+        val hevc444 = obj.optBoolean("hevc_444", false)
         val gameCapture = obj.optBoolean("game_capture", false)
+        val clipboardEnabled = obj.optBoolean("clipboard_sync", true)
         val micEnabled = obj.optBoolean("mic_enabled", false)
         val statsHud = obj.optString("stats_hud", "off")
         val wireMtuCap = obj.optInt("wire_mtu_cap", 0)
@@ -472,6 +518,9 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
 
         setStreamingUiState(true)
 
+        val codecs = decodableVideoCodecs()
+        val preferredCodec = if (hevc444) 0x02 else 0
+
         val reqJson = JSONObject().apply {
             put("host", dialHost)
             put("port", dialPort)
@@ -482,7 +531,11 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             put("key_pem", keyPem)
             put("pin_hex", fpHex)
             put("bitrate_kbps", bitrateKbps)
-            put("video_codecs", 0x03) // H.264 | HEVC
+            put("video_codecs", codecs)
+            if (preferredCodec != 0) {
+                put("preferred_codec", preferredCodec)
+            }
+            put("hevc_444", hevc444)
             put("timeout_ms", 8000L)
             put("device_name", deviceName)
             put("client_cursor", false)
@@ -499,6 +552,8 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             if (prev != 0L) {
                 sessionHandle = 0L
                 videoStarted = false
+                mainHandler.post { setClipboardSyncEnabled(0L, false) }
+                NativeBridge.nativeVideoDrain(prev, false)
                 NativeBridge.nativeStopVideo(prev)
                 NativeBridge.nativeStopAudio(prev)
                 NativeBridge.nativeStopMic(prev)
@@ -519,6 +574,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
 
             sessionHandle = handle
             hostSupportsTouch = NativeBridge.nativeHostSupportsTouch(handle)
+            hostSupportsClipboard = NativeBridge.nativeClipSupported(handle)
             val supportsPolicy = NativeBridge.nativeHostSupportsStreamPolicy(handle)
             hostSupportsStreamPolicy = supportsPolicy
             CustomUiBridge.nativeSetHostCapabilities(supportsPolicy)
@@ -538,6 +594,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 NativeBridge.nativeStartMic(handle, true)
             }
             mainHandler.post {
+                setClipboardSyncEnabled(handle, clipboardEnabled)
                 updateVideoSurfaceLayout()
                 tryStartVideoOnSurface()
                 overlayView.requestRedraw()
@@ -560,6 +617,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 videoStarted = false
                 return@execute
             }
+            NativeBridge.nativeVideoDrain(h, false)
             NativeBridge.nativeStartVideo(
                 handle = h,
                 surface = surf,
@@ -583,9 +641,11 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     private fun teardownStream(deliberate: Boolean, errorMsg: String) {
         mainHandler.removeCallbacks(watchdogRunnable)
         val h = sessionHandle
+        setClipboardSyncEnabled(0L, false)
         sessionHandle = 0L
         videoStarted = false
         hostSupportsStreamPolicy = false
+        hostSupportsClipboard = false
         streamModeWidth = 0
         streamModeHeight = 0
         streamVideoWidth = 0
@@ -595,6 +655,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 if (deliberate) {
                     NativeBridge.nativeDisconnectQuit(h)
                 }
+                NativeBridge.nativeVideoDrain(h, false)
                 NativeBridge.nativeStopVideo(h)
                 NativeBridge.nativeStopAudio(h)
                 NativeBridge.nativeStopMic(h)
@@ -702,9 +763,29 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun forwardHardwareKey(event: KeyEvent): Boolean {
+    private fun forwardStreamText(text: String) {
+        val h = sessionHandle
+        if (!streamingForeground || h == 0L || text.isEmpty()) return
+        NativeBridge.nativeSendText(h, text)
+    }
+
+    private fun forwardStreamKey(event: KeyEvent): Boolean {
         if (!streamingForeground) return false
-        if (event.action == KeyEvent.ACTION_DOWN &&
+        val down = when (event.action) {
+            KeyEvent.ACTION_DOWN -> true
+            KeyEvent.ACTION_UP -> false
+            else -> return false
+        }
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_VOLUME_UP,
+            KeyEvent.KEYCODE_VOLUME_DOWN,
+            KeyEvent.KEYCODE_VOLUME_MUTE,
+            KeyEvent.KEYCODE_POWER,
+            KeyEvent.KEYCODE_HOME,
+            KeyEvent.KEYCODE_APP_SWITCH,
+            KeyEvent.KEYCODE_BACK -> return false
+        }
+        if (down &&
             event.keyCode == KeyEvent.KEYCODE_O &&
             event.isCtrlPressed && event.isAltPressed && event.isShiftPressed
         ) {
@@ -714,10 +795,14 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
         val h = sessionHandle
         if (h == 0L) return false
-        val vk = androidKeyCodeToWindowsVk(event.keyCode)
+        val vk = AndroidKeymap.toVk(event)
         if (vk != 0) {
-            val down = event.action == KeyEvent.ACTION_DOWN
+            // Virtual keyboard events carry Shift only in metaState, not as discrete Shift keys.
+            val imeShift = event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD &&
+                event.isShiftPressed && vk != 0xA0 && vk != 0xA1
+            if (down && imeShift) NativeBridge.nativeSendKey(h, 0xA0, true, 0)
             NativeBridge.nativeSendKey(h, vk, down, 0)
+            if (!down && imeShift) NativeBridge.nativeSendKey(h, 0xA0, false, 0)
             return true
         }
         return false
@@ -786,6 +871,9 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 "set_mouse_mode" -> {
                     gameCaptureMode = obj.optBoolean("game_capture", false)
                 }
+                "set_clipboard" -> {
+                    setClipboardSyncEnabled(sessionHandle, obj.optBoolean("enabled", false))
+                }
                 "set_mic" -> {
                     val h = sessionHandle
                     val enabled = obj.optBoolean("enabled", false)
@@ -828,30 +916,5 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
         CustomUiBridge.nativeImportToml(stem, content)
         overlayView.requestRedraw()
-    }
-
-    private fun androidKeyCodeToWindowsVk(keyCode: Int): Int = when (keyCode) {
-        KeyEvent.KEYCODE_ESCAPE -> 0x1B
-        KeyEvent.KEYCODE_TAB -> 0x09
-        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> 0x0D
-        KeyEvent.KEYCODE_DEL -> 0x08
-        KeyEvent.KEYCODE_FORWARD_DEL -> 0x2E
-        KeyEvent.KEYCODE_SPACE -> 0x20
-        KeyEvent.KEYCODE_DPAD_LEFT -> 0x25
-        KeyEvent.KEYCODE_DPAD_UP -> 0x26
-        KeyEvent.KEYCODE_DPAD_RIGHT -> 0x27
-        KeyEvent.KEYCODE_DPAD_DOWN -> 0x28
-        KeyEvent.KEYCODE_META_LEFT -> 0x5B
-        KeyEvent.KEYCODE_META_RIGHT -> 0x5C
-        KeyEvent.KEYCODE_ALT_LEFT -> 0xA4
-        KeyEvent.KEYCODE_ALT_RIGHT -> 0xA5
-        KeyEvent.KEYCODE_CTRL_LEFT -> 0xA2
-        KeyEvent.KEYCODE_CTRL_RIGHT -> 0xA3
-        KeyEvent.KEYCODE_SHIFT_LEFT -> 0xA0
-        KeyEvent.KEYCODE_SHIFT_RIGHT -> 0xA1
-        in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> 0x30 + (keyCode - KeyEvent.KEYCODE_0)
-        in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> 0x41 + (keyCode - KeyEvent.KEYCODE_A)
-        in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 -> 0x70 + (keyCode - KeyEvent.KEYCODE_F1)
-        else -> 0
     }
 }

@@ -30,7 +30,10 @@ import kotlin.math.roundToInt
 class EguiGlView(
     context: Context,
     private val onActions: (String) -> Unit,
-    private val onStreamTouch: (MotionEvent) -> Unit = {}
+    private val onStreamTouch: (MotionEvent) -> Unit = {},
+    private val shouldRouteKeysToStream: () -> Boolean = { false },
+    private val onStreamText: (String) -> Unit = {},
+    private val onStreamKey: (KeyEvent) -> Boolean = { false }
 ) : GLSurfaceView(context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -82,6 +85,8 @@ class EguiGlView(
 
     override fun onCheckIsTextEditor(): Boolean = true
 
+    private fun routeToStream(): Boolean = shouldRouteKeysToStream() && !lastWantsKeyboard
+
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_ACTION_DONE
@@ -89,8 +94,12 @@ class EguiGlView(
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
                 val str = text?.toString().orEmpty()
                 if (str.isNotEmpty()) {
-                    CustomUiBridge.nativeTextInput(str)
-                    requestRender()
+                    if (routeToStream()) {
+                        onStreamText(str)
+                    } else {
+                        CustomUiBridge.nativeTextInput(str)
+                        requestRender()
+                    }
                 }
                 return true
             }
@@ -98,17 +107,27 @@ class EguiGlView(
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
                 if (beforeLength > 0) {
                     repeat(beforeLength) {
-                        CustomUiBridge.nativeKeyEvent(KeyEvent.KEYCODE_DEL, true)
-                        CustomUiBridge.nativeKeyEvent(KeyEvent.KEYCODE_DEL, false)
+                        if (routeToStream()) {
+                            onStreamKey(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
+                            onStreamKey(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
+                        } else {
+                            CustomUiBridge.nativeKeyEvent(KeyEvent.KEYCODE_DEL, true)
+                            CustomUiBridge.nativeKeyEvent(KeyEvent.KEYCODE_DEL, false)
+                        }
                     }
-                    requestRender()
+                    if (!routeToStream()) requestRender()
                 }
                 if (afterLength > 0) {
                     repeat(afterLength) {
-                        CustomUiBridge.nativeKeyEvent(KeyEvent.KEYCODE_FORWARD_DEL, true)
-                        CustomUiBridge.nativeKeyEvent(KeyEvent.KEYCODE_FORWARD_DEL, false)
+                        if (routeToStream()) {
+                            onStreamKey(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_FORWARD_DEL))
+                            onStreamKey(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_FORWARD_DEL))
+                        } else {
+                            CustomUiBridge.nativeKeyEvent(KeyEvent.KEYCODE_FORWARD_DEL, true)
+                            CustomUiBridge.nativeKeyEvent(KeyEvent.KEYCODE_FORWARD_DEL, false)
+                        }
                     }
-                    requestRender()
+                    if (!routeToStream()) requestRender()
                 }
                 return true
             }
@@ -133,6 +152,18 @@ class EguiGlView(
     }
 
     private fun handleSoftKey(event: KeyEvent): Boolean {
+        if (routeToStream()) {
+            if (onStreamKey(event)) return true
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                val ch = event.unicodeChar
+                if (ch != 0 && !Character.isISOControl(ch)) {
+                    onStreamText(String(Character.toChars(ch)))
+                    return true
+                }
+            }
+            return false
+        }
+
         val pressed = event.action == KeyEvent.ACTION_DOWN
         val released = event.action == KeyEvent.ACTION_UP
         if (!pressed && !released) return false

@@ -477,10 +477,12 @@ struct ConnectRequest {
     host_screen: String,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Default, serde::Deserialize)]
 struct ExtraConnectOpts {
     #[serde(default)]
     max_wire_mtu: u16,
+    #[serde(default)]
+    hevc_444: bool,
 }
 
 /// A `w`×`h` view, or `None` when either side is not positive.
@@ -492,15 +494,12 @@ fn view_of(w: i64, h: i64) -> Option<(u32, u32)> {
 fn request_of(
     env: &jni::Env,
     request: &JString,
-) -> jni::errors::Result<Option<(ConnectRequest, Option<u16>)>> {
+) -> jni::errors::Result<Option<(ConnectRequest, ExtraConnectOpts)>> {
     let text = request.try_to_string(env)?;
     Ok(match serde_json::from_str::<ConnectRequest>(&text) {
         Ok(r) => {
-            let mtu = serde_json::from_str::<ExtraConnectOpts>(&text)
-                .ok()
-                .map(|e| e.max_wire_mtu)
-                .filter(|&m| m > 0);
-            Some((r, mtu))
+            let extra = serde_json::from_str::<ExtraConnectOpts>(&text).unwrap_or_default();
+            Some((r, extra))
         }
         Err(e) => {
             log::error!("nativeConnect: bad request JSON from Kotlin: {e}");
@@ -519,13 +518,13 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConnect<'lo
 ) -> jlong {
     // The one `Env` scope jni 0.22 grants a native method reads the JSON; everything below is
     // pure Rust over the owned request.
-    let read: Option<(ConnectRequest, Option<u16>)> = env
+    let read: Option<(ConnectRequest, ExtraConnectOpts)> = env
         .with_env(|env| request_of(env, &request))
         .resolve::<LogErrorAndDefault>();
-    let Some((req, max_wire_mtu)) = read else {
+    let Some((req, extra)) = read else {
         return 0;
     };
-    jni_guard(0, || connect(req, max_wire_mtu, false, None))
+    jni_guard(0, || connect(req, extra, false, None))
 }
 
 /// `NativeBridge.nativeConnectWithUnlock(requestJson, promptsUnlock, kind, secret, staySignedIn,
@@ -551,23 +550,23 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConnectWith
 ) -> jlong {
     type Read = Option<(
         ConnectRequest,
-        Option<u16>,
+        ExtraConnectOpts,
         Option<punktfunk_core::error::Result<ProfileUnlock>>,
     )>;
     let read: Read = env
         .with_env(|env| -> jni::errors::Result<Read> {
-            let Some((req, max_wire_mtu)) = request_of(env, &request)? else {
+            let Some((req, extra)) = request_of(env, &request)? else {
                 return Ok(None);
             };
             if secret.is_null() {
-                return Ok(Some((req, max_wire_mtu, None)));
+                return Ok(Some((req, extra, None)));
             }
             // An unlock goes only to a pinned host; refused before its secret is read.
             if parse_hex32(&req.pin_hex).is_none() {
                 let unpinned = punktfunk_core::error::PunktfunkError::InvalidArg(
                     "a profile unlock needs a pinned host",
                 );
-                return Ok(Some((req, max_wire_mtu, Some(Err(unpinned)))));
+                return Ok(Some((req, extra, Some(Err(unpinned)))));
             }
             let secret = Zeroizing::new(env.convert_byte_array(&secret)?);
             let key = match enroll_key.is_null() {
@@ -577,10 +576,10 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConnectWith
             let byte = |v: jint| u8::try_from(v).unwrap_or(u8::MAX);
             let unlock =
                 ProfileUnlock::new(byte(kind), secret, stay_signed_in, byte(enroll_alg), key);
-            Ok(Some((req, max_wire_mtu, Some(unlock))))
+            Ok(Some((req, extra, Some(unlock))))
         })
         .resolve::<LogErrorAndDefault>();
-    let Some((req, max_wire_mtu, unlock)) = read else {
+    let Some((req, extra, unlock)) = read else {
         return 0;
     };
     let unlock = match unlock.transpose() {
@@ -591,7 +590,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeConnectWith
             return 0;
         }
     };
-    jni_guard(0, || connect(req, max_wire_mtu, prompts_unlock, unlock))
+    jni_guard(0, || connect(req, extra, prompts_unlock, unlock))
 }
 
 /// `NativeBridge.nativeProfileUnlockMessage(challenge, seatId, deviceFp, boxFp): ByteArray?` —
@@ -666,10 +665,12 @@ fn unlock_message<'local>(
 /// [`ConnectParams`]'s.
 fn connect(
     req: ConnectRequest,
-    max_wire_mtu: Option<u16>,
+    extra: ExtraConnectOpts,
     prompts_unlock: bool,
     unlock: Option<ProfileUnlock>,
 ) -> jlong {
+    let max_wire_mtu = (extra.max_wire_mtu > 0).then_some(extra.max_wire_mtu);
+    let hevc_444 = extra.hevc_444;
     let ConnectRequest {
         host,
         port,
@@ -766,6 +767,10 @@ fn connect(
     // playback.
     let (audio_rate_hz, audio_bits) =
         resolve_requested_audio_format(audio_rate_hz, audio_bits, audio_channels);
+    let mut caps = video_caps(hdr_enabled, ten_bit_sdr, multi_slice_ok);
+    if hevc_444 {
+        caps |= punktfunk_core::quic::VIDEO_CAP_444;
+    }
     let params = ConnectParams {
         probe_only: delivery_flags & punktfunk_core::quic::EXT_DELIVERY_PROBE_ONLY != 0,
         compositor: CompositorPref::from_u8(compositor_pref),
@@ -774,7 +779,7 @@ fn connect(
         pyrowave_bpp_x100,
         // The audio supervisor reopens its device on a packet in a new format.
         reopens_audio: true,
-        video_caps: video_caps(hdr_enabled, ten_bit_sdr, multi_slice_ok),
+        video_caps: caps,
         audio_channels,
         // The audio format this session ASKS for (resolved above). A non-zero pair makes core set
         // `CLIENT_CAP_AUDIO_HIRES`, so it must never name a format this device cannot open. The

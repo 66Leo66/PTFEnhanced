@@ -50,6 +50,7 @@ object NativeBridge {
     external fun nativeVideoCodecLabel(handle: Long): String
     external fun nativeVideoSourceCrop(handle: Long, left: Float, top: Float, right: Float, bottom: Float)
     external fun nativeVideoSurfaceSize(handle: Long, width: Int, height: Int)
+    external fun nativeVideoDrain(handle: Long, on: Boolean)
     external fun nativeStopVideo(handle: Long)
 
     external fun nativeSetVideoStatsEnabled(handle: Long, enabled: Boolean)
@@ -90,6 +91,15 @@ object NativeBridge {
     external fun nativeSendPointerMove(handle: Long, dx: Int, dy: Int)
     external fun nativeSendPointerButton(handle: Long, button: Int, down: Boolean)
     external fun nativeSendKey(handle: Long, vk: Int, down: Boolean, mods: Int)
+    external fun nativeSendText(handle: Long, text: String)
+
+    external fun nativeClipSupported(handle: Long): Boolean
+    external fun nativeClipControl(handle: Long, enabled: Boolean)
+    external fun nativeClipOfferText(handle: Long, seq: Int)
+    external fun nativeClipFetchText(handle: Long, seq: Int): Int
+    external fun nativeClipServeText(handle: Long, reqId: Int, text: String)
+    external fun nativeClipCancel(handle: Long, id: Int)
+    external fun nativeNextClip(handle: Long): String?
 
     const val STAT_WINDOW_MS = 0
     const val STAT_RECEIVED_FPS = 1
