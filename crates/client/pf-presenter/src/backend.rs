@@ -260,6 +260,10 @@ mod presenter {
             each!(self, p => p.set_video_fit(fit))
         }
 
+        pub(crate) fn set_top_inset_px(&mut self, top_px: u32) {
+            each!(self, p => p.set_top_inset_px(top_px))
+        }
+
         #[cfg(target_os = "linux")]
         pub(crate) fn supports_dmabuf(&self) -> bool {
             each!(self, p => p.supports_dmabuf())

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PTFEnhanced</string>
+    <string name="key_capture_service_label">PTFEnhanced 外接键盘捕获</string>
+    <string name="key_capture_service_desc">在前台串流时，将外接键盘的 Alt+Tab、Win/Meta、Esc 及输入法切换键直接转发至远程桌面。</string>
+</resources>

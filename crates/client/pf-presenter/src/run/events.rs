@@ -123,6 +123,9 @@ impl Shell {
     /// stream engages capture and is not forwarded; other buttons stay with the desktop.
     /// `engage` refuses without pointer or keyboard access.
     fn on_capture_event(&mut self, stream: &mut Option<StreamState>, event: Event) {
+        if self.view_only {
+            return;
+        }
         if let Event::MouseMotion {
             which,
             x,
@@ -259,17 +262,17 @@ impl Shell {
                 // An auto-release (Alt-Tab) undoes itself; a chord release stays
                 // until the user opts in. With the ring up the grab waits for its close.
                 if let Some(cap) = capture_mut(stream) {
-                    if cap.should_reengage() && cap.engage() && !self.ring_was_open {
+                    if !self.view_only
+                        && cap.should_reengage()
+                        && cap.engage()
+                        && !self.ring_was_open
+                    {
                         self.capture_on(cap);
                         tracing::info!("focus gained — input recaptured");
                     }
                 }
             }
             WindowEvent::PixelSizeChanged(..) | WindowEvent::Resized(..) => {
-                // A driver that refuses the new size must not end the session.
-                // A refused fullscreen swapchain costs the fullscreen, not the
-                // stream: fall back to the geometry that was already working.
-                // A windowed failure still propagates — no smaller state to fall back to.
                 if let Err(e) = self.presenter.recreate_swapchain(&self.window) {
                     if !self.fullscreen {
                         return Err(e);
@@ -279,6 +282,9 @@ impl Shell {
                         "swapchain recreate failed — leaving fullscreen"
                     );
                     self.fullscreen = false;
+                    if let Some(o) = self.overlay.as_mut() {
+                        o.set_fullscreen(false);
+                    }
                     if let Err(e) = self.window.set_fullscreen(false) {
                         tracing::warn!(error = %e, "fullscreen exit failed");
                     }
@@ -287,14 +293,25 @@ impl Shell {
                     }
                     return Ok(());
                 }
+                if matches!(win_event, WindowEvent::Resized(..))
+                    && !self.fullscreen
+                    && !self.opts.match_window
+                {
+                    if let Some(video) = stream.as_ref().and_then(|st| {
+                        st.last_video.or_else(|| {
+                            st.connector
+                                .as_ref()
+                                .map(|c| (c.mode().width, c.mode().height))
+                        })
+                    }) {
+                        self.snap_window_aspect(video);
+                    }
+                }
                 self.presenter.present(
                     &self.window,
                     FrameInput::Redraw,
                     self.overlay_frame.as_ref(),
                 )?;
-                // Match-window: restamp the debounce. The request fires once
-                // `resize_decision`'s DEBOUNCE passes with no further size events,
-                // never per drag-frame.
                 if self.opts.match_window {
                     if let Some(st) = stream.as_mut() {
                         st.resize_pending = Some(Instant::now());
@@ -335,6 +352,9 @@ impl Shell {
 
     /// Release the captured mouse and keyboard, or capture them again.
     pub(super) fn toggle_capture(&mut self, st: &mut StreamState) {
+        if self.view_only {
+            return;
+        }
         let Some(cap) = st.capture.as_mut() else {
             return;
         };
@@ -367,15 +387,36 @@ impl Shell {
         }
     }
 
-    pub(super) fn toggle_fullscreen(&mut self, stream: Option<&mut StreamState>) {
-        self.fullscreen = !self.fullscreen;
-        tracing::debug!(fullscreen = self.fullscreen, "fullscreen toggle");
+    pub(super) fn set_fullscreen(&mut self, fullscreen: bool, stream: Option<&mut StreamState>) {
+        if self.fullscreen == fullscreen {
+            return;
+        }
+        self.fullscreen = fullscreen;
+        self.last_aspect_size = None;
+        tracing::debug!(fullscreen = self.fullscreen, "fullscreen change");
+        let snap_video = stream.as_ref().and_then(|st| {
+            st.last_video
+                .or_else(|| st.connector.as_ref().map(|c| (c.mode().width, c.mode().height)))
+        });
         if let Some(st) = stream {
             st.forget_refresh_verdict();
+        }
+        if let Some(o) = self.overlay.as_mut() {
+            o.set_fullscreen(self.fullscreen);
         }
         if let Err(e) = self.window.set_fullscreen(self.fullscreen) {
             tracing::warn!(error = %e, fullscreen = self.fullscreen, "fullscreen toggle failed");
         }
+        if !self.fullscreen {
+            if let Some(video) = snap_video {
+                self.snap_window_aspect(video);
+            }
+        }
+    }
+
+    pub(super) fn toggle_fullscreen(&mut self, stream: Option<&mut StreamState>) {
+        let next = !self.fullscreen;
+        self.set_fullscreen(next, stream);
     }
 
     fn on_mouse_motion(
@@ -398,9 +439,6 @@ impl Shell {
         let deltas = st.cursor.takes_deltas(cap.desktop(), cap.buttons_held());
         let warped = !cap.desktop() && cap.abs_ok() && warps_pointer(which);
         if (cap.desktop() && !deltas) || warped {
-            // Window position through the placement. Relative mode freezes SDL's own
-            // position, so a warp reads where the pointer really is. Before the first
-            // decoded frame there is nothing to map onto — dropped, like touch.
             let (x, y) = if warped {
                 pointer_in_window(&self.window)
             } else {
@@ -410,17 +448,16 @@ impl Shell {
                 let (lw, lh) = self.window.size();
                 let nx = x / lw.max(1) as f32;
                 let ny = y / lh.max(1) as f32;
-                cap.on_motion_abs(finger_to_frame(
+                cap.on_motion_abs(finger_to_frame_inset(
                     self.opts.video_fit,
                     self.window.size_in_pixels(),
+                    self.top_inset_px,
                     video,
                     nx,
                     ny,
                 ));
             }
         } else if st.touch_mouse.leaks(xrel, yrel) {
-            // Gaming Mode touch-as-mouse: a leaked position, not a delta — dropped,
-            // and said once.
             if st.touch_mouse.take_notice() {
                 tracing::warn!(
                     xrel,
@@ -440,6 +477,9 @@ impl Shell {
 
     /// A touchscreen finger event, unpacked for [`Shell::on_finger`].
     fn on_finger_event(&mut self, stream: &mut Option<StreamState>, event: Event) {
+        if self.view_only {
+            return;
+        }
         let (phase, touch_id, finger_id, x, y, timestamp) = match event {
             Event::FingerDown {
                 touch_id,
@@ -530,6 +570,7 @@ impl Shell {
             y,
             timestamp,
             self.opts.video_fit,
+            self.top_inset_px,
         ) {
             on_touch_act(act, &mut self.stats_verbosity, stream, &mut self.overlay);
         }
@@ -537,18 +578,16 @@ impl Shell {
 }
 
 impl Shell {
-    /// Whether window focus, Gaming Mode's overlay or a released capture wants the pads
-    /// masked. The ring is another owner; [`Shell::pad_owner_tick`] joins them.
+    /// Whether window focus, Gaming Mode's overlay, view-only mode, or a released capture
+    /// wants the pads masked. The ring is another owner; [`Shell::pad_owner_tick`] joins them.
     pub(super) fn ui_wants_mask(&self, stream: &Option<StreamState>) -> bool {
-        // Who owns the pad: capture, window focus, and Gaming Mode's overlay signal.
-        // `pad_owner_tick` applies the mask on a change only, so an open QAM does not
-        // re-flush the pads every iteration.
+        if self.view_only {
+            return true;
+        }
         #[cfg(target_os = "linux")]
         let overlay_now = self.overlay_focus.as_ref().is_some_and(|of| of.is_open());
         #[cfg(not(target_os = "linux"))]
         let overlay_now = false;
-        // Not applied here: the ring is another owner of this mask, known only in
-        // `pad_owner_tick`, which applies the union once.
         let capture = stream
             .as_ref()
             .and_then(|st| st.capture.as_ref())
@@ -557,21 +596,18 @@ impl Shell {
     }
 
     /// Drain forwarded cursor shape/state and drive the local OS cursor — only
-    /// meaningful in the desktop mouse model (capture's relative lock hides it). The
-    /// decisions are [`CursorModel`](crate::cursor_model::CursorModel)'s; this gathers
-    /// its inputs and performs them.
+    /// meaningful in the desktop mouse model (capture's relative lock hides it).
     pub(super) fn cursor_tick(&mut self, st: &mut StreamState) {
-        // Host-framebuffer px → cursor-surface px: the placement scale (physical px per
-        // host px) over what the backend scales a cursor by itself, so the pointer is the
-        // size it has in the picture, as on Apple. Stretch keeps the shape undistorted.
         let cursor_scale = st.last_video.map_or(1.0, |video| {
-            let p = video_fit::place(self.opts.video_fit, self.window.size_in_pixels(), video);
+            let (sw, sh) = self.window.size_in_pixels();
+            let top = self.top_inset_px.min(sh.saturating_sub(1));
+            let p = video_fit::place(self.opts.video_fit, (sw, sh - top), video);
             p.scale_x.min(p.scale_y) as f32 / cursor_surface_scale(&self.window)
         });
-        // Over a further screen's window the host's pointer is in the picture.
         let over_screen = self.over_screen(st);
         if let (Some(chan), Some(c)) = (st.cursor_chan.as_mut(), st.connector.as_ref()) {
-            let desktop_active = !over_screen
+            let desktop_active = !self.view_only
+                && !over_screen
                 && st
                     .capture
                     .as_ref()
@@ -589,9 +625,8 @@ impl Shell {
             return;
         };
         if let (Some(desktop), Some(cap)) = (a.want_desktop, st.capture.as_mut()) {
-            if cap.set_desktop(desktop) {
+            if !self.view_only && cap.set_desktop(desktop) {
                 self.capture_on(cap);
-                // Reappear where the host last had the pointer so the hand-back is seamless.
                 if let (true, Some(video)) = (cap.desktop(), st.last_video) {
                     self.warp_to_host(video, (hs.x, hs.y));
                 }
@@ -601,9 +636,8 @@ impl Shell {
                 );
             }
         }
-        // Gathered again: the flip and its warp above change what the follow reads.
         let inputs = self.cursor_inputs(st, hint_state);
-        if st.cursor.follow(&inputs, Instant::now()) {
+        if !self.view_only && st.cursor.follow(&inputs, Instant::now()) {
             if let (Some(cap), Some(video)) = (st.capture.as_mut(), st.last_video) {
                 self.warp_to_host(video, (hs.x, hs.y));
                 cap.followed_host((hs.x, hs.y));
@@ -643,10 +677,11 @@ impl Shell {
 
     /// Put the local cursor on the host's pointer at frame pixel `pos`.
     fn warp_to_host(&self, video: (u32, u32), pos: (i32, i32)) {
-        let (wx, wy) = content_to_window(
+        let (wx, wy) = content_to_window_inset(
             self.opts.video_fit,
             self.window.size(),
             self.window.size_in_pixels(),
+            self.top_inset_px,
             video,
             pos.0,
             pos.1,
@@ -1071,13 +1106,14 @@ pub(super) fn dispatch_finger(
     y: f32,
     timestamp: u64,
     fit: VideoFit,
+    top_inset_px: u32,
 ) -> Vec<Act> {
     let Some(st) = stream.as_mut() else {
         return Vec::new();
     };
     let (pw, ph) = window.size_in_pixels();
     let abs = match st.last_video {
-        Some(video) => finger_to_frame(fit, (pw, ph), video, x, y),
+        Some(video) => finger_to_frame_inset(fit, (pw, ph), top_inset_px, video, x, y),
         None if matches!(phase, FingerPhase::Up | FingerPhase::Cancel) => Abs {
             x: 0,
             y: 0,
@@ -1165,10 +1201,24 @@ pub(super) fn finger_to_frame(
     x: f32,
     y: f32,
 ) -> Abs {
-    let p = video_fit::place(fit, surface, video);
+    finger_to_frame_inset(fit, surface, 0, video, x, y)
+}
+
+/// [`finger_to_frame`] shifted below a `top_inset_px` chrome bar.
+pub(super) fn finger_to_frame_inset(
+    fit: VideoFit,
+    surface: (u32, u32),
+    top_inset_px: u32,
+    video: (u32, u32),
+    x: f32,
+    y: f32,
+) -> Abs {
+    let top = top_inset_px.min(surface.1.saturating_sub(1));
+    let view = (surface.0, surface.1 - top);
+    let p = video_fit::place(fit, view, video);
     let (fx, fy) = p.to_frame(
         f64::from(x) * f64::from(surface.0),
-        f64::from(y) * f64::from(surface.1),
+        (f64::from(y) * f64::from(surface.1) - f64::from(top)).max(0.0),
     );
     Abs {
         x: fx.round() as i32,
@@ -1179,8 +1229,8 @@ pub(super) fn finger_to_frame(
 }
 
 /// Inverse of [`finger_to_frame`] for the reappear warp: a host-frame pixel → logical
-/// window coordinates (what `warp_mouse_in_window` takes). Coordinates outside the
-/// visible frame clamp onto it.
+/// window coordinates (what `warp_mouse_in_window` takes).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn content_to_window(
     fit: VideoFit,
     logical: (u32, u32),
@@ -1189,9 +1239,24 @@ pub(super) fn content_to_window(
     x: i32,
     y: i32,
 ) -> (f32, f32) {
-    let p = video_fit::place(fit, surface, video);
+    content_to_window_inset(fit, logical, surface, 0, video, x, y)
+}
+
+/// [`content_to_window`] shifted below a `top_inset_px` chrome bar.
+pub(super) fn content_to_window_inset(
+    fit: VideoFit,
+    logical: (u32, u32),
+    surface: (u32, u32),
+    top_inset_px: u32,
+    video: (u32, u32),
+    x: i32,
+    y: i32,
+) -> (f32, f32) {
+    let top = top_inset_px.min(surface.1.saturating_sub(1));
+    let view = (surface.0, surface.1 - top);
+    let p = video_fit::place(fit, view, video);
     let (px, py) = p.to_view(f64::from(x), f64::from(y));
-    // Physical → logical (HiDPI): the window's logical size over its pixel size.
+    let py = py + f64::from(top);
     let lx = px * f64::from(logical.0) / f64::from(surface.0.max(1));
     let ly = py * f64::from(logical.1) / f64::from(surface.1.max(1));
     (lx as f32, ly as f32)

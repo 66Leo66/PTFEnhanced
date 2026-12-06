@@ -729,9 +729,7 @@ impl Shell {
             abs_ok,
             st.access.grants,
         );
-        // Capture engages when the stream starts unless access covers neither
-        // pointer nor keyboard, where `engage` refuses and the pointer stays free.
-        if cap.engage() {
+        if !self.view_only && cap.engage() {
             self.capture_on(&cap);
         }
         st.capture = Some(cap);
@@ -740,6 +738,7 @@ impl Shell {
         // library address, which the binary persists so it survives without mDNS.
         let mgmt_port = c.mgmt_port();
         let supports_policy = c.supports_stream_policy();
+        let initial_picture = (c.mode().width, c.mode().height);
         st.connector = Some(c);
         if let Some(f) = self.opts.on_connected.as_mut() {
             f(fingerprint, mgmt_port);
@@ -747,6 +746,9 @@ impl Shell {
         if let Some(o) = self.overlay.as_mut() {
             o.set_host_supports_stream_policy(supports_policy);
             o.session_phase(SessionPhase::Streaming);
+        }
+        if self.browse && !self.fullscreen && !self.opts.match_window {
+            self.size_to_stream(initial_picture);
         }
     }
 
@@ -802,6 +804,9 @@ impl Shell {
         self.presenter.set_video_fit(p.video_fit);
         if p.fullscreen && !self.fullscreen {
             self.fullscreen = true;
+            if let Some(o) = self.overlay.as_mut() {
+                o.set_fullscreen(true);
+            }
             if let Err(e) = self.window.set_fullscreen(true) {
                 tracing::warn!(error = %e, "fullscreen did not engage");
             }
@@ -830,6 +835,14 @@ impl Shell {
             st.shutdown(&mut self.presenter);
         }
         self.ring_keyboard = false;
+        if !matches!(phase, SessionPhase::Reconnecting(_)) {
+            self.view_only = false;
+        }
+        self.last_aspect_size = None;
+        if self.top_inset_px != 0 {
+            self.top_inset_px = 0;
+            self.presenter.set_top_inset_px(0);
+        }
         if let Some(o) = self.overlay.as_mut() {
             o.session_phase(phase);
         }
@@ -993,7 +1006,7 @@ impl Shell {
                     if let Some(cap) = st.capture.as_mut() {
                         let currently_game = !cap.desktop();
                         if currently_game != game_capture && cap.toggle_desktop().is_some() {
-                            if cap.captured() {
+                            if !self.view_only && cap.captured() {
                                 self.capture_on(cap);
                             }
                             st.cursor.manual_flip();
@@ -1001,9 +1014,35 @@ impl Shell {
                     }
                 }
             }
+            C::SetViewOnly(on) => {
+                self.view_only = on;
+                if on {
+                    if let Some(st) = stream.as_mut() {
+                        if let Some(cap) = st.capture.as_mut() {
+                            cap.release(false);
+                        }
+                        if let Some(c) = st.connector.as_ref() {
+                            let _ = c.clip_control(false, 0);
+                        }
+                    }
+                    self.capture_off();
+                } else if let Some(st) = stream.as_mut() {
+                    if let Some(cap) = st.capture.as_mut() {
+                        if !self.ring_was_open && cap.engage() {
+                            self.capture_on(cap);
+                        }
+                    }
+                }
+            }
+            C::ToggleFullscreen => {
+                self.toggle_fullscreen(stream.as_mut());
+            }
+            C::SetFullscreen(on) => {
+                self.set_fullscreen(on, stream.as_mut());
+            }
             C::SetClipboard(enabled) => {
                 if let Some(c) = stream.as_ref().and_then(|st| st.connector.as_ref()) {
-                    let _ = c.clip_control(enabled, 0);
+                    let _ = c.clip_control(enabled && !self.view_only, 0);
                 }
             }
             C::SetMic(enabled) => {

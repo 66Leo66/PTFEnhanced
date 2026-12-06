@@ -90,6 +90,13 @@ object NativeBridge {
     )
     external fun nativeSendPointerMove(handle: Long, dx: Int, dy: Int)
     external fun nativeSendPointerButton(handle: Long, button: Int, down: Boolean)
+    external fun nativeSendNormalizedScroll(
+        handle: Long,
+        axis: Int,
+        delta: Int,
+        source: Int,
+        phase: Int
+    )
     external fun nativeSendKey(handle: Long, vk: Int, down: Boolean, mods: Int)
     external fun nativeSendText(handle: Long, text: String)
 

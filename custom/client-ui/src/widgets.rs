@@ -272,6 +272,7 @@ pub fn mono_pill(ui: &mut Ui, icon: &str, text: &str) {
 /// Returns `true` when the Dismiss button is clicked.
 pub fn error_box(
     ui: &mut Ui,
+    lang: crate::i18n::Lang,
     id_salt: &str,
     title: &str,
     message: &str,
@@ -297,7 +298,9 @@ pub fn error_box(
                 );
                 if dismissible {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_text_button(ui, "✕", "Dismiss", ButtonTone::Secondary).clicked() {
+                        let dismiss_label = crate::i18n::tr(lang, "Dismiss", "关闭");
+                        if icon_text_button(ui, "✕", dismiss_label, ButtonTone::Secondary).clicked()
+                        {
                             dismissed = true;
                         }
                     });
@@ -322,15 +325,21 @@ pub fn error_box(
 }
 
 /// Labeled toggle row with icon, text label, and ON/OFF pill button.
-pub fn icon_toggle_row(ui: &mut Ui, icon: &str, label: &str, value: &mut bool) -> bool {
+pub fn icon_toggle_row(
+    ui: &mut Ui,
+    lang: crate::i18n::Lang,
+    icon: &str,
+    label: &str,
+    value: &mut bool,
+) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{icon}  {label}")).size(13.0));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (badge_icon, badge_text, tone) = if *value {
-                ("●", "On", ButtonTone::ActiveSegment)
+                ("●", crate::i18n::tr(lang, "On", "开"), ButtonTone::ActiveSegment)
             } else {
-                ("○", "Off", ButtonTone::Secondary)
+                ("○", crate::i18n::tr(lang, "Off", "关"), ButtonTone::Secondary)
             };
             if icon_text_button(ui, badge_icon, badge_text, tone).clicked() {
                 *value = !*value;

@@ -334,6 +334,7 @@ pub struct Presenter {
     #[cfg(windows)]
     fse: Option<FullScreenExclusive>,
     video_fit: punktfunk_core::video_fit::VideoFit,
+    top_inset_px: u32,
     /// Extent, frame size and draw path of the last logged placement.
     placement_logged: Option<(vk::Extent2D, u32, u32, &'static str)>,
     /// Wayland lane that hands a dma-buf to the compositor as the window's own buffer.

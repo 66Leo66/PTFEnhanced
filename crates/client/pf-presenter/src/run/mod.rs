@@ -303,6 +303,12 @@ struct Shell {
     overlay_frame: Option<OverlayFrame>,
     stats_verbosity: StatsVerbosity,
     fullscreen: bool,
+    /// Client-side view-only mode: mutes all local input forwarding and pointer capture.
+    view_only: bool,
+    /// Top chrome inset in physical pixels reserved above the video viewport.
+    top_inset_px: u32,
+    /// Last logical window size applied by windowed aspect-ratio locking.
+    last_aspect_size: Option<(u32, u32)>,
     /// A pad's Release input left fullscreen; its press back in restores it.
     pad_left_fullscreen: bool,
     mouse: sdl3::mouse::MouseUtil,

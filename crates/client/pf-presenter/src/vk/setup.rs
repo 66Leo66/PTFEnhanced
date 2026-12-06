@@ -1023,6 +1023,7 @@ impl Presenter {
             #[cfg(windows)]
             fse,
             video_fit: Default::default(),
+            top_inset_px: 0,
             placement_logged: None,
             #[cfg(target_os = "linux")]
             native: if crate::wl_native::enabled() {

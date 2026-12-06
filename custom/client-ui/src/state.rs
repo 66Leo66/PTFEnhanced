@@ -1,9 +1,11 @@
 //! Shared UI state and typed actions emitted by `custom/client-ui` to platform shells.
 
+use crate::i18n::{tr, Lang};
 use crate::overlay::StreamOverlayState;
 use pf_custom_client_core::{
     AppSettings, AuthErrorKind, ConnectProgress, CredentialTtlChoice, EasyTierNetworkProfile,
-    HostAddress, HostEntry, MouseMode, StatsHudMode, StreamPrefs, DEFAULT_PUNKTFUNK_PORT,
+    HostAddress, HostEntry, MouseMode, StatsHudMode, StreamPrefs, UiLanguage,
+    DEFAULT_PUNKTFUNK_PORT,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +37,56 @@ pub enum SpecialKeyCombo {
     Win,
     AltTab,
     CtrlAltDel,
+}
+
+/// Bring-up stage displayed during the black-screen phase before the first decoded video frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamConnectStage {
+    EstablishingSession = 1,
+    NegotiatingDisplay = 2,
+    StartingDecoder = 3,
+    WaitingFirstFrame = 4,
+}
+
+impl StreamConnectStage {
+    pub fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::EstablishingSession),
+            2 => Some(Self::NegotiatingDisplay),
+            3 => Some(Self::StartingDecoder),
+            4 => Some(Self::WaitingFirstFrame),
+            _ => None,
+        }
+    }
+
+    pub const fn step_index(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn label(self, lang: Lang) -> &'static str {
+        match self {
+            Self::EstablishingSession => tr(
+                lang,
+                "Establishing QUIC session...",
+                "正在建立 QUIC 会话...",
+            ),
+            Self::NegotiatingDisplay => tr(
+                lang,
+                "Negotiating display & video codec...",
+                "正在协商显示器与视频编码...",
+            ),
+            Self::StartingDecoder => tr(
+                lang,
+                "Initializing hardware video decoder...",
+                "正在初始化硬件视频解码器...",
+            ),
+            Self::WaitingFirstFrame => tr(
+                lang,
+                "Waiting for first video frame...",
+                "正在等待首帧画面...",
+            ),
+        }
+    }
 }
 
 /// Live failover modal state while connecting to a host.
@@ -81,6 +133,7 @@ pub struct SettingsFormDraft {
     pub easytier_warm_timeout_ms: String,
     pub easytier_keepalive_secs: String,
     pub easytier_wire_mtu: String,
+    pub language: UiLanguage,
 }
 
 impl SettingsFormDraft {
@@ -93,6 +146,7 @@ impl SettingsFormDraft {
             easytier_warm_timeout_ms: s.easytier_warm_timeout_ms.to_string(),
             easytier_keepalive_secs: s.easytier_keepalive_secs.to_string(),
             easytier_wire_mtu: s.easytier_wire_mtu.to_string(),
+            language: s.language,
         }
     }
 
@@ -138,6 +192,7 @@ impl SettingsFormDraft {
                 .parse::<u16>()
                 .unwrap_or(base.easytier_wire_mtu)
                 .clamp(1200, 1280),
+            language: self.language,
         }
     }
 }
@@ -198,10 +253,14 @@ pub enum UiAction {
     SaveHost(HostEntry),
     DeleteHost(String),
     ForgetHostCredential(String),
-    ConnectAuto(String),
+    ConnectAuto {
+        host_id: String,
+        view_only_override: Option<bool>,
+    },
     ConnectSpecific {
         host_id: String,
         address_id: String,
+        view_only_override: Option<bool>,
     },
     OpenPairModal {
         host_id: String,
@@ -221,9 +280,11 @@ pub enum UiAction {
         pin: String,
     },
 
-    // EasyTier TOML profiles
+    // EasyTier TOML profiles & lifecycle
     SaveEasyTierProfile(EasyTierNetworkProfile),
     DeleteEasyTierProfile(String),
+    WarmupEasyTier(String),
+    TeardownEasyTier(String),
     PickTomlFile,
 
     // Settings & Android onboarding
@@ -231,13 +292,16 @@ pub enum UiAction {
     OpenAndroidAppInfo,
     OpenAndroidAccessibilitySettings,
 
-    // Live mid-stream sidebar controls
+    // Live mid-stream controls
     SidebarToggled(bool),
     UpdateLiveStreamPrefs(StreamPrefs),
     SetMouseMode(MouseMode),
+    SetViewOnly(bool),
     SetClipboardSync(bool),
     SetMicrophone(bool),
     SetStatsHud(StatsHudMode),
+    ToggleFullscreen,
+    SetFullscreen(bool),
     ToggleSoftKeyboard,
     SendSpecialKey(SpecialKeyCombo),
     ReleaseMouse,
@@ -249,6 +313,8 @@ pub struct AppUiState {
     pub platform: PlatformKind,
     pub in_stream: bool,
     pub active_tab: ActiveTab,
+    pub active_lang: Lang,
+    pub system_locale: Option<String>,
     pub selected_host_id: Option<String>,
     pub host_name_draft: String,
     pub address_draft: Option<AddressDraft>,
@@ -256,6 +322,11 @@ pub struct AppUiState {
     pub connecting_modal: Option<ConnectingModalState>,
     pub pairing_modal: Option<PairingModalState>,
     pub banner_error: Option<String>,
+
+    // Custom virtual display resolution draft for Host Detail
+    pub custom_res_w: String,
+    pub custom_res_h: String,
+    pub monitor_connector_draft: String,
 
     // EasyTier TOML editor state
     pub selected_et_id: Option<String>,
@@ -281,6 +352,8 @@ impl AppUiState {
             platform,
             in_stream: false,
             active_tab: ActiveTab::Hosts,
+            active_lang: Lang::En,
+            system_locale: None,
             selected_host_id: None,
             host_name_draft: String::new(),
             address_draft: None,
@@ -288,6 +361,9 @@ impl AppUiState {
             connecting_modal: None,
             pairing_modal: None,
             banner_error: None,
+            custom_res_w: "1920".to_string(),
+            custom_res_h: "1080".to_string(),
+            monitor_connector_draft: String::new(),
             selected_et_id: None,
             et_name_draft: String::new(),
             et_toml_draft: String::new(),
@@ -295,6 +371,25 @@ impl AppUiState {
             android_accessibility_active: false,
             safe_insets: SafeInsets::default(),
             overlay: StreamOverlayState::default(),
+        }
+    }
+
+    pub fn select_host(&mut self, host: &HostEntry) {
+        self.selected_host_id = Some(host.id.clone());
+        self.host_name_draft = host.name.clone();
+        self.address_draft = None;
+        if let pf_custom_client_core::ResolutionPref::Custom { width, height } =
+            host.default_stream_prefs.resolution
+        {
+            self.custom_res_w = width.to_string();
+            self.custom_res_h = height.to_string();
+        }
+        if let pf_custom_client_core::DisplayModePref::ExistingMonitor { ref connector } =
+            host.default_stream_prefs.display_mode
+        {
+            self.monitor_connector_draft = connector.clone().unwrap_or_default();
+        } else {
+            self.monitor_connector_draft.clear();
         }
     }
 
@@ -315,7 +410,6 @@ impl AppUiState {
     /// Returns `true` if handled in-app, `false` when already on the root launcher screen.
     pub fn handle_back(&mut self) -> bool {
         if self.in_stream {
-            // Toggle sidebar instead of abruptly killing the live stream on accidental edge-swipe.
             self.overlay.toggle_sidebar();
             return true;
         }
@@ -346,8 +440,15 @@ impl AppUiState {
         false
     }
 
-    /// True whenever the in-stream sidebar is expanded and pointer capture should be released.
+    /// True whenever pointer capture should be released (desktop sidebar, view-only, or connecting).
     pub fn wants_pointer_release(&self) -> bool {
-        self.in_stream && self.overlay.sidebar_open
+        if !self.in_stream {
+            return false;
+        }
+        if self.overlay.live_prefs.view_only || self.overlay.connecting_stage.is_some() {
+            return true;
+        }
+        // On Android, opening the sidebar must not interfere with physical mouse capture.
+        self.platform == PlatformKind::Desktop && self.overlay.sidebar_open
     }
 }

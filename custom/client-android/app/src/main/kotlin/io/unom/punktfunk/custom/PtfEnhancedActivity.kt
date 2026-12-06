@@ -35,7 +35,9 @@ import androidx.core.view.WindowInsetsControllerCompat
 import io.unom.punktfunk.kit.NativeBridge
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -57,6 +59,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     private val streamExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val connectGen = AtomicLong(0L)
 
     @Volatile
     private var streamingForeground = false
@@ -64,6 +67,8 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     private var sessionHandle: Long = 0L
     @Volatile
     private var videoStarted = false
+    @Volatile
+    private var awaitingFirstFrame = false
     @Volatile
     private var activeSurface: Surface? = null
     @Volatile
@@ -79,6 +84,8 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     @Volatile
     private var gameCaptureMode = false
     @Volatile
+    private var viewOnlyMode = false
+    @Volatile
     private var statsHudTier = 0
     @Volatile
     private var streamModeWidth = 0
@@ -92,6 +99,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     private var clipboardSync: CustomClipboardSync? = null
     private var lastTouchX = 0f
     private var lastTouchY = 0f
+    private var lastMouseButtons = 0
 
     private val watchdogRunnable = object : Runnable {
         override fun run() {
@@ -104,26 +112,28 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
 
             // Refresh aspect-fit layout if decoded picture dimensions changed (e.g., mode switch).
             val decoded = NativeBridge.nativeVideoDecodedSize(h)
-            if (decoded != null && decoded.size >= 2 && decoded[0] > 0 && decoded[1] > 0) {
-                if (decoded[0] != streamVideoWidth || decoded[1] != streamVideoHeight) {
+            val hasDecodedSize = decoded != null && decoded.size >= 2 && decoded[0] > 0 && decoded[1] > 0
+            if (hasDecodedSize) {
+                if (decoded!![0] != streamVideoWidth || decoded[1] != streamVideoHeight) {
                     streamVideoWidth = decoded[0]
                     streamVideoHeight = decoded[1]
                     updateVideoSurfaceLayout()
                 }
             }
 
-            // Always sample 1 Hz telemetry so both the sidebar header and optional HUD stay live.
+            // Always sample telemetry so both the sidebar header and optional HUD stay live.
             val panelHz = panelRefreshRateHz()
             val queryTier = statsHudTier.coerceAtLeast(1)
             NativeBridge.nativeVideoStatsLines(h, queryTier, false, panelHz, panelHz, "")
             val sample = NativeBridge.nativeVideoStatsSample(h)
+            var fps = 0
             if (sample != null && sample.size > NativeBridge.STAT_RTT_MS) {
                 val rawFps = when {
                     sample[NativeBridge.STAT_PRESENTED_FPS] >= 0f -> sample[NativeBridge.STAT_PRESENTED_FPS]
                     sample[NativeBridge.STAT_DECODED_FPS] >= 0f -> sample[NativeBridge.STAT_DECODED_FPS]
                     else -> sample[NativeBridge.STAT_RECEIVED_FPS]
                 }
-                val fps = rawFps.coerceAtLeast(0f).roundToInt()
+                fps = rawFps.coerceAtLeast(0f).roundToInt()
                 val mbps = sample[NativeBridge.STAT_MBPS].coerceAtLeast(0f)
                 val decodeMs = sample[NativeBridge.STAT_DECODE_MS].coerceAtLeast(0f)
                 val windowSecs = (sample[NativeBridge.STAT_WINDOW_MS].coerceAtLeast(1f)) / 1000f
@@ -143,9 +153,9 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 }
                 val rtt = sample[NativeBridge.STAT_RTT_MS].coerceAtLeast(0f).roundToInt()
                 val drsScalePct = if (hostSupportsStreamPolicy &&
-                    decoded != null && decoded.size >= 2 && decoded[0] > 0 && streamModeWidth > 0
+                    hasDecodedSize && streamModeWidth > 0
                 ) {
-                    ((decoded[0] * 100L) / streamModeWidth.toLong()).toInt().coerceIn(50, 100)
+                    ((decoded!![0] * 100L) / streamModeWidth.toLong()).toInt().coerceIn(50, 100)
                 } else {
                     100
                 }
@@ -162,7 +172,12 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 )
                 overlayView.requestRedraw()
             }
-            mainHandler.postDelayed(this, 1000L)
+            if (awaitingFirstFrame && (hasDecodedSize || fps > 0)) {
+                awaitingFirstFrame = false
+                CustomUiBridge.nativeSetStreamStage(0)
+                overlayView.requestRedraw()
+            }
+            mainHandler.postDelayed(this, if (awaitingFirstFrame) 150L else 1000L)
         }
     }
 
@@ -183,7 +198,11 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         @Suppress("DEPRECATION")
         window.navigationBarColor = Color.TRANSPARENT
 
-        CustomUiBridge.nativeInit(filesDir.absolutePath, resolveDefaultDeviceName())
+        CustomUiBridge.nativeInit(
+            filesDir.absolutePath,
+            resolveDefaultDeviceName(),
+            Locale.getDefault().toLanguageTag()
+        )
 
         rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0F1115"))
@@ -196,6 +215,8 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             context = this,
             onActions = { actionsJson -> handleUiActions(actionsJson) },
             onStreamTouch = { ev -> forwardStreamTouch(ev) },
+            onStreamMouse = { ev -> forwardStreamMouse(ev) },
+            onStreamCapturedMouse = { ev -> forwardStreamCapturedMouse(ev) },
             shouldRouteKeysToStream = { streamingForeground && sessionHandle != 0L },
             onStreamText = { text -> forwardStreamText(text) },
             onStreamKey = { ev -> forwardStreamKey(ev) }
@@ -470,7 +491,8 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     private fun setClipboardSyncEnabled(handle: Long, enabled: Boolean) {
-        if (enabled && hostSupportsClipboard && handle != 0L) {
+        val allow = enabled && !viewOnlyMode && hostSupportsClipboard && handle != 0L
+        if (allow) {
             if (clipboardSync == null) {
                 clipboardSync = CustomClipboardSync(this, handle).also { it.start() }
             }
@@ -497,25 +519,44 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         val targetKbps = obj.optInt("target_kbps", 0)
         val hevc444 = obj.optBoolean("hevc_444", false)
         val gameCapture = obj.optBoolean("game_capture", false)
+        val viewOnly = obj.optBoolean("view_only", false)
+        val hostScreen = obj.optString("host_screen", "only").ifBlank { "only" }
+        val reqWidthPref = obj.optInt("req_width", 0)
+        val reqHeightPref = obj.optInt("req_height", 0)
         val clipboardEnabled = obj.optBoolean("clipboard_sync", true)
         val micEnabled = obj.optBoolean("mic_enabled", false)
         val statsHud = obj.optString("stats_hud", "off")
         val wireMtuCap = obj.optInt("wire_mtu_cap", 0)
 
+        val gen = connectGen.incrementAndGet()
         gameCaptureMode = gameCapture
+        viewOnlyMode = viewOnly
+        lastMouseButtons = 0
+        awaitingFirstFrame = true
         statsHudTier = when (statsHud) {
             "compact" -> 1
             "detailed" -> 3
             else -> 0
         }
 
-        val (reqW, reqH, panelHz) = resolveNativeDisplayMode()
+        val (nativeW, nativeH, panelHz) = resolveNativeDisplayMode()
+        val reqW = if (reqWidthPref >= 640 && reqHeightPref >= 360) {
+            (reqWidthPref and 1.inv())
+        } else {
+            nativeW
+        }
+        val reqH = if (reqWidthPref >= 640 && reqHeightPref >= 360) {
+            (reqHeightPref and 1.inv())
+        } else {
+            nativeH
+        }
         val reqFps = if (maxFps > 0) min(maxFps, panelHz) else panelHz
         streamModeWidth = reqW
         streamModeHeight = reqH
         streamVideoWidth = reqW
         streamVideoHeight = reqH
 
+        CustomUiBridge.nativeSetStreamStage(2)
         setStreamingUiState(true)
 
         val codecs = decodableVideoCodecs()
@@ -527,6 +568,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             put("width", reqW)
             put("height", reqH)
             put("refresh_hz", reqFps)
+            put("host_screen", hostScreen)
             put("cert_pem", certPem)
             put("key_pem", keyPem)
             put("pin_hex", fpHex)
@@ -536,7 +578,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 put("preferred_codec", preferredCodec)
             }
             put("hevc_444", hevc444)
-            put("timeout_ms", 8000L)
+            put("timeout_ms", if (wireMtuCap > 0) 15000L else 8000L)
             put("device_name", deviceName)
             put("client_cursor", false)
             put("video_fit", "fit")
@@ -547,12 +589,14 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         }.toString()
 
         streamExecutor.execute {
-            // Clean up any stale session handle before opening a new one.
+            // Clean up any stale session handle before opening a new one, and tell the host to
+            // restore physical displays immediately.
             val prev = sessionHandle
             if (prev != 0L) {
                 sessionHandle = 0L
                 videoStarted = false
                 mainHandler.post { setClipboardSyncEnabled(0L, false) }
+                NativeBridge.nativeDisconnectQuit(prev)
                 NativeBridge.nativeVideoDrain(prev, false)
                 NativeBridge.nativeStopVideo(prev)
                 NativeBridge.nativeStopAudio(prev)
@@ -560,19 +604,33 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 NativeBridge.nativeClose(prev)
             }
 
+            if (connectGen.get() != gen || !streamingForeground) {
+                return@execute
+            }
+
             val handle = NativeBridge.nativeConnect(reqJson)
+            if (handle != 0L && (connectGen.get() != gen || !streamingForeground)) {
+                // Teardown raced with nativeConnect; close immediately so host displays turn back on.
+                NativeBridge.nativeDisconnectQuit(handle)
+                NativeBridge.nativeClose(handle)
+                return@execute
+            }
             if (handle == 0L) {
+                if (connectGen.get() != gen) return@execute
                 val token = NativeBridge.nativeTakeLastError()
                 val said = NativeBridge.nativeTakeLastSaid()
                 val detail = listOf(token, said).filter { it.isNotBlank() }.joinToString(": ")
                     .ifBlank { "Couldn't open video stream" }
                 mainHandler.post {
-                    teardownStream(deliberate = false, errorMsg = "Stream connect failed ($detail)")
+                    if (connectGen.get() == gen) {
+                        teardownStream(deliberate = false, errorMsg = "Stream connect failed ($detail)")
+                    }
                 }
                 return@execute
             }
 
             sessionHandle = handle
+            CustomUiBridge.nativeSetStreamStage(3)
             hostSupportsTouch = NativeBridge.nativeHostSupportsTouch(handle)
             hostSupportsClipboard = NativeBridge.nativeClipSupported(handle)
             val supportsPolicy = NativeBridge.nativeHostSupportsStreamPolicy(handle)
@@ -590,16 +648,17 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             }
             NativeBridge.nativeSetVideoStatsEnabled(handle, true)
             NativeBridge.nativeStartAudio(handle, true, false)
-            if (micEnabled) {
+            if (micEnabled && !viewOnlyMode) {
                 NativeBridge.nativeStartMic(handle, true)
             }
             mainHandler.post {
-                setClipboardSyncEnabled(handle, clipboardEnabled)
+                if (connectGen.get() != gen || sessionHandle != handle) return@post
+                setClipboardSyncEnabled(handle, clipboardEnabled && !viewOnlyMode)
                 updateVideoSurfaceLayout()
                 tryStartVideoOnSurface()
                 overlayView.requestRedraw()
                 mainHandler.removeCallbacks(watchdogRunnable)
-                mainHandler.postDelayed(watchdogRunnable, 1000L)
+                mainHandler.postDelayed(watchdogRunnable, 150L)
             }
         }
     }
@@ -635,11 +694,22 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 surfaceW = w,
                 surfaceH = hPx
             )
+            if (awaitingFirstFrame && sessionHandle == h) {
+                CustomUiBridge.nativeSetStreamStage(4)
+                mainHandler.post { overlayView.requestRedraw() }
+            }
         }
     }
 
     private fun teardownStream(deliberate: Boolean, errorMsg: String) {
+        connectGen.incrementAndGet()
         mainHandler.removeCallbacks(watchdogRunnable)
+        awaitingFirstFrame = false
+        viewOnlyMode = false
+        lastMouseButtons = 0
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && overlayView.hasPointerCapture()) {
+            overlayView.releasePointerCapture()
+        }
         val h = sessionHandle
         setClipboardSyncEnabled(0L, false)
         sessionHandle = 0L
@@ -652,9 +722,8 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         streamVideoHeight = 0
         if (h != 0L) {
             streamExecutor.execute {
-                if (deliberate) {
-                    NativeBridge.nativeDisconnectQuit(h)
-                }
+                // Always send explicit quit so the host restores physical displays without linger.
+                NativeBridge.nativeDisconnectQuit(h)
                 NativeBridge.nativeVideoDrain(h, false)
                 NativeBridge.nativeStopVideo(h)
                 NativeBridge.nativeStopAudio(h)
@@ -666,9 +735,96 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         setStreamingUiState(false)
     }
 
+    private fun syncMouseButtons(handle: Long, buttonState: Int) {
+        val diff = buttonState xor lastMouseButtons
+        if (diff == 0) return
+        lastMouseButtons = buttonState
+        val pairs = intArrayOf(
+            MotionEvent.BUTTON_PRIMARY, 1,
+            MotionEvent.BUTTON_SECONDARY, 2,
+            MotionEvent.BUTTON_TERTIARY, 3,
+            MotionEvent.BUTTON_BACK, 4,
+            MotionEvent.BUTTON_FORWARD, 5
+        )
+        var i = 0
+        while (i < pairs.size) {
+            val mask = pairs[i]
+            val btn = pairs[i + 1]
+            if ((diff and mask) != 0) {
+                NativeBridge.nativeSendPointerButton(handle, btn, (buttonState and mask) != 0)
+            }
+            i += 2
+        }
+    }
+
+    private fun forwardMouseScroll(handle: Long, event: MotionEvent) {
+        val v = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+        if (v != 0f) {
+            val q248 = (v * 120f * 256f).roundToInt()
+            if (q248 != 0) {
+                NativeBridge.nativeSendNormalizedScroll(handle, 0, q248, 0, 0)
+            }
+        }
+        val hAxis = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+        if (hAxis != 0f) {
+            val q248 = (hAxis * 120f * 256f).roundToInt()
+            if (q248 != 0) {
+                NativeBridge.nativeSendNormalizedScroll(handle, 1, q248, 0, 0)
+            }
+        }
+    }
+
+    private fun forwardStreamMouse(event: MotionEvent) {
+        val h = sessionHandle
+        if (h == 0L || viewOnlyMode) return
+        val sw = videoSurface.width.coerceAtLeast(1)
+        val sh = videoSurface.height.coerceAtLeast(1)
+        val left = videoSurface.left.toFloat()
+        val top = videoSurface.top.toFloat()
+        val mx = (event.x - left).roundToInt().coerceIn(0, sw)
+        val my = (event.y - top).roundToInt().coerceIn(0, sh)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_HOVER_MOVE,
+            MotionEvent.ACTION_MOVE,
+            MotionEvent.ACTION_DOWN,
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_BUTTON_PRESS,
+            MotionEvent.ACTION_BUTTON_RELEASE -> {
+                NativeBridge.nativeSendPointerAbs(h, mx, my, sw, sh)
+            }
+            MotionEvent.ACTION_SCROLL -> {
+                forwardMouseScroll(h, event)
+            }
+        }
+        syncMouseButtons(h, event.buttonState)
+        if (gameCaptureMode &&
+            event.actionMasked == MotionEvent.ACTION_DOWN &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !overlayView.hasPointerCapture()
+        ) {
+            overlayView.requestPointerCapture()
+        }
+    }
+
+    private fun forwardStreamCapturedMouse(event: MotionEvent) {
+        val h = sessionHandle
+        if (h == 0L || viewOnlyMode) return
+        val relX = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
+        val relY = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
+        val dx = (if (relX != 0f || relY != 0f) relX else event.x).roundToInt()
+        val dy = (if (relX != 0f || relY != 0f) relY else event.y).roundToInt()
+        if (dx != 0 || dy != 0) {
+            NativeBridge.nativeSendPointerMove(h, dx, dy)
+        }
+        syncMouseButtons(h, event.buttonState)
+        if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
+            forwardMouseScroll(h, event)
+        }
+    }
+
     private fun forwardStreamTouch(event: MotionEvent) {
         val h = sessionHandle
-        if (h == 0L) return
+        if (h == 0L || viewOnlyMode) return
         val sw = videoSurface.width.coerceAtLeast(1)
         val sh = videoSurface.height.coerceAtLeast(1)
         val left = videoSurface.left.toFloat()
@@ -765,7 +921,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     private fun forwardStreamText(text: String) {
         val h = sessionHandle
-        if (!streamingForeground || h == 0L || text.isEmpty()) return
+        if (!streamingForeground || h == 0L || viewOnlyMode || text.isEmpty()) return
         NativeBridge.nativeSendText(h, text)
     }
 
@@ -793,6 +949,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             overlayView.requestRedraw()
             return true
         }
+        if (viewOnlyMode) return false
         val h = sessionHandle
         if (h == 0L) return false
         val vk = AndroidKeymap.toVk(event)
@@ -810,7 +967,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     private fun sendSpecialCombo(combo: String) {
         val h = sessionHandle
-        if (h == 0L) return
+        if (h == 0L || viewOnlyMode) return
         when (combo) {
             "esc" -> {
                 NativeBridge.nativeSendKey(h, 0x1B, true, 0)
@@ -870,6 +1027,23 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 }
                 "set_mouse_mode" -> {
                     gameCaptureMode = obj.optBoolean("game_capture", false)
+                    if (!gameCaptureMode &&
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                        overlayView.hasPointerCapture()
+                    ) {
+                        overlayView.releasePointerCapture()
+                    }
+                }
+                "set_view_only" -> {
+                    viewOnlyMode = obj.optBoolean("enabled", false)
+                    if (viewOnlyMode) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                            overlayView.hasPointerCapture()
+                        ) {
+                            overlayView.releasePointerCapture()
+                        }
+                        setClipboardSyncEnabled(sessionHandle, false)
+                    }
                 }
                 "set_clipboard" -> {
                     setClipboardSyncEnabled(sessionHandle, obj.optBoolean("enabled", false))
@@ -879,7 +1053,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                     val enabled = obj.optBoolean("enabled", false)
                     if (h != 0L) {
                         streamExecutor.execute {
-                            if (enabled) {
+                            if (enabled && !viewOnlyMode) {
                                 NativeBridge.nativeStartMic(h, true)
                             } else {
                                 NativeBridge.nativeStopMic(h)

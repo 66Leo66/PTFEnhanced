@@ -10,16 +10,17 @@ pub mod model;
 pub mod store;
 
 pub use easytier::{
-    format_concise_error, sanitize_easytier_toml, EasyTierBackend, EasyTierManager, EasyTierStatus,
-    PortForwardLease, SanitizedEasyTierConfig,
+    format_bytes, format_concise_error, format_rate, sanitize_easytier_toml,
+    sanitize_easytier_toml_for_warmup, EasyTierBackend, EasyTierManager, EasyTierNetworkTelemetry,
+    EasyTierPeerInfo, EasyTierStatus, PortForwardLease, SanitizedEasyTierConfig,
 };
 pub use failover::{
     AuthErrorKind, ConnectOutcome, ConnectProgress, ConnectTarget, DialAttemptResult,
     FailoverOrchestrator, HostDialer, LiveNativeDialer, PairResultInfo, ProbedHost,
 };
 pub use model::{
-    AppSettings, BandwidthMode, ClientConfigData, CredentialTtlChoice, DrsMode, DrsScale,
-    EasyTierNetworkProfile, HostAddress, HostEntry, MouseMode, StatsHudMode, StreamPrefs,
-    TargetFps, DEFAULT_PUNKTFUNK_PORT,
+    AppSettings, BandwidthMode, ClientConfigData, CredentialTtlChoice, DisplayModePref, DrsMode,
+    DrsScale, EasyTierNetworkProfile, HostAddress, HostEntry, MouseMode, ResolutionPref,
+    StatsHudMode, StreamPrefs, TargetFps, UiLanguage, DEFAULT_PUNKTFUNK_PORT,
 };
 pub use store::ClientStore;

@@ -180,6 +180,9 @@ impl Shell {
             overlay_frame: None,
             stats_verbosity: opts.stats_verbosity,
             fullscreen: opts.fullscreen,
+            view_only: false,
+            top_inset_px: 0,
+            last_aspect_size: None,
             pad_left_fullscreen: false,
             mouse,
             event_pump,
@@ -233,7 +236,10 @@ impl Shell {
                 )),
             };
             match init {
-                Ok(()) => self.overlay = Some(o),
+                Ok(()) => {
+                    o.set_fullscreen(self.fullscreen);
+                    self.overlay = Some(o);
+                }
                 Err(e) if self.browse => {
                     return Err(e).context("console UI init (required for --browse)");
                 }
@@ -289,18 +295,65 @@ impl Shell {
         };
         // Windows and X11 report the frame; Wayland reports none.
         let frame = self.window.border_size().unwrap_or_default();
+        let top_bar_dp = self
+            .overlay
+            .as_ref()
+            .map_or(0.0, |o| o.video_top_inset_dp())
+            .round() as u32;
         let (w, h, x, y) = stream_window_rect(
             picture,
             self.window.pixel_density(),
-            frame,
+            (
+                frame.0.saturating_add(top_bar_dp.min(u16::MAX as u32) as u16),
+                frame.1,
+                frame.2,
+                frame.3,
+            ),
             area,
             self.opts.window_pos,
         );
-        tracing::info!(w, h, "window sized to the stream");
-        if self.window.set_size(w, h).is_ok() {
+        let total_h = h.saturating_add(top_bar_dp);
+        tracing::info!(w, h = total_h, "window sized to the stream");
+        self.last_aspect_size = Some((w, total_h));
+        if self.window.set_size(w, total_h).is_ok() {
             use sdl3::video::WindowPos::Positioned;
             self.window.set_position(Positioned(x), Positioned(y));
         }
+    }
+
+    /// Lock windowed client size to the stream aspect ratio while reserving the top chrome bar.
+    pub(super) fn snap_window_aspect(&mut self, video: (u32, u32)) {
+        if self.fullscreen || self.opts.match_window || video.0 == 0 || video.1 == 0 {
+            return;
+        }
+        let (lw, lh) = self.window.size();
+        if self.last_aspect_size == Some((lw, lh)) {
+            return;
+        }
+        let top_bar = self
+            .overlay
+            .as_ref()
+            .map_or(0.0, |o| o.video_top_inset_dp())
+            .round()
+            .max(0.0) as u32;
+        let aspect = f64::from(video.0) / f64::from(video.1);
+        let prev = self.last_aspect_size;
+        let height_driven = prev.is_some_and(|(pw, ph)| pw == lw && ph != lh);
+        let (target_w, target_h) = if height_driven {
+            let vid_h = lh.saturating_sub(top_bar).max(180);
+            let w = (f64::from(vid_h) * aspect).round().max(320.0) as u32;
+            (w, vid_h.saturating_add(top_bar))
+        } else {
+            let w = lw.max(320);
+            let vid_h = (f64::from(w) / aspect).round().max(180.0) as u32;
+            (w, vid_h.saturating_add(top_bar))
+        };
+        if target_w.abs_diff(lw) <= 2 && target_h.abs_diff(lh) <= 2 {
+            self.last_aspect_size = Some((lw, lh));
+            return;
+        }
+        self.last_aspect_size = Some((target_w, target_h));
+        let _ = self.window.set_size(target_w, target_h);
     }
 }
 
@@ -386,6 +439,7 @@ impl Shell {
         }
         if self.overlay.is_some() {
             let facts = self.overlay_facts(stream.as_ref());
+            let scale = facts.ctx().scale;
             if let Some(o) = self.overlay.as_mut() {
                 match o.frame(&facts.ctx()) {
                     Ok(f) => self.overlay_frame = f,
@@ -395,13 +449,21 @@ impl Shell {
                         }
                         tracing::warn!(error = %format!("{e:#}"),
                             "overlay frame failed — disabling the console UI");
-                        // The overlay's drop frees images its submits and the last present may
-                        // still use. The pump decodes on: no device-wide idle.
                         self.presenter.quiesce_queue();
                         self.overlay = None;
                         self.overlay_frame = None;
                     }
                 }
+            }
+            let inset_dp = if stream.is_some() {
+                self.overlay.as_ref().map_or(0.0, |o| o.video_top_inset_dp())
+            } else {
+                0.0
+            };
+            let inset_px = (inset_dp * scale).round().max(0.0) as u32;
+            if self.top_inset_px != inset_px {
+                self.top_inset_px = inset_px;
+                self.presenter.set_top_inset_px(inset_px);
             }
         }
         self.overlay_damage
@@ -453,8 +515,7 @@ impl Shell {
         }
         let resize_scrim = stream.as_ref().is_some_and(|s| s.resize_overlay.active());
         let browse_idle = self.browse && stream.as_ref().is_none_or(|s| s.connector.is_none());
-        let still_picture = stream.as_ref().is_some_and(|s| s.last_video.is_some())
-            && self.overlay_damage.take_due(Instant::now());
+        let still_picture = stream.is_some() && self.overlay_damage.take_due(Instant::now());
         let browse_changed = browse_idle && self.overlay_damage.take_dirty();
         if !presented_video && (resize_scrim || browse_changed || still_picture) {
             // The UI owns the screen: hand the swapchain back to SDR. A finished PQ stream

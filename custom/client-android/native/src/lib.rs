@@ -11,12 +11,12 @@ use egui::{
 use pf_custom_client_core::{
     AuthErrorKind, ClientStore, ConnectOutcome, ConnectProgress, ConnectTarget,
     CredentialTtlChoice, EasyTierManager, FailoverOrchestrator, HostAddress, LiveNativeDialer,
-    MouseMode, PortForwardLease, StatsHudMode, StreamPrefs,
+    MouseMode, PortForwardLease, ResolutionPref, StatsHudMode, StreamPrefs,
 };
 use pf_custom_client_ui::{
     apply_mobile_metrics, apply_ptfenhanced_theme, fonts, render_ui, AppUiState,
     ConnectingModalState, DockEdge, PairingMethod, PairingModalState, PlatformKind, SafeInsets,
-    SpecialKeyCombo, StreamHudTelemetry, UiAction,
+    SpecialKeyCombo, StreamConnectStage, StreamHudTelemetry, UiAction,
 };
 use punktfunk_core::config::Mode;
 use serde::Serialize;
@@ -54,6 +54,10 @@ pub enum AndroidUiBridgeAction {
         target_kbps: u32,
         hevc_444: bool,
         game_capture: bool,
+        view_only: bool,
+        host_screen: String,
+        req_width: u32,
+        req_height: u32,
         clipboard_sync: bool,
         mic_enabled: bool,
         stats_hud: &'static str,
@@ -74,6 +78,9 @@ pub enum AndroidUiBridgeAction {
     },
     SetMouseMode {
         game_capture: bool,
+    },
+    SetViewOnly {
+        enabled: bool,
     },
     SetClipboard {
         enabled: bool,
@@ -118,6 +125,7 @@ enum BgEvent {
         ttl: CredentialTtlChoice,
     },
     PairFailed(String),
+    EasyTierDone(Option<String>),
 }
 
 struct Tex {
@@ -154,6 +162,14 @@ impl AndroidCustomRuntime {
         config_dir: PathBuf,
         default_device_name: Option<&str>,
     ) -> anyhow::Result<Self> {
+        Self::open_with_locale(config_dir, default_device_name, None)
+    }
+
+    pub fn open_with_locale(
+        config_dir: PathBuf,
+        default_device_name: Option<&str>,
+        system_locale: Option<&str>,
+    ) -> anyhow::Result<Self> {
         let store = ClientStore::open_with_device_name(config_dir, default_device_name)?;
         let keepalive = Duration::from_secs(store.data().settings.easytier_keepalive_secs);
         let easytier = Arc::new(EasyTierManager::embedded(keepalive));
@@ -163,13 +179,18 @@ impl AndroidCustomRuntime {
         apply_mobile_metrics(&egui_ctx);
         fonts::install_fonts(&egui_ctx, None);
         let (bg_tx, bg_rx) = mpsc::channel();
+        let mut ui_state = AppUiState::new(PlatformKind::Android);
+        ui_state.system_locale = system_locale
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
 
         Ok(Self {
             store,
             easytier,
             orchestrator,
             egui_ctx,
-            ui_state: AppUiState::new(PlatformKind::Android),
+            ui_state,
             start_time: Instant::now(),
             pending_events: Vec::new(),
             pending_bridge_actions: Vec::new(),
@@ -207,16 +228,41 @@ impl AndroidCustomRuntime {
         self.ui_state.handle_back()
     }
 
-    /// True if a touch at `(x_dp, y_dp)` should be handled by `egui` rather than forwarded to
-    /// the remote desktop stream.
-    pub fn overlay_consumes_touch(&self, x_dp: f32, y_dp: f32) -> bool {
+    /// Update the pre-first-frame connection stage (`0` clears the overlay).
+    pub fn set_stream_stage(&mut self, stage_code: u8) {
+        self.ui_state
+            .overlay
+            .set_connecting_stage(StreamConnectStage::from_code(stage_code));
+    }
+
+    /// True if a touch or physical mouse event at `(x_dp, y_dp)` should be handled by `egui`
+    /// rather than forwarded to the remote desktop stream.
+    ///
+    /// Touch taps outside an open sidebar are consumed so egui's backdrop closes the menu.
+    /// Physical mouse events outside the sidebar panel pass straight through to the session
+    /// without interfering with or closing the menu.
+    pub fn overlay_consumes_pointer(&self, x_dp: f32, y_dp: f32, is_mouse: bool) -> bool {
         if !self.ui_state.in_stream {
             return true;
         }
-        if self.ui_state.overlay.sidebar_open {
+        if self.ui_state.overlay.connecting_stage.is_some() {
             return true;
         }
-        // Hit-test AssistiveTouch dock pill (78x38dp + generous 12dp touch halo).
+        let pos = Pos2::new(x_dp, y_dp);
+        if self.ui_state.overlay.sidebar_open {
+            if is_mouse {
+                return self
+                    .ui_state
+                    .overlay
+                    .last_sidebar_rect
+                    .is_some_and(|r| r.contains(pos));
+            }
+            return true;
+        }
+        let halo = if is_mouse { 4.0 } else { 12.0 };
+        if let Some(rect) = self.ui_state.overlay.last_dock_rect {
+            return rect.expand(halo).contains(pos);
+        }
         let (sw, sh) = self.last_screen_dp;
         let insets = self.ui_state.safe_insets;
         let pill_w = 78.0;
@@ -229,11 +275,14 @@ impl AndroidCustomRuntime {
             DockEdge::Left => edge_pad + insets.left,
             DockEdge::Right => (sw - pill_w - edge_pad - insets.right).max(edge_pad),
         };
-        let halo = 12.0;
         x_dp >= px - halo
             && x_dp <= px + pill_w + halo
             && y_dp >= py - halo
             && y_dp <= py + pill_h + halo
+    }
+
+    pub fn overlay_consumes_touch(&self, x_dp: f32, y_dp: f32) -> bool {
+        self.overlay_consumes_pointer(x_dp, y_dp, false)
     }
 
     /// Forward an Android MotionEvent sample (`action`: Android `ACTION_*` masked value).
@@ -250,10 +299,10 @@ impl AndroidCustomRuntime {
         let device_id = TouchDeviceId(0);
 
         let phase = match action {
-            0 | 5 => TouchPhase::Start, // ACTION_DOWN / ACTION_POINTER_DOWN
-            2 => TouchPhase::Move,      // ACTION_MOVE
-            1 | 6 => TouchPhase::End,   // ACTION_UP / ACTION_POINTER_UP
-            3 => TouchPhase::Cancel,    // ACTION_CANCEL
+            0 | 5 => TouchPhase::Start,
+            2 => TouchPhase::Move,
+            1 | 6 => TouchPhase::End,
+            3 => TouchPhase::Cancel,
             _ => return,
         };
 
@@ -329,6 +378,7 @@ impl AndroidCustomRuntime {
             self.ui_state.overlay.telemetry.route_label = route_label.to_string();
         }
         if !in_stream {
+            self.ui_state.overlay.set_connecting_stage(None);
             if let Some(lease) = self.active_et_lease.take() {
                 self.easytier.release_session(&lease.et_net_id);
             }
@@ -343,6 +393,9 @@ impl AndroidCustomRuntime {
     }
 
     pub fn update_telemetry(&mut self, t: StreamHudTelemetry) {
+        if t.fps > 0 {
+            self.ui_state.overlay.set_connecting_stage(None);
+        }
         self.ui_state.overlay.telemetry = t;
     }
 
@@ -381,10 +434,17 @@ impl AndroidCustomRuntime {
                     self.ui_state.overlay.live_prefs = prefs.clone();
                     self.ui_state.overlay.telemetry.host_name = host_name.clone();
                     self.ui_state.overlay.telemetry.route_label = route_label.clone();
+                    self.ui_state
+                        .overlay
+                        .set_connecting_stage(Some(StreamConnectStage::EstablishingSession));
                     self.active_et_lease = easytier_lease;
 
                     let (cert_pem, key_pem) = self.store.identity_owned();
                     let wire_policy = prefs.to_wire_policy();
+                    let (req_width, req_height) = match prefs.resolution {
+                        ResolutionPref::Native => (0, 0),
+                        ResolutionPref::Custom { width, height } => (width, height),
+                    };
                     self.pending_bridge_actions
                         .push(AndroidUiBridgeAction::LaunchStream {
                             host_name,
@@ -402,6 +462,10 @@ impl AndroidCustomRuntime {
                             target_kbps: wire_policy.target_kbps,
                             hevc_444: prefs.hevc_444,
                             game_capture: prefs.mouse_mode == MouseMode::GameCapture,
+                            view_only: prefs.view_only,
+                            host_screen: prefs.display_mode.to_host_screen_wish(),
+                            req_width,
+                            req_height,
                             clipboard_sync: prefs.clipboard_sync,
                             mic_enabled: prefs.microphone_enabled,
                             stats_hud: match prefs.stats_hud {
@@ -471,6 +535,7 @@ impl AndroidCustomRuntime {
                     self.start_connect(
                         host_id,
                         ConnectTarget::SpecificAddress(address.id().to_string()),
+                        None,
                     );
                 }
                 BgEvent::PairFailed(err) => {
@@ -479,21 +544,49 @@ impl AndroidCustomRuntime {
                         modal.error_message = Some(err);
                     }
                 }
+                BgEvent::EasyTierDone(err) => {
+                    if let Some(msg) = err {
+                        self.ui_state.banner_error = Some(msg);
+                    }
+                }
             }
         }
     }
 
-    fn start_connect(&mut self, host_id: String, target: ConnectTarget) {
+    fn start_connect(
+        &mut self,
+        host_id: String,
+        target: ConnectTarget,
+        view_only_override: Option<bool>,
+    ) {
         let Some(host) = self.store.host(&host_id).cloned() else {
             return;
         };
         let profiles = self.store.data().easytier_profiles.clone();
         let settings = self.store.data().settings.clone();
         let identity = self.store.identity_owned();
-        let prefs = host.default_stream_prefs.clone();
-        let mode_label = match &target {
-            ConnectTarget::AutoFailover => "Sequential Failover".to_string(),
-            ConnectTarget::SpecificAddress(_) => "Direct Address Connect".to_string(),
+        let mut prefs = host.default_stream_prefs.clone();
+        if let Some(vo) = view_only_override {
+            prefs.view_only = vo;
+        }
+        let lang = self.ui_state.active_lang;
+        let mode_label = match (&target, prefs.view_only) {
+            (ConnectTarget::AutoFailover, true) => {
+                pf_custom_client_ui::i18n::tr(lang, "Auto Failover · View-Only", "自动故障转移 · 仅观看")
+                    .to_string()
+            }
+            (ConnectTarget::AutoFailover, false) => {
+                pf_custom_client_ui::i18n::tr(lang, "Sequential Failover", "自动顺序故障转移")
+                    .to_string()
+            }
+            (ConnectTarget::SpecificAddress(_), true) => {
+                pf_custom_client_ui::i18n::tr(lang, "Direct Address · View-Only", "指定地址 · 仅观看")
+                    .to_string()
+            }
+            (ConnectTarget::SpecificAddress(_), false) => {
+                pf_custom_client_ui::i18n::tr(lang, "Direct Address Connect", "指定地址连接")
+                    .to_string()
+            }
         };
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -638,14 +731,19 @@ impl AndroidCustomRuntime {
         let snapshot = self.store.data().clone();
         let et_ref = self.easytier.clone();
         let out = self.egui_ctx.run(raw_input, |c| {
-            raised = render_ui(c, &mut self.ui_state, &snapshot, &|id| et_ref.status(id));
+            raised = render_ui(
+                c,
+                &mut self.ui_state,
+                &snapshot,
+                &|id| et_ref.status(id),
+                &|id| et_ref.telemetry(id),
+            );
         });
 
         let mut bridge_actions = std::mem::take(&mut self.pending_bridge_actions);
         bridge_actions.extend(self.process_actions(raised));
         let actions_json = serde_json::to_string(&bridge_actions).unwrap_or_else(|_| "[]".into());
 
-        // Mirror textures in CPU RAM so GL context recreation can re-upload them without losing glyphs.
         let mut delta_uploads = self.apply_textures(&out.textures_delta);
         if self.force_reupload_textures {
             self.force_reupload_textures = false;
@@ -663,6 +761,7 @@ impl AndroidCustomRuntime {
 
         let mut repaint_delay_ms = compute_repaint_delay_ms(&out);
         let bg_busy = self.ui_state.connecting_modal.is_some()
+            || self.ui_state.overlay.connecting_stage.is_some()
             || self
                 .ui_state
                 .pairing_modal
@@ -724,20 +823,47 @@ impl AndroidCustomRuntime {
                     self.easytier.stop_profile(&id);
                     let _ = self.store.remove_easytier_profile(&id);
                 }
+                UiAction::WarmupEasyTier(id) => {
+                    if let Some(profile) = self.store.easytier_profile(&id).cloned() {
+                        let et = self.easytier.clone();
+                        let tx = self.bg_tx.clone();
+                        std::thread::Builder::new()
+                            .name("ptfenhanced-android-et-warmup".into())
+                            .spawn(move || {
+                                let res = et.warmup(&profile);
+                                let _ = tx.send(BgEvent::EasyTierDone(
+                                    res.err()
+                                        .map(|e| pf_custom_client_core::format_concise_error(&e)),
+                                ));
+                            })
+                            .ok();
+                    }
+                }
+                UiAction::TeardownEasyTier(id) => {
+                    self.easytier.teardown(&id);
+                }
                 UiAction::SaveSettings(s) => {
                     self.easytier
                         .set_keepalive(Duration::from_secs(s.easytier_keepalive_secs));
                     self.store.data_mut().settings = s;
                     let _ = self.store.save();
                 }
-                UiAction::ConnectAuto(host_id) => {
-                    self.start_connect(host_id, ConnectTarget::AutoFailover);
+                UiAction::ConnectAuto {
+                    host_id,
+                    view_only_override,
+                } => {
+                    self.start_connect(host_id, ConnectTarget::AutoFailover, view_only_override);
                 }
                 UiAction::ConnectSpecific {
                     host_id,
                     address_id,
+                    view_only_override,
                 } => {
-                    self.start_connect(host_id, ConnectTarget::SpecificAddress(address_id));
+                    self.start_connect(
+                        host_id,
+                        ConnectTarget::SpecificAddress(address_id),
+                        view_only_override,
+                    );
                 }
                 UiAction::OpenPairModal {
                     host_id,
@@ -893,6 +1019,10 @@ impl AndroidCustomRuntime {
                         game_capture: m == MouseMode::GameCapture,
                     });
                 }
+                UiAction::SetViewOnly(enabled) => {
+                    self.ui_state.overlay.live_prefs.view_only = enabled;
+                    bridge_actions.push(AndroidUiBridgeAction::SetViewOnly { enabled });
+                }
                 UiAction::SetClipboardSync(enabled) => {
                     bridge_actions.push(AndroidUiBridgeAction::SetClipboard { enabled });
                 }
@@ -912,7 +1042,10 @@ impl AndroidCustomRuntime {
                     self.set_in_stream(false, "", "");
                     bridge_actions.push(AndroidUiBridgeAction::Disconnect);
                 }
-                UiAction::SidebarToggled(_) | UiAction::ReleaseMouse => {}
+                UiAction::SidebarToggled(_)
+                | UiAction::ReleaseMouse
+                | UiAction::ToggleFullscreen
+                | UiAction::SetFullscreen(_) => {}
             }
         }
         bridge_actions
@@ -1134,12 +1267,15 @@ mod jni_exports {
         _this: JObject<'local>,
         config_dir: JString<'local>,
         default_device_name: JString<'local>,
+        locale_tag: JString<'local>,
     ) -> jboolean {
         env.with_env(|env| -> jni::errors::Result<jboolean> {
             let dir = config_dir.try_to_string(env).unwrap_or_default();
             let dev_name = default_device_name.try_to_string(env).unwrap_or_default();
+            let locale = locale_tag.try_to_string(env).unwrap_or_default();
             let hint = (!dev_name.trim().is_empty()).then_some(dev_name.as_str());
-            match AndroidCustomRuntime::open_with_device_name(PathBuf::from(dir), hint) {
+            let loc_hint = (!locale.trim().is_empty()).then_some(locale.as_str());
+            match AndroidCustomRuntime::open_with_locale(PathBuf::from(dir), hint, loc_hint) {
                 Ok(rt) => {
                     let lock = RUNTIME.get_or_init(|| Mutex::new(None));
                     *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(rt);
@@ -1187,6 +1323,26 @@ mod jni_exports {
         y_dp: jfloat,
     ) -> jboolean {
         with_runtime(|rt| rt.overlay_consumes_touch(x_dp, y_dp)).unwrap_or(true)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeOverlayConsumesPointer(
+        _env: EnvUnowned,
+        _this: JObject,
+        x_dp: jfloat,
+        y_dp: jfloat,
+        is_mouse: jboolean,
+    ) -> jboolean {
+        with_runtime(|rt| rt.overlay_consumes_pointer(x_dp, y_dp, is_mouse)).unwrap_or(true)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeSetStreamStage(
+        _env: EnvUnowned,
+        _this: JObject,
+        stage: jint,
+    ) {
+        with_runtime(|rt| rt.set_stream_stage(stage.clamp(0, 255) as u8));
     }
 
     #[unsafe(no_mangle)]
@@ -1316,6 +1472,9 @@ mod jni_exports {
         let _ = env.with_env(|env| -> jni::errors::Result<()> {
             let codec_str = codec.try_to_string(env).unwrap_or_default();
             with_runtime(|rt| {
+                if fps > 0 {
+                    rt.ui_state.overlay.set_connecting_stage(None);
+                }
                 let t = &mut rt.ui_state.overlay.telemetry;
                 t.rtt_ms = rtt_ms.max(0) as u32;
                 t.bitrate_mbps = bitrate_mbps.max(0.0);
@@ -1408,6 +1567,43 @@ mod tests {
         rt.on_surface_created();
         let pkt3 = rt.render_gl_frame(2560, 1600, 2.0, 4096);
         assert!(read_u32(&pkt3, 16) >= 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mouse_bypasses_open_sidebar_backdrop_while_touch_consumes_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "pf-android-ptr-test-{}",
+            pf_custom_client_core::model::new_id("p")
+        ));
+        let mut rt =
+            AndroidCustomRuntime::open_with_locale(dir.clone(), Some("Tab"), Some("zh-CN"))
+                .unwrap();
+
+        rt.set_in_stream(true, "Desk", "Direct");
+        rt.set_stream_stage(4);
+        assert!(rt.overlay_consumes_pointer(400.0, 400.0, true));
+        rt.set_stream_stage(0);
+
+        rt.toggle_sidebar();
+        let _ = rt.render_gl_frame(2560, 1600, 2.0, 4096);
+        assert_eq!(rt.ui_state.active_lang, pf_custom_client_ui::i18n::Lang::ZhCn);
+        let sidebar = rt
+            .ui_state
+            .overlay
+            .last_sidebar_rect
+            .expect("sidebar rect recorded");
+
+        // Outside the sidebar: touch is consumed (so tapping closes sidebar), mouse passes through.
+        let outside_x = if sidebar.min.x > 100.0 { 40.0 } else { 1200.0 };
+        assert!(rt.overlay_consumes_pointer(outside_x, 400.0, false));
+        assert!(!rt.overlay_consumes_pointer(outside_x, 400.0, true));
+
+        // Inside the sidebar: both touch and mouse interact with sidebar controls.
+        let inside = sidebar.center();
+        assert!(rt.overlay_consumes_pointer(inside.x, inside.y, false));
+        assert!(rt.overlay_consumes_pointer(inside.x, inside.y, true));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

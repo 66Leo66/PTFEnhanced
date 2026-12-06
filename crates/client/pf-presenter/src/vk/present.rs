@@ -174,6 +174,14 @@ impl Presenter {
         self.placement_logged = None;
     }
 
+    /// Reserve top pixels above the video surface (e.g. windowed toolbar chrome).
+    pub fn set_top_inset_px(&mut self, top_px: u32) {
+        if self.top_inset_px != top_px {
+            self.top_inset_px = top_px;
+            self.placement_logged = None;
+        }
+    }
+
     /// Log where a `width`×`height` frame lands and how it is drawn (`path`). A new frame
     /// size, fit or path logs at info; a window resize alone logs at debug, so a drag does
     /// not flood the log.
@@ -525,9 +533,16 @@ impl Presenter {
         let source = self.video.as_ref().map(|v| (v.image, v.width, v.height));
         #[cfg(windows)]
         let source = slot.map(|(f, w, h)| (f.image, w, h)).or(source);
-        let view = (self.targets.extent.width, self.targets.extent.height);
+        let top = self
+            .top_inset_px
+            .min(self.targets.extent.height.saturating_sub(1));
+        let view = (self.targets.extent.width, self.targets.extent.height - top);
         let placement = source
-            .map(|(_, w, h)| punktfunk_core::video_fit::place(self.video_fit, view, (w, h)))
+            .map(|(_, w, h)| {
+                let mut p = punktfunk_core::video_fit::place(self.video_fit, view, (w, h));
+                p.dst_y = p.dst_y.saturating_add(top);
+                p
+            })
             .filter(|p| !p.is_empty());
         let targets_ready = self.targets.overlay.framebuffers.len() == self.targets.images.len();
         let filtered = match (placement, &self.video) {

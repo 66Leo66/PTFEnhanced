@@ -1,5 +1,6 @@
 //! Modal dialogs: Connecting Progress (Sequential Failover), Pairing (Master Password / Host PIN), Add Host.
 
+use crate::i18n::{tr, ttl_label, Lang};
 use crate::state::{AppUiState, PairingMethod, UiAction};
 use crate::theme;
 use crate::widgets::{error_box, icon_text_button, mono_pill, status_badge, ButtonTone};
@@ -15,8 +16,6 @@ const MODAL_INNER_MARGIN: i8 = 16;
 fn modal_bounds(ctx: &egui::Context, state: &AppUiState, max_w: f32) -> (f32, f32, egui::Vec2) {
     let screen = ctx.screen_rect();
     let insets = state.safe_insets;
-    // Window::min_width/max_width controls inner content width; subtract outer side margins
-    // (16dp * 2) plus window inner margins (16dp * 2) so modal borders never clip screen edges.
     let chrome_x = 32.0 + f32::from(MODAL_INNER_MARGIN) * 2.0;
     let avail_w = (screen.width() - insets.left - insets.right - chrome_x).max(200.0);
     let avail_h = (screen.height() - insets.top - insets.bottom - 116.0).max(160.0);
@@ -78,9 +77,11 @@ fn render_connecting_modal(
     let Some(modal) = state.connecting_modal.clone() else {
         return;
     };
+    let lang = state.active_lang;
     let (width, max_h, offset) = modal_bounds(ctx, state, 420.0);
 
-    let resp = egui::Window::new("Connecting to Host")
+    let resp = egui::Window::new(tr(lang, "Connecting to Host", "正在连接主机"))
+        .id(egui::Id::new("ptfenhanced_connecting_modal"))
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, offset)
@@ -113,13 +114,18 @@ fn render_connecting_modal(
                     for step in &modal.steps {
                         let failed = step.failed_reason.is_some();
                         let (bg, fg, badge_icon, badge_txt) = if failed {
-                            (theme::WARNING_BG, theme::WARNING_FG, "⚠", "Failed")
+                            (
+                                theme::WARNING_BG,
+                                theme::WARNING_FG,
+                                "⚠",
+                                tr(lang, "Failed", "失败"),
+                            )
                         } else {
                             (
                                 theme::PRIMARY_CONTAINER,
                                 theme::ON_PRIMARY_CONTAINER,
                                 "●",
-                                "Trying...",
+                                tr(lang, "Trying...", "尝试中..."),
                             )
                         };
                         Frame::new()
@@ -173,7 +179,14 @@ fn render_connecting_modal(
 
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if icon_text_button(ui, "✕", "Cancel", ButtonTone::Danger).clicked() {
+                        if icon_text_button(
+                            ui,
+                            "✕",
+                            tr(lang, "Cancel", "取消"),
+                            ButtonTone::Danger,
+                        )
+                        .clicked()
+                        {
                             actions.push(UiAction::CancelConnect);
                             state.connecting_modal = None;
                         }
@@ -193,10 +206,16 @@ fn render_pairing_modal(
     let Some(mut modal) = state.pairing_modal.clone() else {
         return;
     };
+    let lang = state.active_lang;
     let mut close = false;
     let (width, max_h, offset) = modal_bounds(ctx, state, 440.0);
 
-    let resp = egui::Window::new(format!("Pair with {}", modal.host_name))
+    let title = match lang {
+        Lang::En => format!("Pair with {}", modal.host_name),
+        Lang::ZhCn => format!("配对主机 {}", modal.host_name),
+    };
+    let resp = egui::Window::new(title)
+        .id(egui::Id::new("ptfenhanced_pairing_modal"))
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, offset)
@@ -212,12 +231,11 @@ fn render_pairing_modal(
                 .auto_shrink([false, true])
                 .drag_to_scroll(true)
                 .show(ui, |ui| {
-                    // Dual-mode selector: Master Password (PTFEnhanced Host) or Host PIN (Official & PTFEnhanced).
                     ui.horizontal_wrapped(|ui| {
                         if icon_text_button(
                             ui,
                             "🔑",
-                            "Master Password",
+                            tr(lang, "Master Password", "主密码配对"),
                             if modal.method == PairingMethod::MasterPassword {
                                 ButtonTone::ActiveSegment
                             } else {
@@ -232,7 +250,7 @@ fn render_pairing_modal(
                         if icon_text_button(
                             ui,
                             "#",
-                            "Host PIN",
+                            tr(lang, "Host PIN", "主机 PIN 码"),
                             if modal.method == PairingMethod::HostPin {
                                 ButtonTone::ActiveSegment
                             } else {
@@ -248,15 +266,21 @@ fn render_pairing_modal(
                     ui.add_space(8.0);
 
                     let reason_text = match (modal.method, modal.reason) {
-                        (PairingMethod::MasterPassword, AuthErrorKind::Unpaired) => {
-                            "PTFEnhanced Host: enter the host Master Password to pair directly over QUIC (SPAKE2)."
-                        }
-                        (PairingMethod::MasterPassword, AuthErrorKind::CredentialExpired) => {
-                            "Your credential has expired. Re-enter the Master Password to renew trust (host & addresses preserved)."
-                        }
-                        (PairingMethod::HostPin, _) => {
-                            "Official Punktfunk / Web PIN: open the host web console (Devices → Pair with PIN) and enter the PIN below."
-                        }
+                        (PairingMethod::MasterPassword, AuthErrorKind::Unpaired) => tr(
+                            lang,
+                            "PTFEnhanced Host: enter the host Master Password to pair directly over QUIC (SPAKE2).",
+                            "PTFEnhanced 主机：输入主机主密码即可直接通过 QUIC (SPAKE2) 完成配对。",
+                        ),
+                        (PairingMethod::MasterPassword, AuthErrorKind::CredentialExpired) => tr(
+                            lang,
+                            "Your credential has expired. Re-enter the Master Password to renew trust (host & addresses preserved).",
+                            "凭据已过期。请重新输入主密码以续期信任（主机与地址列表将保留）。",
+                        ),
+                        (PairingMethod::HostPin, _) => tr(
+                            lang,
+                            "Official Punktfunk / Web PIN: open the host web console (Devices -> Pair with PIN) and enter the PIN below.",
+                            "官方 Punktfunk / 网页 PIN：在主机控制台（设备 → 使用 PIN 配对）获取 PIN 码并在下方输入。",
+                        ),
                     };
                     ui.add(
                         egui::Label::new(
@@ -275,7 +299,11 @@ fn render_pairing_modal(
                         } else {
                             "⚡"
                         },
-                        &format!("Address: {}", modal.address.endpoint_display()),
+                        &format!(
+                            "{}: {}",
+                            tr(lang, "Address", "地址"),
+                            modal.address.endpoint_display()
+                        ),
                     );
                     if let Some(ref fp) = modal.verified_fingerprint {
                         ui.add_space(4.0);
@@ -283,7 +311,7 @@ fn render_pairing_modal(
                         status_badge(
                             ui,
                             "✓",
-                            &format!("Pinned: SHA256:{short}..."),
+                            &format!("{}: SHA256:{short}...", tr(lang, "Pinned", "已锁定指纹")),
                             theme::SUCCESS_BG,
                             theme::SUCCESS_FG,
                         );
@@ -292,13 +320,21 @@ fn render_pairing_modal(
                     ui.add_space(10.0);
                     match modal.method {
                         PairingMethod::MasterPassword => {
-                            ui.label(RichText::new("Host Master Password").strong().size(13.0));
+                            ui.label(
+                                RichText::new(tr(lang, "Host Master Password", "主机主密码"))
+                                    .strong()
+                                    .size(13.0),
+                            );
                             let pw_w = (ui.available_width() - 92.0).max(120.0);
                             ui.horizontal(|ui| {
                                 let edit = egui::TextEdit::singleline(&mut modal.password_input)
                                     .password(!modal.reveal_password)
                                     .desired_width(pw_w)
-                                    .hint_text("Enter host master password");
+                                    .hint_text(tr(
+                                        lang,
+                                        "Enter host master password",
+                                        "输入主机主密码",
+                                    ));
                                 let resp = ui.add(edit);
                                 if resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -317,7 +353,11 @@ fn render_pairing_modal(
                                 if icon_text_button(
                                     ui,
                                     "◉",
-                                    if modal.reveal_password { "Hide" } else { "Show" },
+                                    if modal.reveal_password {
+                                        tr(lang, "Hide", "隐藏")
+                                    } else {
+                                        tr(lang, "Show", "显示")
+                                    },
                                     ButtonTone::Secondary,
                                 )
                                 .clicked()
@@ -327,7 +367,11 @@ fn render_pairing_modal(
                             });
 
                             ui.add_space(10.0);
-                            ui.label(RichText::new("Credential Validity").strong().size(13.0));
+                            ui.label(
+                                RichText::new(tr(lang, "Credential Validity", "凭据有效期"))
+                                    .strong()
+                                    .size(13.0),
+                            );
                             ui.horizontal_wrapped(|ui| {
                                 for ttl in CredentialTtlChoice::ALL {
                                     let icon = match ttl {
@@ -341,17 +385,27 @@ fn render_pairing_modal(
                                     } else {
                                         ButtonTone::Secondary
                                     };
-                                    if icon_text_button(ui, icon, ttl.label(), tone).clicked() {
+                                    if icon_text_button(ui, icon, ttl_label(lang, ttl), tone)
+                                        .clicked()
+                                    {
                                         modal.ttl_choice = ttl;
                                     }
                                 }
                             });
                         }
                         PairingMethod::HostPin => {
-                            ui.label(RichText::new("Host Pairing PIN").strong().size(13.0));
+                            ui.label(
+                                RichText::new(tr(lang, "Host Pairing PIN", "主机配对 PIN 码"))
+                                    .strong()
+                                    .size(13.0),
+                            );
                             let edit = egui::TextEdit::singleline(&mut modal.pin_input)
                                 .desired_width(f32::INFINITY)
-                                .hint_text("Enter 4-6 digit PIN from host console");
+                                .hint_text(tr(
+                                    lang,
+                                    "Enter 4-6 digit PIN from host console",
+                                    "输入主机控制台显示的 4-6 位 PIN 码",
+                                ));
                             let resp = ui.add(edit);
                             if resp.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -371,7 +425,15 @@ fn render_pairing_modal(
 
                     if let Some(ref err) = modal.error_message {
                         ui.add_space(8.0);
-                        error_box(ui, "pairing_modal_err", "Pairing Failed", err, 96.0, false);
+                        error_box(
+                            ui,
+                            lang,
+                            "pairing_modal_err",
+                            tr(lang, "Pairing Failed", "配对失败"),
+                            err,
+                            96.0,
+                            false,
+                        );
                     }
 
                     ui.add_space(12.0);
@@ -389,9 +451,9 @@ fn render_pairing_modal(
                                 ui,
                                 "🔑",
                                 if modal.submitting {
-                                    "Pairing..."
+                                    tr(lang, "Pairing...", "正在配对...")
                                 } else {
-                                    "Pair & Connect"
+                                    tr(lang, "Pair & Connect", "配对并连接")
                                 },
                                 ButtonTone::Primary,
                             )
@@ -418,7 +480,14 @@ fn render_pairing_modal(
                                 }
                             }
                         });
-                        if icon_text_button(ui, "✕", "Cancel", ButtonTone::Secondary).clicked() {
+                        if icon_text_button(
+                            ui,
+                            "✕",
+                            tr(lang, "Cancel", "取消"),
+                            ButtonTone::Secondary,
+                        )
+                        .clicked()
+                        {
                             close = true;
                         }
                     });
@@ -440,10 +509,12 @@ fn render_add_host_modal(
     let Some(mut draft) = state.add_host_modal.clone() else {
         return;
     };
+    let lang = state.active_lang;
     let mut close = false;
     let (width, max_h, offset) = modal_bounds(ctx, state, 420.0);
 
-    let resp = egui::Window::new("Add Host")
+    let resp = egui::Window::new(tr(lang, "Add Host", "添加主机"))
+        .id(egui::Id::new("ptfenhanced_add_host_modal"))
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, offset)
@@ -459,20 +530,26 @@ fn render_add_host_modal(
                 .auto_shrink([false, true])
                 .drag_to_scroll(true)
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Host Name").strong());
+                    ui.label(RichText::new(tr(lang, "Host Name", "主机名称")).strong());
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.name)
                             .desired_width(f32::INFINITY)
-                            .hint_text("Workstation-RTX4090 / 办公主机"),
+                            .hint_text(tr(
+                                lang,
+                                "Workstation-RTX4090 / Office PC",
+                                "工作站-RTX4090 / 办公主机",
+                            )),
                     );
                     ui.add_space(8.0);
 
-                    ui.label(RichText::new("Primary Address Type").strong());
+                    ui.label(
+                        RichText::new(tr(lang, "Primary Address Type", "首选地址类型")).strong(),
+                    );
                     ui.horizontal_wrapped(|ui| {
                         if icon_text_button(
                             ui,
                             "⚡",
-                            "Direct",
+                            tr(lang, "Direct", "直连"),
                             if !draft.first_is_easytier {
                                 ButtonTone::ActiveSegment
                             } else {
@@ -486,7 +563,7 @@ fn render_add_host_modal(
                         if icon_text_button(
                             ui,
                             "◈",
-                            "EasyTier (no-tun)",
+                            tr(lang, "EasyTier (no-tun)", "EasyTier（免 TUN）"),
                             if draft.first_is_easytier {
                                 ButtonTone::ActiveSegment
                             } else {
@@ -506,7 +583,7 @@ fn render_add_host_modal(
                             .iter()
                             .find(|p| p.id == draft.first_et_net_id)
                             .map(|p| p.name.as_str())
-                            .unwrap_or("Select EasyTier Profile");
+                            .unwrap_or(tr(lang, "Select EasyTier Profile", "选择 EasyTier 网络"));
                         egui::ComboBox::from_id_salt("new_host_et_net")
                             .width(ui.available_width())
                             .selected_text(selected_name)
@@ -524,9 +601,9 @@ fn render_add_host_modal(
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(if draft.first_is_easytier {
-                            "EasyTier IP & Port"
+                            tr(lang, "EasyTier IP & Port", "EasyTier 虚拟 IP 与端口")
                         } else {
-                            "Host / IP & Port"
+                            tr(lang, "Host / IP & Port", "主机 / IP 与端口")
                         })
                         .strong(),
                     );
@@ -549,11 +626,11 @@ fn render_add_host_modal(
                     });
 
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Address Note").strong());
+                    ui.label(RichText::new(tr(lang, "Address Note", "地址备注")).strong());
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.first_label)
                             .desired_width(f32::INFINITY)
-                            .hint_text("Home LAN"),
+                            .hint_text(tr(lang, "Home LAN", "家庭局域网")),
                     );
 
                     ui.add_space(12.0);
@@ -562,8 +639,13 @@ fn render_add_host_modal(
                             && !draft.first_host_or_ip.trim().is_empty()
                             && (!draft.first_is_easytier || !draft.first_et_net_id.is_empty());
                         ui.add_enabled_ui(valid, |ui| {
-                            if icon_text_button(ui, "+", "Create Host", ButtonTone::Primary)
-                                .clicked()
+                            if icon_text_button(
+                                ui,
+                                "+",
+                                tr(lang, "Create Host", "创建主机"),
+                                ButtonTone::Primary,
+                            )
+                            .clicked()
                             {
                                 let port = draft
                                     .first_port_text
@@ -600,7 +682,14 @@ fn render_add_host_modal(
                                 close = true;
                             }
                         });
-                        if icon_text_button(ui, "✕", "Cancel", ButtonTone::Secondary).clicked() {
+                        if icon_text_button(
+                            ui,
+                            "✕",
+                            tr(lang, "Cancel", "取消"),
+                            ButtonTone::Secondary,
+                        )
+                        .clicked()
+                        {
                             close = true;
                         }
                     });

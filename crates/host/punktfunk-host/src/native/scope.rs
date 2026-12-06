@@ -113,6 +113,12 @@ impl SessionScope {
         // The plane that admitted a session refuses one that never streamed, in its own words;
         // a close here would pre-empt that typed close.
         let refused_by_plane = !ok && self.life.phase() < Phase::Streaming;
+        if refused_by_plane {
+            // Never streamed: drop any Welcome-time display without linger so monitors wake.
+            self.life
+                .quit_flag()
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         self.life.end(if ok {
             SessionEndReason::HostEnded
         } else {
@@ -187,6 +193,11 @@ impl Drop for SessionScope {
     fn drop(&mut self) {
         if self.life.phase() == Phase::Done {
             return;
+        }
+        if self.life.phase() < Phase::Streaming {
+            self.life
+                .quit_flag()
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         self.life.end(SessionEndReason::HostError);
         self.conn.close(1, b"error");
@@ -294,6 +305,11 @@ mod tests {
             assert_eq!(
                 life.reason(),
                 Some(SessionEndReason::HostError),
+                "{phase:?}"
+            );
+            assert_eq!(
+                life.quit_flag().load(Ordering::SeqCst),
+                !closes,
                 "{phase:?}"
             );
             assert_eq!(conn.close_reason().is_some(), closes, "{phase:?}");

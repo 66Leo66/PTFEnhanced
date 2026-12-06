@@ -11,7 +11,7 @@ use pf_custom_client_core::{
 };
 use pf_custom_client_ui::{
     apply_ptfenhanced_theme, fonts, render_ui, AppUiState, ConnectingModalState, PairingMethod,
-    PairingModalState, PlatformKind, UiAction,
+    PairingModalState, PlatformKind, StreamConnectStage, UiAction,
 };
 use pf_presenter::overlay::{
     CustomStreamCommand, FrameCtx, Overlay, OverlayAction, OverlayFrame, PointerButton,
@@ -23,6 +23,27 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+fn detect_os_locale() -> Option<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+    // SAFETY: Win32 GetUserDefaultUILanguage takes no pointers and returns a LANGID.
+    let lang_id = unsafe { GetUserDefaultUILanguage() };
+    let primary = lang_id & 0x03FF;
+    if primary == 0x04 {
+        Some("zh-CN".to_string())
+    } else {
+        Some("en-US".to_string())
+    }
+}
+
+#[cfg(not(windows))]
+fn detect_os_locale() -> Option<String> {
+    None
+}
 
 /// Resolved stream launch specification handed from `PtfEnhancedOverlay` to `run_browse`'s callback.
 #[derive(Clone, Debug)]
@@ -60,6 +81,7 @@ enum BgEvent {
         ttl: pf_custom_client_core::CredentialTtlChoice,
     },
     PairFailed(String),
+    EasyTierDone(Option<String>),
     TomlPicked {
         stem: String,
         content: String,
@@ -92,6 +114,7 @@ pub struct PtfEnhancedOverlay {
     last_width: u32,
     last_height: u32,
     needs_redraw: bool,
+    next_repaint_at: Option<Instant>,
 }
 
 impl PtfEnhancedOverlay {
@@ -106,12 +129,14 @@ impl PtfEnhancedOverlay {
 
         let orchestrator = Arc::new(FailoverOrchestrator::new(easytier.clone()));
         let (bg_tx, bg_rx) = mpsc::channel();
+        let mut ui_state = AppUiState::new(PlatformKind::Desktop);
+        ui_state.system_locale = detect_os_locale();
         Self {
             store,
             easytier,
             orchestrator,
             egui_ctx,
-            ui_state: AppUiState::new(PlatformKind::Desktop),
+            ui_state,
             rasterizer: EguiRasterizer::new(),
             vk_surface: None,
             pending_events: Vec::new(),
@@ -129,6 +154,7 @@ impl PtfEnhancedOverlay {
             last_width: 0,
             last_height: 0,
             needs_redraw: true,
+            next_repaint_at: None,
         }
     }
 
@@ -149,10 +175,16 @@ impl PtfEnhancedOverlay {
                 }
                 BgEvent::ConnectReady(spec) => {
                     self.ui_state.connecting_modal = None;
+                    self.ui_state.in_stream = true;
                     self.ui_state.overlay.live_prefs = spec.prefs.clone();
                     self.ui_state.overlay.telemetry.host_name = spec.host_name.clone();
                     self.ui_state.overlay.telemetry.route_label = spec.route_label.clone();
+                    self.ui_state
+                        .overlay
+                        .set_connecting_stage(Some(StreamConnectStage::EstablishingSession));
                     self.active_et_lease = spec.easytier_lease.clone();
+                    self.pending_custom
+                        .push_back(CustomStreamCommand::SetViewOnly(spec.prefs.view_only));
                     let launch = OverlayAction::Launch {
                         addr: spec.dial_host.clone(),
                         port: spec.dial_port,
@@ -222,12 +254,21 @@ impl PtfEnhancedOverlay {
                         h.last_ttl_choice = ttl;
                         let _ = self.store.save();
                     }
-                    self.start_connect(host_id, ConnectTarget::SpecificAddress(address.id().into()));
+                    self.start_connect(
+                        host_id,
+                        ConnectTarget::SpecificAddress(address.id().into()),
+                        None,
+                    );
                 }
                 BgEvent::PairFailed(err) => {
                     if let Some(modal) = self.ui_state.pairing_modal.as_mut() {
                         modal.submitting = false;
                         modal.error_message = Some(err);
+                    }
+                }
+                BgEvent::EasyTierDone(err) => {
+                    if let Some(msg) = err {
+                        self.ui_state.banner_error = Some(msg);
                     }
                 }
                 BgEvent::TomlPicked { stem, content } => {
@@ -237,17 +278,40 @@ impl PtfEnhancedOverlay {
         }
     }
 
-    fn start_connect(&mut self, host_id: String, target: ConnectTarget) {
+    fn start_connect(
+        &mut self,
+        host_id: String,
+        target: ConnectTarget,
+        view_only_override: Option<bool>,
+    ) {
         let Some(host) = self.store.host(&host_id).cloned() else {
             return;
         };
         let profiles = self.store.data().easytier_profiles.clone();
         let settings = self.store.data().settings.clone();
         let identity = self.store.identity_owned();
-        let prefs = host.default_stream_prefs.clone();
-        let mode_label = match &target {
-            ConnectTarget::AutoFailover => "Sequential Failover".to_string(),
-            ConnectTarget::SpecificAddress(_) => "Direct Address Connect".to_string(),
+        let mut prefs = host.default_stream_prefs.clone();
+        if let Some(vo) = view_only_override {
+            prefs.view_only = vo;
+        }
+        let lang = self.ui_state.active_lang;
+        let mode_label = match (&target, prefs.view_only) {
+            (ConnectTarget::AutoFailover, true) => {
+                pf_custom_client_ui::i18n::tr(lang, "Auto Failover · View-Only", "自动故障转移 · 仅观看")
+                    .to_string()
+            }
+            (ConnectTarget::AutoFailover, false) => {
+                pf_custom_client_ui::i18n::tr(lang, "Sequential Failover", "自动顺序故障转移")
+                    .to_string()
+            }
+            (ConnectTarget::SpecificAddress(_), true) => {
+                pf_custom_client_ui::i18n::tr(lang, "Direct Address · View-Only", "指定地址 · 仅观看")
+                    .to_string()
+            }
+            (ConnectTarget::SpecificAddress(_), false) => {
+                pf_custom_client_ui::i18n::tr(lang, "Direct Address Connect", "指定地址连接")
+                    .to_string()
+            }
         };
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -264,8 +328,6 @@ impl PtfEnhancedOverlay {
         std::thread::Builder::new()
             .name("ptfenhanced-connect".into())
             .spawn(move || {
-                // Probe reachability & auth via FailoverOrchestrator using LiveNativeDialer, then
-                // hand the winning endpoint + EasyTier lease cleanly to `pf-presenter`.
                 let dialer = LiveNativeDialer;
                 let tx_prog = tx.clone();
                 let outcome = orch.connect(
@@ -375,14 +437,22 @@ impl PtfEnhancedOverlay {
                         let _ = self.store.save();
                     }
                 }
-                UiAction::ConnectAuto(host_id) => {
-                    self.start_connect(host_id, ConnectTarget::AutoFailover);
+                UiAction::ConnectAuto {
+                    host_id,
+                    view_only_override,
+                } => {
+                    self.start_connect(host_id, ConnectTarget::AutoFailover, view_only_override);
                 }
                 UiAction::ConnectSpecific {
                     host_id,
                     address_id,
+                    view_only_override,
                 } => {
-                    self.start_connect(host_id, ConnectTarget::SpecificAddress(address_id));
+                    self.start_connect(
+                        host_id,
+                        ConnectTarget::SpecificAddress(address_id),
+                        view_only_override,
+                    );
                 }
                 UiAction::OpenPairModal {
                     host_id,
@@ -517,6 +587,25 @@ impl PtfEnhancedOverlay {
                     self.easytier.stop_profile(&id);
                     let _ = self.store.remove_easytier_profile(&id);
                 }
+                UiAction::WarmupEasyTier(id) => {
+                    if let Some(profile) = self.store.easytier_profile(&id).cloned() {
+                        let et = self.easytier.clone();
+                        let tx = self.bg_tx.clone();
+                        std::thread::Builder::new()
+                            .name("ptfenhanced-et-warmup".into())
+                            .spawn(move || {
+                                let res = et.warmup(&profile);
+                                let _ = tx.send(BgEvent::EasyTierDone(
+                                    res.err()
+                                        .map(|e| pf_custom_client_core::format_concise_error(&e)),
+                                ));
+                            })
+                            .ok();
+                    }
+                }
+                UiAction::TeardownEasyTier(id) => {
+                    self.easytier.teardown(&id);
+                }
                 UiAction::PickTomlFile => {
                     let tx = self.bg_tx.clone();
                     std::thread::Builder::new()
@@ -553,6 +642,19 @@ impl PtfEnhancedOverlay {
                         CustomStreamCommand::SetMouseCapture(mode == MouseMode::GameCapture),
                     );
                 }
+                UiAction::SetViewOnly(on) => {
+                    self.ui_state.overlay.live_prefs.view_only = on;
+                    self.pending_custom
+                        .push_back(CustomStreamCommand::SetViewOnly(on));
+                }
+                UiAction::ToggleFullscreen => {
+                    self.pending_custom
+                        .push_back(CustomStreamCommand::ToggleFullscreen);
+                }
+                UiAction::SetFullscreen(on) => {
+                    self.pending_custom
+                        .push_back(CustomStreamCommand::SetFullscreen(on));
+                }
                 UiAction::SetClipboardSync(on) => {
                     self.pending_custom
                         .push_back(CustomStreamCommand::SetClipboard(on));
@@ -576,6 +678,7 @@ impl PtfEnhancedOverlay {
                 }
                 UiAction::DisconnectStream => {
                     self.ui_state.overlay.sidebar_open = false;
+                    self.ui_state.overlay.set_connecting_stage(None);
                     self.pending_custom
                         .push_back(CustomStreamCommand::Disconnect);
                 }
@@ -623,7 +726,6 @@ impl Overlay for PtfEnhancedOverlay {
                     mac_cmd: false,
                     command: ctrl,
                 };
-                // Ctrl+Alt+Shift+O toggles the in-stream sidebar cleanly.
                 if self.ui_state.in_stream && ctrl && alt && shift && *code == Keycode::O && !repeat
                 {
                     self.ui_state.overlay.toggle_sidebar();
@@ -682,22 +784,37 @@ impl Overlay for PtfEnhancedOverlay {
     fn handle_pointer(&mut self, input: PointerInput) -> bool {
         let scale = self.last_scale.max(0.5);
         let to_pos = |x: f32, y: f32| egui::Pos2::new(x / scale, y / scale);
+        let top_bar_h = if self.ui_state.in_stream {
+            self.ui_state
+                .overlay
+                .desktop_top_bar_height(PlatformKind::Desktop)
+        } else {
+            0.0
+        };
+        let in_chrome = |pos: egui::Pos2| {
+            !self.ui_state.in_stream
+                || self.ui_state.overlay.sidebar_open
+                || self.ui_state.overlay.connecting_stage.is_some()
+                || (top_bar_h > 0.0 && pos.y <= top_bar_h)
+                || self
+                    .ui_state
+                    .overlay
+                    .last_dock_rect
+                    .is_some_and(|r| r.expand(4.0).contains(pos))
+                || self.egui_ctx.is_pointer_over_area()
+        };
         match input {
             PointerInput::Move { x, y } => {
                 let pos = to_pos(x, y);
                 self.pending_events.push(egui::Event::PointerMoved(pos));
                 self.needs_redraw = true;
-                !self.ui_state.in_stream
-                    || self.ui_state.overlay.sidebar_open
-                    || self.egui_ctx.is_pointer_over_area()
+                in_chrome(pos)
             }
             PointerInput::Down {
                 x, y, button, ..
             } => {
                 let pos = to_pos(x, y);
-                let wants = !self.ui_state.in_stream
-                    || self.ui_state.overlay.sidebar_open
-                    || self.egui_ctx.is_pointer_over_area();
+                let wants = in_chrome(pos);
                 if wants {
                     self.pending_events.push(egui::Event::PointerButton {
                         pos,
@@ -714,10 +831,7 @@ impl Overlay for PtfEnhancedOverlay {
             }
             PointerInput::Up { x, y, button } => {
                 let pos = to_pos(x, y);
-                let wants = !self.ui_state.in_stream
-                    || self.ui_state.overlay.sidebar_open
-                    || self.egui_ctx.is_pointer_over_area()
-                    || self.egui_ctx.is_using_pointer();
+                let wants = in_chrome(pos) || self.egui_ctx.is_using_pointer();
                 if wants {
                     self.pending_events.push(egui::Event::PointerButton {
                         pos,
@@ -758,14 +872,23 @@ impl Overlay for PtfEnhancedOverlay {
     fn session_phase(&mut self, phase: SessionPhase) {
         self.needs_redraw = true;
         match phase {
+            SessionPhase::Connecting => {
+                self.ui_state.in_stream = true;
+                self.ui_state
+                    .overlay
+                    .set_connecting_stage(Some(StreamConnectStage::NegotiatingDisplay));
+            }
             SessionPhase::Streaming => {
                 self.ui_state.in_stream = true;
                 self.ui_state.overlay.sidebar_open = false;
+                self.ui_state
+                    .overlay
+                    .set_connecting_stage(Some(StreamConnectStage::WaitingFirstFrame));
             }
             SessionPhase::Ended(_) | SessionPhase::Failed(_) => {
                 self.ui_state.in_stream = false;
                 self.ui_state.overlay.sidebar_open = false;
-                // Keep EasyTier warm for rapid reconnects instead of tearing it down immediately.
+                self.ui_state.overlay.set_connecting_stage(None);
                 if let Some(lease) = self.active_et_lease.take() {
                     self.easytier.release_session(&lease.et_net_id);
                 }
@@ -773,9 +896,7 @@ impl Overlay for PtfEnhancedOverlay {
                     self.ui_state.banner_error = Some(msg.to_string());
                 }
             }
-            SessionPhase::Connecting
-            | SessionPhase::AwaitingApproval
-            | SessionPhase::Reconnecting(_) => {}
+            SessionPhase::AwaitingApproval | SessionPhase::Reconnecting(_) => {}
         }
     }
 
@@ -824,12 +945,30 @@ impl Overlay for PtfEnhancedOverlay {
                 t.drs_scale_pct = pct;
             }
         }
+        if snap.presented.unwrap_or(0) > 0 || snap.received > 0 || t.fps > 0 {
+            self.ui_state.overlay.set_connecting_stage(None);
+        }
         self.needs_redraw = true;
     }
 
     fn set_host_supports_stream_policy(&mut self, supported: bool) {
         self.ui_state.overlay.host_supports_stream_policy = supported;
         self.needs_redraw = true;
+    }
+
+    fn set_fullscreen(&mut self, fullscreen: bool) {
+        self.ui_state.overlay.is_fullscreen = fullscreen;
+        self.needs_redraw = true;
+    }
+
+    fn video_top_inset_dp(&self) -> f32 {
+        if self.ui_state.in_stream {
+            self.ui_state
+                .overlay
+                .desktop_top_bar_height(PlatformKind::Desktop)
+        } else {
+            0.0
+        }
     }
 
     fn frame(&mut self, ctx: &FrameCtx) -> Result<Option<OverlayFrame>> {
@@ -842,8 +981,11 @@ impl Overlay for PtfEnhancedOverlay {
         let scale = ctx.scale.clamp(0.5, 4.0);
         self.last_scale = scale;
 
+        let due_repaint = self
+            .next_repaint_at
+            .is_some_and(|at| Instant::now() >= at);
         let resized = ctx.width != self.last_width || ctx.height != self.last_height;
-        if !self.needs_redraw && !resized && self.pending_events.is_empty() {
+        if !self.needs_redraw && !due_repaint && !resized && self.pending_events.is_empty() {
             if let Some(ref cached) = self.cached_frame {
                 return Ok(Some(OverlayFrame {
                     image: cached.image,
@@ -877,9 +1019,13 @@ impl Overlay for PtfEnhancedOverlay {
         let data_snapshot = self.store.data().clone();
         let easytier_ref = self.easytier.clone();
         let out = self.egui_ctx.run(raw_input, |c| {
-            raised = render_ui(c, &mut self.ui_state, &data_snapshot, &|id| {
-                easytier_ref.status(id)
-            });
+            raised = render_ui(
+                c,
+                &mut self.ui_state,
+                &data_snapshot,
+                &|id| easytier_ref.status(id),
+                &|id| easytier_ref.telemetry(id),
+            );
         });
 
         self.execute_actions(raised);
@@ -891,10 +1037,18 @@ impl Overlay for PtfEnhancedOverlay {
 
         self.last_width = ctx.width;
         self.last_height = ctx.height;
-        self.needs_redraw = out
+        let min_delay = out
             .viewport_output
             .values()
-            .any(|v| v.repaint_delay <= Duration::from_millis(50));
+            .map(|v| v.repaint_delay)
+            .min()
+            .unwrap_or(Duration::MAX);
+        self.needs_redraw = min_delay <= Duration::from_millis(50);
+        self.next_repaint_at = if min_delay < Duration::from_secs(60) && !self.needs_redraw {
+            Some(Instant::now() + min_delay)
+        } else {
+            None
+        };
 
         if rects.is_empty() {
             self.cached_frame = None;

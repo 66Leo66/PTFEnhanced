@@ -121,6 +121,7 @@ pub(crate) struct Presenter {
     pref: PresentPref,
     knobs: Knobs,
     video_fit: VideoFit,
+    top_inset_px: u32,
     kernel_logged: bool,
     /// The host's mastering metadata, applied while the swapchain is HDR10.
     hdr_meta: Option<HdrMeta>,
@@ -224,6 +225,7 @@ impl Presenter {
             pref,
             knobs: knobs.clone(),
             video_fit: VideoFit::default(),
+            top_inset_px: 0,
             kernel_logged: false,
             hdr_meta: None,
             output,
@@ -300,8 +302,11 @@ impl Presenter {
         let peak = self.knobs.tonemap_peak.unwrap_or(TONEMAP_PEAK);
         let format = self.swapchain.format();
         let tonemap = |color: ColorDesc| format.tonemaps(color.is_pq()).then_some(peak);
+        let top = self.top_inset_px.min(extent.1.saturating_sub(1));
+        let view = (extent.0, extent.1 - top);
         if let Some(held) = &mut self.slice {
-            let place = video_fit::place(self.video_fit, extent, held.size);
+            let mut place = video_fit::place(self.video_fit, view, held.size);
+            place.dst_y = place.dst_y.saturating_add(top);
             if !place.is_empty() {
                 note_kernel(&mut self.kernel_logged, &place);
                 let tonemap = tonemap(held.color);
@@ -312,7 +317,8 @@ impl Presenter {
             self.read_value += 1;
             held.signal(&self.context, self.read_value)?;
         } else if let (Some(planes), Some(color)) = (&self.planes, self.shown) {
-            let place = video_fit::place(self.video_fit, extent, planes.size());
+            let mut place = video_fit::place(self.video_fit, view, planes.size());
+            place.dst_y = place.dst_y.saturating_add(top);
             if !place.is_empty() {
                 note_kernel(&mut self.kernel_logged, &place);
                 self.csc.draw_planar(
@@ -397,6 +403,13 @@ impl Presenter {
     pub(crate) fn set_video_fit(&mut self, fit: VideoFit) {
         self.video_fit = fit;
         self.kernel_logged = false;
+    }
+
+    pub(crate) fn set_top_inset_px(&mut self, top_px: u32) {
+        if self.top_inset_px != top_px {
+            self.top_inset_px = top_px;
+            self.kernel_logged = false;
+        }
     }
 
     /// The device facts the decoder builds on (see the module map), with `d3d11_hdr10` as the

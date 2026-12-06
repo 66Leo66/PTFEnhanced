@@ -13,7 +13,7 @@ name = "pf_custom_client_core"
 [features]
 default = []
 # In-process embedded EasyTier crate strictly WITHOUT the `tun` feature (zero WinTun / VpnService).
-easytier-embed = ["dep:easytier", "dep:tokio"]
+easytier-embed = ["dep:easytier", "dep:easytier-core", "dep:tokio"]
 
 [dependencies]
 punktfunk-core = { path = "../../crates/core/punktfunk-core", features = ["quic", "serde"] }
@@ -27,6 +27,7 @@ rand = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"], optional = true }
 # Strictly `default-features = false` WITHOUT `tun` — guarantees zero TUN/WinTun/VpnService code.
 easytier = { git = "https://github.com/EasyTier/EasyTier", tag = "v2.7.1", default-features = false, features = ["smoltcp", "socks5", "websocket", "quic", "kcp", "zstd", "endpoint-discovery", "tcp-hole-punch", "ring-crypto", "dhcp-ipv4"], optional = true }
+easytier-core = { git = "https://github.com/EasyTier/EasyTier", tag = "v2.7.1", default-features = false, optional = true }
 
 [lints]
 workspace = true

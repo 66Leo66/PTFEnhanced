@@ -1,10 +1,7 @@
 //! Shared cross-platform `egui` UI (`custom/client-ui`) for Windows portable and Android clients.
-//!
-//! Renders both the pre-connect launcher (Hosts, Host Detail & Multi-Address List, Connecting &
-//! Master-Password Pairing modals, EasyTier TOML Manager, Settings) and the in-stream
-//! AssistiveTouch edge dock + slide-over icon+text sidebar.
 
 pub mod fonts;
+pub mod i18n;
 pub mod launcher;
 pub mod modals;
 pub mod overlay;
@@ -12,10 +9,11 @@ pub mod state;
 pub mod theme;
 pub mod widgets;
 
-pub use overlay::{DockEdge, StreamHudTelemetry, StreamOverlayState};
+pub use i18n::Lang;
+pub use overlay::{DockEdge, StreamHudTelemetry, StreamOverlayState, DESKTOP_TOP_BAR_HEIGHT};
 pub use state::{
     ActiveTab, AppUiState, ConnectingModalState, PairingMethod, PairingModalState, PlatformKind,
-    SafeInsets, SettingsFormDraft, SpecialKeyCombo, UiAction,
+    SafeInsets, SettingsFormDraft, SpecialKeyCombo, StreamConnectStage, UiAction,
 };
 pub use theme::{apply_mobile_metrics, apply_ptfenhanced_theme};
 
@@ -25,12 +23,14 @@ pub fn render_ui(
     state: &mut AppUiState,
     data: &pf_custom_client_core::ClientConfigData,
     et_status: &dyn Fn(&str) -> pf_custom_client_core::EasyTierStatus,
+    et_telemetry: &dyn Fn(&str) -> Option<pf_custom_client_core::EasyTierNetworkTelemetry>,
 ) -> Vec<UiAction> {
+    state.active_lang = Lang::resolve(data.settings.language, state.system_locale.as_deref());
     let mut actions = Vec::new();
     if state.in_stream {
         overlay::render_stream_overlay(ctx, state, &mut actions);
     } else {
-        launcher::render_launcher(ctx, state, data, et_status, &mut actions);
+        launcher::render_launcher(ctx, state, data, et_status, et_telemetry, &mut actions);
         modals::render_modals(ctx, state, data, &mut actions);
     }
     actions
@@ -40,8 +40,9 @@ pub fn render_ui(
 mod tests {
     use super::*;
     use pf_custom_client_core::{
-        ClientConfigData, CredentialTtlChoice, EasyTierNetworkProfile, EasyTierStatus,
-        HostAddress, HostEntry, StreamPrefs, DEFAULT_PUNKTFUNK_PORT,
+        ClientConfigData, CredentialTtlChoice, EasyTierNetworkProfile, EasyTierNetworkTelemetry,
+        EasyTierPeerInfo, EasyTierStatus, HostAddress, HostEntry, StreamPrefs, UiLanguage,
+        DEFAULT_PUNKTFUNK_PORT,
     };
 
     fn sample_data() -> ClientConfigData {
@@ -78,6 +79,64 @@ mod tests {
         }
     }
 
+    fn sample_telemetry() -> EasyTierNetworkTelemetry {
+        EasyTierNetworkTelemetry {
+            local_hostname: "android-client".into(),
+            local_ipv4: Some("10.126.126.9".into()),
+            local_nat_type: "FullCone".into(),
+            total_rx_bytes: 12_500_000,
+            total_tx_bytes: 2_300_000,
+            rx_bytes_per_sec: 1_200_000,
+            tx_bytes_per_sec: 150_000,
+            kcp_source_started: true,
+            kcp_dest_started: true,
+            kcp_active_sessions: 1,
+            quic_source_started: true,
+            quic_dest_started: false,
+            quic_active_sessions: 0,
+            kcp_tunnel_established: false,
+            quic_tunnel_established: true,
+            active_port_forwards: 1,
+            peers: vec![
+                EasyTierPeerInfo {
+                    peer_id: 101,
+                    hostname: "RTX4090-Host".into(),
+                    mesh_ipv4: Some("10.126.126.2".into()),
+                    is_p2p: true,
+                    is_public_server: false,
+                    cost: 1,
+                    tunnel_proto: "QUIC".into(),
+                    latency_ms: Some(14.5),
+                    loss_rate: Some(0.0),
+                    rx_bytes: 11_000_000,
+                    tx_bytes: 2_000_000,
+                    nat_type: "FullCone".into(),
+                    kcp_input: true,
+                    quic_input: true,
+                    version: "2.7.1".into(),
+                },
+                EasyTierPeerInfo {
+                    peer_id: 202,
+                    hostname: "tcp://public.easytier.top:11010".into(),
+                    mesh_ipv4: None,
+                    is_p2p: false,
+                    is_public_server: true,
+                    cost: 1,
+                    tunnel_proto: "TCP".into(),
+                    latency_ms: Some(32.0),
+                    loss_rate: Some(0.0),
+                    rx_bytes: 1_500_000,
+                    tx_bytes: 300_000,
+                    nat_type: "OpenInternet".into(),
+                    kcp_input: false,
+                    quic_input: false,
+                    version: "2.7.1".into(),
+                },
+            ],
+            latest_error: None,
+        }
+    }
+
     #[test]
     fn headless_egui_renders_every_launcher_screen_and_in_stream_sidebar_cleanly() {
         let ctx = egui::Context::default();
@@ -86,36 +145,33 @@ mod tests {
 
         let data = sample_data();
         let mut state = AppUiState::new(PlatformKind::Desktop);
-        let status_fn = |_: &str| EasyTierStatus::Warm { remaining_secs: 180 };
+        let status_fn = |_: &str| EasyTierStatus::ManualWarm;
+        let tel_fn = |_: &str| Some(sample_telemetry());
 
-        // 1. Hosts launcher home
         let _ = ctx.run(egui::RawInput::default(), |c| {
-            let _ = render_ui(c, &mut state, &data, &status_fn);
+            let _ = render_ui(c, &mut state, &data, &status_fn, &tel_fn);
         });
 
-        // 2. Host detail multi-address view
-        state.selected_host_id = Some("h1".into());
+        state.select_host(&data.hosts[0]);
         let _ = ctx.run(egui::RawInput::default(), |c| {
-            let _ = render_ui(c, &mut state, &data, &status_fn);
+            let _ = render_ui(c, &mut state, &data, &status_fn, &tel_fn);
         });
 
-        // 3. EasyTier TOML manager
         state.selected_host_id = None;
         state.active_tab = ActiveTab::EasyTierNetworks;
         state.select_easytier_profile(&data.easytier_profiles[0]);
         let _ = ctx.run(egui::RawInput::default(), |c| {
-            let _ = render_ui(c, &mut state, &data, &status_fn);
+            let _ = render_ui(c, &mut state, &data, &status_fn, &tel_fn);
         });
 
-        // 4. Settings (including Android 13+ Accessibility onboarding)
         state.platform = PlatformKind::Android;
         state.active_tab = ActiveTab::Settings;
         let _ = ctx.run(egui::RawInput::default(), |c| {
-            let _ = render_ui(c, &mut state, &data, &status_fn);
+            let _ = render_ui(c, &mut state, &data, &status_fn, &tel_fn);
         });
 
-        // 5. In-stream AssistiveTouch dock + expanded Slide-Over Sidebar
         state.in_stream = true;
+        state.overlay.set_connecting_stage(Some(StreamConnectStage::WaitingFirstFrame));
         state.overlay.sidebar_open = true;
         state.overlay.telemetry = StreamHudTelemetry {
             host_name: "工作站-RTX4090".into(),
@@ -130,20 +186,23 @@ mod tests {
             codec: "HEVC".into(),
         };
         let out = ctx.run(egui::RawInput::default(), |c| {
-            let _ = render_ui(c, &mut state, &data, &status_fn);
+            let _ = render_ui(c, &mut state, &data, &status_fn, &tel_fn);
         });
         assert!(!out.shapes.is_empty());
+        assert!(state.overlay.last_sidebar_rect.is_some());
     }
 
     #[test]
-    fn phone_portrait_and_tablet_layouts_with_modals_render_cleanly() {
+    fn phone_portrait_and_tablet_layouts_with_modals_and_zh_cn_render_cleanly() {
         let ctx = egui::Context::default();
         theme::apply_ptfenhanced_theme(&ctx);
         theme::apply_mobile_metrics(&ctx);
         fonts::install_fonts(&ctx, None);
 
-        let data = sample_data();
-        let status_fn = |_: &str| EasyTierStatus::Active;
+        let mut data = sample_data();
+        data.settings.language = UiLanguage::ZhCn;
+        let status_fn = |_: &str| EasyTierStatus::ManualWarm;
+        let tel_fn = |_: &str| Some(sample_telemetry());
 
         for (w, h, insets) in [
             (
@@ -199,9 +258,10 @@ mod tests {
                     .or_default()
                     .native_pixels_per_point = Some(3.0);
                 let out = ctx.run(raw, |c| {
-                    let _ = render_ui(c, &mut state, &data, &status_fn);
+                    let _ = render_ui(c, &mut state, &data, &status_fn, &tel_fn);
                 });
                 assert!(!out.shapes.is_empty());
+                assert_eq!(state.active_lang, Lang::ZhCn);
             }
         }
     }
@@ -235,7 +295,8 @@ mod tests {
 
         let screen_w = 360.0_f32;
         let screen_h = 800.0_f32;
-        let status_fn = |_: &str| EasyTierStatus::Active;
+        let status_fn = |_: &str| EasyTierStatus::ManualWarm;
+        let tel_fn = |_: &str| Some(sample_telemetry());
 
         let check_no_overflow = |ctx: &egui::Context, state: &mut AppUiState, label: &str| {
             let mut raw = egui::RawInput {
@@ -249,12 +310,11 @@ mod tests {
                 .entry(egui::ViewportId::ROOT)
                 .or_default()
                 .native_pixels_per_point = Some(3.0);
-            // Run two passes so egui settles layout sizes.
             let _ = ctx.run(raw.clone(), |c| {
-                let _ = render_ui(c, state, &data, &status_fn);
+                let _ = render_ui(c, state, &data, &status_fn, &tel_fn);
             });
             let out = ctx.run(raw, |c| {
-                let _ = render_ui(c, state, &data, &status_fn);
+                let _ = render_ui(c, state, &data, &status_fn, &tel_fn);
             });
             let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
             let mut max_raw_x = 0.0_f32;
@@ -273,7 +333,6 @@ mod tests {
             );
         };
 
-        // 1. Hosts home with multi-address card + huge error banner
         let mut state = AppUiState::new(PlatformKind::Android);
         state.safe_insets = SafeInsets {
             top: 36.0,
@@ -289,7 +348,6 @@ mod tests {
         );
         check_no_overflow(&ctx, &mut state, "hosts_home_with_banner");
 
-        // 2. Connecting modal with failed step + trying step
         state.connecting_modal = Some(ConnectingModalState {
             host_id: "h1".into(),
             host_name: "Laptop".into(),
@@ -301,7 +359,9 @@ mod tests {
                     address_id: "d1".into(),
                     summary: "Direct 10.16.129.116:9777".into(),
                     detail: "timed out".into(),
-                    failed_reason: Some("timed out after 2500ms connecting to 10.16.129.116:9777".into()),
+                    failed_reason: Some(
+                        "timed out after 2500ms connecting to 10.16.129.116:9777".into(),
+                    ),
                     elapsed_ms: 2500,
                 },
                 pf_custom_client_core::ConnectProgress {
@@ -317,7 +377,6 @@ mod tests {
         });
         check_no_overflow(&ctx, &mut state, "connecting_modal");
 
-        // 3. Pairing modal (Master Password + error) and Add Host modal
         state.connecting_modal = None;
         state.pairing_modal = Some(PairingModalState {
             host_id: "h1".into(),
@@ -331,7 +390,9 @@ mod tests {
             reveal_password: false,
             ttl_choice: CredentialTtlChoice::Days7,
             submitting: false,
-            error_message: Some("Incorrect password or host unreachable over 10.126.126.123:9777".into()),
+            error_message: Some(
+                "Incorrect password or host unreachable over 10.126.126.123:9777".into(),
+            ),
         });
         check_no_overflow(&ctx, &mut state, "pairing_modal");
 
@@ -343,21 +404,60 @@ mod tests {
         });
         check_no_overflow(&ctx, &mut state, "add_host_modal");
 
-        // 4. EasyTier tab (with TOML error) & Settings tab
         state.add_host_modal = None;
         state.active_tab = ActiveTab::EasyTierNetworks;
-        state.et_name_draft = "MyMesh".into();
+        state.select_easytier_profile(&data.easytier_profiles[0]);
         state.et_toml_draft = "invalid = [toml".into();
-        check_no_overflow(&ctx, &mut state, "easytier_tab_with_error");
+        check_no_overflow(&ctx, &mut state, "easytier_tab_with_telemetry_and_error");
 
         state.active_tab = ActiveTab::Settings;
         check_no_overflow(&ctx, &mut state, "settings_tab");
 
-        // 5. Large IME bottom inset (soft keyboard open) must never panic/overflow i8 margins
         state.active_tab = ActiveTab::Hosts;
         state.safe_insets.bottom = 310.0;
-        state.selected_host_id = Some("h1".into());
+        state.select_host(&data.hosts[0]);
         check_no_overflow(&ctx, &mut state, "ime_open_host_detail");
+    }
+
+    #[test]
+    fn desktop_windowed_renders_top_bar_without_floating_dock_and_fullscreen_shows_dock() {
+        let ctx = egui::Context::default();
+        theme::apply_ptfenhanced_theme(&ctx);
+        fonts::install_fonts(&ctx, None);
+
+        let data = sample_data();
+        let status_fn = |_: &str| EasyTierStatus::Idle;
+        let tel_fn = |_: &str| None;
+        let mut state = AppUiState::new(PlatformKind::Desktop);
+        state.in_stream = true;
+        state.overlay.is_fullscreen = false;
+        state.overlay.sidebar_open = false;
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 754.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw.clone(), |c| {
+            let _ = render_ui(c, &mut state, &data, &status_fn, &tel_fn);
+        });
+        assert_eq!(
+            state.overlay.desktop_top_bar_height(PlatformKind::Desktop),
+            DESKTOP_TOP_BAR_HEIGHT
+        );
+        assert!(state.overlay.last_dock_rect.is_none());
+
+        state.overlay.is_fullscreen = true;
+        let _ = ctx.run(raw, |c| {
+            let _ = render_ui(c, &mut state, &data, &status_fn, &tel_fn);
+        });
+        assert_eq!(
+            state.overlay.desktop_top_bar_height(PlatformKind::Desktop),
+            0.0
+        );
+        assert!(state.overlay.last_dock_rect.is_some());
     }
 
     #[test]
@@ -368,6 +468,7 @@ mod tests {
 
         let data = sample_data();
         let status_fn = |_: &str| EasyTierStatus::Idle;
+        let tel_fn = |_: &str| None;
         let mut state = AppUiState::new(PlatformKind::Android);
         state.in_stream = true;
         state.overlay.sidebar_open = true;
@@ -394,7 +495,7 @@ mod tests {
             ..Default::default()
         };
         let out = ctx.run(raw, |c| {
-            let actions = render_ui(c, &mut state, &data, &status_fn);
+            let actions = render_ui(c, &mut state, &data, &status_fn, &tel_fn);
             assert!(actions.is_empty());
         });
         assert!(!out.shapes.is_empty());

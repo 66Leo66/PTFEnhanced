@@ -169,6 +169,97 @@ impl CredentialTtlChoice {
     }
 }
 
+/// UI display language preference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiLanguage {
+    #[default]
+    Auto,
+    En,
+    ZhCn,
+}
+
+impl UiLanguage {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::En, Self::ZhCn];
+}
+
+/// Host display selection when starting a streaming session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum DisplayModePref {
+    /// Disable attached host physical monitors and create a virtual display at the chosen resolution.
+    #[default]
+    VirtualExclusive,
+    /// Attach and view an existing physical host monitor without modifying host display topology.
+    /// `connector: None` targets the host's primary active physical monitor (`monitor:auto`).
+    ExistingMonitor {
+        #[serde(default)]
+        connector: Option<String>,
+    },
+}
+
+impl DisplayModePref {
+    /// Wire `host_screen` spelling parsed by `punktfunk_core::quic::v2::hello::ScreenWish::parse`.
+    pub fn to_host_screen_wish(&self) -> String {
+        match self {
+            Self::VirtualExclusive => "only".to_string(),
+            Self::ExistingMonitor { connector } => {
+                let target = connector
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("auto");
+                format!("monitor:{target}")
+            }
+        }
+    }
+
+    pub fn is_existing_monitor(&self) -> bool {
+        matches!(self, Self::ExistingMonitor { .. })
+    }
+}
+
+/// Requested virtual display resolution when using [`DisplayModePref::VirtualExclusive`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResolutionPref {
+    /// Match the client's native display resolution.
+    #[default]
+    Native,
+    Custom {
+        width: u32,
+        height: u32,
+    },
+}
+
+impl ResolutionPref {
+    pub const PRESETS: [(u32, u32, &'static str); 5] = [
+        (1280, 720, "720p"),
+        (1920, 1080, "1080p"),
+        (2560, 1440, "1440p"),
+        (2560, 1600, "1600p"),
+        (3840, 2160, "4K"),
+    ];
+
+    /// Resolve to concrete `(width, height)` given the client's fallback native dimensions.
+    pub fn resolve(self, native_w: u32, native_h: u32) -> (u32, u32) {
+        match self {
+            Self::Native => (native_w.max(640) & !1, native_h.max(360) & !1),
+            Self::Custom { width, height } => (
+                width.clamp(640, 7680) & !1,
+                height.clamp(360, 4320) & !1,
+            ),
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Native => "Native".to_string(),
+            Self::Custom { width, height } => format!("{width}x{height}"),
+        }
+    }
+}
+
 /// Pre-connect and live streaming controls for a host session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamPrefs {
@@ -192,6 +283,15 @@ pub struct StreamPrefs {
     pub microphone_enabled: bool,
     #[serde(default)]
     pub stats_hud: StatsHudMode,
+    /// Client-side view-only mode (suppresses all input forwarding; toggleable mid-stream).
+    #[serde(default)]
+    pub view_only: bool,
+    /// Virtual display (disable host displays) vs attach to an existing host monitor.
+    #[serde(default)]
+    pub display_mode: DisplayModePref,
+    /// Requested virtual display resolution (used when `display_mode` is `VirtualExclusive`).
+    #[serde(default)]
+    pub resolution: ResolutionPref,
 }
 
 fn default_fixed_kbps() -> u32 {
@@ -214,6 +314,9 @@ impl Default for StreamPrefs {
             clipboard_sync: true,
             microphone_enabled: false,
             stats_hud: StatsHudMode::Off,
+            view_only: false,
+            display_mode: DisplayModePref::VirtualExclusive,
+            resolution: ResolutionPref::Native,
         }
     }
 }
@@ -335,6 +438,8 @@ pub struct AppSettings {
     pub sidebar_hotkey: String,
     #[serde(default = "default_device_name")]
     pub device_name: String,
+    #[serde(default)]
+    pub language: UiLanguage,
 }
 
 fn default_direct_timeout_ms() -> u64 {
@@ -385,6 +490,7 @@ impl Default for AppSettings {
             easytier_wire_mtu: default_easytier_mtu(),
             sidebar_hotkey: default_sidebar_hotkey(),
             device_name: default_device_name(),
+            language: UiLanguage::Auto,
         }
     }
 }

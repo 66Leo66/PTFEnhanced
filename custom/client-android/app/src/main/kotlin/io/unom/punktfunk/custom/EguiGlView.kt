@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.text.InputType
 import android.view.Choreographer
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.inputmethod.BaseInputConnection
@@ -31,6 +32,8 @@ class EguiGlView(
     context: Context,
     private val onActions: (String) -> Unit,
     private val onStreamTouch: (MotionEvent) -> Unit = {},
+    private val onStreamMouse: (MotionEvent) -> Unit = {},
+    private val onStreamCapturedMouse: (MotionEvent) -> Unit = {},
     private val shouldRouteKeysToStream: () -> Boolean = { false },
     private val onStreamText: (String) -> Unit = {},
     private val onStreamKey: (KeyEvent) -> Boolean = { false }
@@ -86,6 +89,15 @@ class EguiGlView(
     override fun onCheckIsTextEditor(): Boolean = true
 
     private fun routeToStream(): Boolean = shouldRouteKeysToStream() && !lastWantsKeyboard
+
+    private fun isPhysicalMouse(event: MotionEvent): Boolean {
+        if (event.isFromSource(InputDevice.SOURCE_MOUSE) ||
+            event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
+        ) {
+            return true
+        }
+        return event.pointerCount > 0 && event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
+    }
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
@@ -197,19 +209,47 @@ class EguiGlView(
         return false
     }
 
+    override fun onCapturedPointerEvent(event: MotionEvent): Boolean {
+        // Captured physical mouse always controls the session even while the sidebar menu is open.
+        onStreamCapturedMouse(event)
+        return true
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (isPhysicalMouse(event)) {
+            val density = resources.displayMetrics.density.coerceAtLeast(1f)
+            val consumed = CustomUiBridge.nativeOverlayConsumesPointer(
+                event.x / density,
+                event.y / density,
+                true
+            )
+            if (!consumed) {
+                onStreamMouse(event)
+                return true
+            }
+        }
+        return super.onGenericMotionEvent(event)
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
         val action = event.actionMasked
+        val isMouse = isPhysicalMouse(event)
 
         if (action == MotionEvent.ACTION_DOWN) {
-            overlayOwnsGesture = CustomUiBridge.nativeOverlayConsumesTouch(
+            overlayOwnsGesture = CustomUiBridge.nativeOverlayConsumesPointer(
                 event.x / density,
-                event.y / density
+                event.y / density,
+                isMouse
             )
         }
 
         if (!overlayOwnsGesture) {
-            onStreamTouch(event)
+            if (isMouse) {
+                onStreamMouse(event)
+            } else {
+                onStreamTouch(event)
+            }
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 overlayOwnsGesture = true
             }

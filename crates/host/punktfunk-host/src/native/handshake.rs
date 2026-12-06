@@ -890,6 +890,16 @@ fn settle_screen(
     let fp = crate::vdisplay::policy::fp_hex(client);
     let (row, pinned) = crate::vdisplay::screen_target(fp.as_deref(), may_choose);
     let primary = compositor.is_some_and(crate::vdisplay::Compositor::has_primary);
+    let wish = wish.map(|w| match w {
+        ScreenWish::Monitor(ref c)
+            if c.eq_ignore_ascii_case("auto") || c.eq_ignore_ascii_case("primary") =>
+        {
+            resolve_auto_physical_monitor(compositor)
+                .map(ScreenWish::Monitor)
+                .unwrap_or(w)
+        }
+        other => other,
+    });
     let asked = asked(wish.as_ref(), may_choose, desk, pinned, primary);
     let wanted = asked.as_ref().map_or(row, |(screen, _)| screen.clone());
     if joined {
@@ -927,6 +937,18 @@ fn settle_screen(
         echo: Some(echo),
         topology,
     }
+}
+
+/// Primary active physical monitor connector, else the first active physical monitor.
+fn resolve_auto_physical_monitor(
+    compositor: Option<crate::vdisplay::Compositor>,
+) -> Option<String> {
+    let heads = crate::vdisplay::heads(compositor).ok()?;
+    heads
+        .iter()
+        .find(|m| !m.managed && m.enabled && m.primary)
+        .or_else(|| heads.iter().find(|m| !m.managed && m.enabled))
+        .map(|m| m.connector.clone())
 }
 
 /// What the Hello's `wish` asks while it counts: the screen, and the topology its own screen

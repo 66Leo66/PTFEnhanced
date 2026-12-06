@@ -80,16 +80,20 @@ fn main() -> Result<()> {
                 let pin = punktfunk_core::fp::parse_hex32(&fp_hex).unwrap_or([0u8; 32]);
                 let mut settings = pf_client_core::trust::Settings::default();
                 let mut clipboard = true;
+                let mut req_mode = native;
                 if let Some(ref s) = spec {
                     settings.bitrate_kbps = s.prefs.initial_bitrate_kbps();
-                    clipboard = s.prefs.clipboard_sync;
-                    settings.mic_enabled = s.prefs.microphone_enabled;
+                    clipboard = s.prefs.clipboard_sync && !s.prefs.view_only;
+                    settings.mic_enabled = s.prefs.microphone_enabled && !s.prefs.view_only;
                     settings.enable_444 = s.prefs.hevc_444;
+                    settings.host_screen = s.prefs.display_mode.to_host_screen_wish();
                     settings.mouse_mode = match s.prefs.mouse_mode {
                         MouseMode::Desktop => "desktop".to_string(),
                         MouseMode::GameCapture => "capture".to_string(),
                     };
-                    // Enforce spec codec policy: never auto-select PyroWave over EasyTier or Auto-BW.
+                    let (req_w, req_h) = s.prefs.resolution.resolve(native.width, native.height);
+                    req_mode.width = req_w;
+                    req_mode.height = req_h;
                     let (_, pref) = filter_codecs_for_policy(
                         punktfunk_core::quic::CODEC_H264
                             | punktfunk_core::quic::CODEC_HEVC
@@ -119,7 +123,7 @@ fn main() -> Result<()> {
                         connect_timeout: Duration::from_secs(10),
                     },
                     Probes {
-                        mode: native,
+                        mode: req_mode,
                         vulkan: vk,
                         display_hdr: hdr,
                         hdr_enabled: false,

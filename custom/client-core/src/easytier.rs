@@ -17,8 +17,75 @@ pub enum EasyTierStatus {
     Idle,
     Starting,
     Active,
-    /// Keeping mesh peers connected for rapid reconnects (`remaining_secs` left before shutdown).
+    /// Post-stream warm keepalive (`remaining_secs` left before shutdown).
     Warm { remaining_secs: u64 },
+    /// Manually warmed up by the user; stays running until torn down.
+    ManualWarm,
+}
+
+/// Live snapshot of one EasyTier peer visible in the mesh.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EasyTierPeerInfo {
+    pub peer_id: u32,
+    pub hostname: String,
+    pub mesh_ipv4: Option<String>,
+    pub is_p2p: bool,
+    pub is_public_server: bool,
+    pub cost: i32,
+    pub tunnel_proto: String,
+    pub latency_ms: Option<f32>,
+    pub loss_rate: Option<f32>,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub nat_type: String,
+    pub kcp_input: bool,
+    pub quic_input: bool,
+    pub version: String,
+}
+
+/// Live telemetry snapshot of one running EasyTier `no_tun` instance.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EasyTierNetworkTelemetry {
+    pub local_hostname: String,
+    pub local_ipv4: Option<String>,
+    pub local_nat_type: String,
+    pub total_rx_bytes: u64,
+    pub total_tx_bytes: u64,
+    pub rx_bytes_per_sec: u64,
+    pub tx_bytes_per_sec: u64,
+    pub kcp_source_started: bool,
+    pub kcp_dest_started: bool,
+    pub kcp_active_sessions: usize,
+    pub quic_source_started: bool,
+    pub quic_dest_started: bool,
+    pub quic_active_sessions: usize,
+    pub kcp_tunnel_established: bool,
+    pub quic_tunnel_established: bool,
+    pub active_port_forwards: usize,
+    pub peers: Vec<EasyTierPeerInfo>,
+    pub latest_error: Option<String>,
+}
+
+/// Format a byte count into a compact human-readable string (B / KiB / MiB / GiB).
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Format a byte-per-second throughput rate into a compact string.
+pub fn format_rate(bytes_per_sec: u64) -> String {
+    format!("{}/s", format_bytes(bytes_per_sec))
 }
 
 /// Result of in-memory TOML sanitization prior to launching an EasyTier `no_tun` instance.
@@ -26,8 +93,8 @@ pub enum EasyTierStatus {
 pub struct SanitizedEasyTierConfig {
     pub profile_id: String,
     pub profile_name: String,
-    pub local_bind: SocketAddr,
-    pub remote_target: String,
+    pub local_bind: Option<SocketAddr>,
+    pub remote_target: Option<String>,
     pub sanitized_toml: String,
     pub extracted_virtual_ip: Option<String>,
 }
@@ -48,19 +115,9 @@ pub fn allocate_ephemeral_udp_port() -> Result<u16> {
     Ok(sock.local_addr()?.port())
 }
 
-/// Parse user-supplied EasyTier TOML and enforce strict `no-tun` invariants in memory.
-///
-/// Preserves `network_identity`, `peer`, valid `listeners`, virtual `ipv4`/`dhcp` (needed by the
-/// userspace `smoltcp` stack for `[[port_forward]]`), and unrelated `flags`, while enforcing:
-/// - `flags.no_tun = true`, `flags.use_smoltcp = true`, `flags.accept_dns = false`, `flags.disable_upnp = true`
-/// - strips legacy/unsupported keys (`rpc_portal`, `vpn_portal_config`, `flags.disable_rpc_portal`)
-/// - enables `dhcp = true` if neither `ipv4` nor `dhcp` is configured
-/// - appends dynamic UDP `[[port_forward]]`: `127.0.0.1:<local_port> -> <et_ip>:<remote_port>`
-pub fn sanitize_easytier_toml(
+fn sanitize_easytier_toml_inner(
     profile: &EasyTierNetworkProfile,
-    et_ip: &str,
-    remote_port: u16,
-    local_port: u16,
+    forward: Option<(&str, u16, u16)>,
 ) -> Result<SanitizedEasyTierConfig> {
     let mut table: toml::Table = toml::from_str(&profile.raw_toml)
         .with_context(|| format!("parse EasyTier TOML for '{}'", profile.name))?;
@@ -72,7 +129,6 @@ pub fn sanitize_easytier_toml(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    // Ensure instance_name is present so logs distinguish multiple profiles cleanly.
     if !table.contains_key("instance_name") {
         table.insert(
             "instance_name".to_string(),
@@ -80,7 +136,6 @@ pub fn sanitize_easytier_toml(
         );
     }
 
-    // Remove empty ipv4 placeholders; keep valid static ipv4 or dhcp so smoltcp can route UDP.
     if extracted_virtual_ip.is_none() {
         table.remove("ipv4");
     }
@@ -93,11 +148,9 @@ pub fn sanitize_easytier_toml(
         table.insert("dhcp".to_string(), toml::Value::Boolean(true));
     }
 
-    // Strip unused management/WireGuard sections not compiled into the no-tun build.
     table.remove("rpc_portal");
     table.remove("vpn_portal_config");
 
-    // Drop listener schemes not enabled in this build (e.g. wg://, faketcp://).
     if let Some(listeners) = table.get_mut("listeners").and_then(|v| v.as_array_mut()) {
         listeners.retain(|item| {
             let Some(uri) = item.as_str() else {
@@ -114,7 +167,6 @@ pub fn sanitize_easytier_toml(
     let flags_tbl = flags
         .as_table_mut()
         .ok_or_else(|| anyhow!("EasyTier TOML 'flags' must be a table"))?;
-    // EasyTier v2.7.1 rejects unknown keys in [flags]; strip removed RPC portal flags.
     flags_tbl.remove("disable_rpc_portal");
     flags_tbl.remove("disableRpcPortal");
     flags_tbl.insert("no_tun".to_string(), toml::Value::Boolean(true));
@@ -122,30 +174,34 @@ pub fn sanitize_easytier_toml(
     flags_tbl.insert("accept_dns".to_string(), toml::Value::Boolean(false));
     flags_tbl.insert("disable_upnp".to_string(), toml::Value::Boolean(true));
 
-    // Dynamically append the UDP port_forward rule for this Punktfunk host target.
-    let local_bind: SocketAddr = format!("127.0.0.1:{local_port}")
-        .parse()
-        .context("format localhost bind addr")?;
-    let remote_target = format!("{et_ip}:{remote_port}");
+    let (local_bind, remote_target) = if let Some((et_ip, remote_port, local_port)) = forward {
+        let local_bind: SocketAddr = format!("127.0.0.1:{local_port}")
+            .parse()
+            .context("format localhost bind addr")?;
+        let remote_target = format!("{et_ip}:{remote_port}");
 
-    let mut pf_rule = toml::Table::new();
-    pf_rule.insert(
-        "bind_addr".to_string(),
-        toml::Value::String(local_bind.to_string()),
-    );
-    pf_rule.insert(
-        "dst_addr".to_string(),
-        toml::Value::String(remote_target.clone()),
-    );
-    pf_rule.insert("proto".to_string(), toml::Value::String("udp".to_string()));
+        let mut pf_rule = toml::Table::new();
+        pf_rule.insert(
+            "bind_addr".to_string(),
+            toml::Value::String(local_bind.to_string()),
+        );
+        pf_rule.insert(
+            "dst_addr".to_string(),
+            toml::Value::String(remote_target.clone()),
+        );
+        pf_rule.insert("proto".to_string(), toml::Value::String("udp".to_string()));
 
-    let forwards = table
-        .entry("port_forward".to_string())
-        .or_insert_with(|| toml::Value::Array(Vec::new()));
-    let forwards_arr = forwards
-        .as_array_mut()
-        .ok_or_else(|| anyhow!("EasyTier TOML 'port_forward' must be an array of tables"))?;
-    forwards_arr.push(toml::Value::Table(pf_rule));
+        let forwards = table
+            .entry("port_forward".to_string())
+            .or_insert_with(|| toml::Value::Array(Vec::new()));
+        let forwards_arr = forwards
+            .as_array_mut()
+            .ok_or_else(|| anyhow!("EasyTier TOML 'port_forward' must be an array of tables"))?;
+        forwards_arr.push(toml::Value::Table(pf_rule));
+        (Some(local_bind), Some(remote_target))
+    } else {
+        (None, None)
+    };
 
     let sanitized_toml =
         toml::to_string_pretty(&table).context("serialize sanitized EasyTier TOML")?;
@@ -158,6 +214,23 @@ pub fn sanitize_easytier_toml(
         sanitized_toml,
         extracted_virtual_ip,
     })
+}
+
+/// Parse user-supplied EasyTier TOML, enforce strict `no-tun` invariants, and append one UDP forward.
+pub fn sanitize_easytier_toml(
+    profile: &EasyTierNetworkProfile,
+    et_ip: &str,
+    remote_port: u16,
+    local_port: u16,
+) -> Result<SanitizedEasyTierConfig> {
+    sanitize_easytier_toml_inner(profile, Some((et_ip, remote_port, local_port)))
+}
+
+/// Parse user-supplied EasyTier TOML and enforce strict `no-tun` invariants for manual warmup.
+pub fn sanitize_easytier_toml_for_warmup(
+    profile: &EasyTierNetworkProfile,
+) -> Result<SanitizedEasyTierConfig> {
+    sanitize_easytier_toml_inner(profile, None)
 }
 
 /// Extract display preview metadata from a user TOML profile without mutating it.
@@ -178,6 +251,13 @@ pub trait RunningInstance: Send + Sync {
     fn peer_ready(&self) -> bool {
         true
     }
+    fn telemetry(&self) -> Option<EasyTierNetworkTelemetry> {
+        None
+    }
+    /// Hot-apply localhost UDP port-forward rules without restarting the mesh.
+    fn update_udp_forwards(&self, _forwards: &[(SocketAddr, SocketAddr)]) -> Result<()> {
+        Err(anyhow!("runtime port-forward hot update unsupported"))
+    }
 }
 
 /// Pluggable backend that runs a sanitized `no_tun` EasyTier TOML instance in-process.
@@ -185,32 +265,52 @@ pub trait EasyTierBackend: Send + Sync {
     fn start(&self, config: &SanitizedEasyTierConfig) -> Result<Box<dyn RunningInstance>>;
 }
 
-/// Default in-process EasyTier runtime backend.
-///
-/// When compiled with `--features easytier-embed`, embeds the `easytier` Rust crate strictly
-/// without the `tun` feature. When compiled without `easytier-embed` (for fast dev/UI builds),
-/// returns an explicit diagnostic error explaining the feature flag while preserving full
-/// TOML sanitization and lifecycle testing.
+/// Default in-process EasyTier runtime backend (`easytier-embed` feature).
 #[derive(Default)]
 pub struct EmbeddedEasyTierBackend;
 
 #[cfg(feature = "easytier-embed")]
+enum InstanceCommand {
+    UpdateForwards {
+        forwards: Vec<(SocketAddr, SocketAddr)>,
+        reply: std::sync::mpsc::SyncSender<Result<()>>,
+    },
+    Stop,
+}
+
+#[cfg(feature = "easytier-embed")]
 struct RealEasyTierInstance {
-    cancel: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    cmd_tx: tokio::sync::mpsc::UnboundedSender<InstanceCommand>,
     ready: Arc<std::sync::atomic::AtomicBool>,
+    telemetry: Arc<Mutex<EasyTierNetworkTelemetry>>,
 }
 
 #[cfg(feature = "easytier-embed")]
 impl RunningInstance for RealEasyTierInstance {
     fn stop(&self) {
         self.ready.store(false, std::sync::atomic::Ordering::SeqCst);
-        if let Some(tx) = self.cancel.lock().unwrap().take() {
-            let _ = tx.send(());
-        }
+        let _ = self.cmd_tx.send(InstanceCommand::Stop);
     }
 
     fn peer_ready(&self) -> bool {
         self.ready.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn telemetry(&self) -> Option<EasyTierNetworkTelemetry> {
+        Some(self.telemetry.lock().unwrap().clone())
+    }
+
+    fn update_udp_forwards(&self, forwards: &[(SocketAddr, SocketAddr)]) -> Result<()> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(InstanceCommand::UpdateForwards {
+                forwards: forwards.to_vec(),
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow!("easytier worker stopped"))?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(4))
+            .map_err(|_| anyhow!("timed out updating easytier port forwards"))?
     }
 }
 
@@ -218,6 +318,261 @@ impl RunningInstance for RealEasyTierInstance {
 impl Drop for RealEasyTierInstance {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(feature = "easytier-embed")]
+fn nat_type_label(raw: i32) -> &'static str {
+    match raw {
+        1 => "OpenInternet",
+        2 => "NoPAT",
+        3 => "FullCone",
+        4 => "Restricted",
+        5 => "PortRestricted",
+        6 => "Symmetric",
+        7 => "SymUdpFirewall",
+        8 => "SymEasyInc",
+        9 => "SymEasyDec",
+        _ => "Unknown",
+    }
+}
+
+#[cfg(feature = "easytier-embed")]
+async fn collect_easytier_telemetry(
+    instance: &easytier::instance::factory::NativeCoreInstance,
+    active_port_forwards: usize,
+    prev_bytes: &mut Option<(u64, u64, Instant)>,
+) -> EasyTierNetworkTelemetry {
+    use easytier_core::gateway::proxy::wrapped_transport::{
+        WrappedTransportKind, WrappedTransportRole,
+    };
+    use std::collections::{BTreeSet, HashMap as StdHashMap};
+    use std::net::Ipv4Addr;
+
+    let node = instance.node_snapshot().await;
+    let peer_snaps = instance.peer_snapshots().await;
+    let routes = instance.route_snapshots().await;
+
+    let local_peer_id = node.peer_id;
+    let local_ipv4 = node.ipv4_addr.map(|inet| inet.address().to_string());
+    let local_nat_type = nat_type_label(node.stun_info.udp_nat_type).to_string();
+
+    let kcp_source_started = instance
+        .wrapped_transport_is_started(WrappedTransportKind::Kcp, WrappedTransportRole::Source);
+    let kcp_dest_started = instance
+        .wrapped_transport_is_started(WrappedTransportKind::Kcp, WrappedTransportRole::Destination);
+    let kcp_active_sessions = instance
+        .wrapped_tcp_proxy_entry_snapshots(WrappedTransportKind::Kcp, WrappedTransportRole::Source)
+        .len()
+        + instance
+            .wrapped_tcp_proxy_entry_snapshots(
+                WrappedTransportKind::Kcp,
+                WrappedTransportRole::Destination,
+            )
+            .len();
+
+    let quic_source_started = instance
+        .wrapped_transport_is_started(WrappedTransportKind::Quic, WrappedTransportRole::Source);
+    let quic_dest_started = instance
+        .wrapped_transport_is_started(WrappedTransportKind::Quic, WrappedTransportRole::Destination);
+    let quic_active_sessions = instance
+        .wrapped_tcp_proxy_entry_snapshots(WrappedTransportKind::Quic, WrappedTransportRole::Source)
+        .len()
+        + instance
+            .wrapped_tcp_proxy_entry_snapshots(
+                WrappedTransportKind::Quic,
+                WrappedTransportRole::Destination,
+            )
+            .len();
+
+    let mut peer_map: StdHashMap<u32, &_> = StdHashMap::new();
+    let mut total_rx_bytes = 0u64;
+    let mut total_tx_bytes = 0u64;
+    let mut kcp_tunnel_established = false;
+    let mut quic_tunnel_established = false;
+
+    for snap in &peer_snaps {
+        peer_map.insert(snap.peer_id, snap);
+        for conn in &snap.conns {
+            if let Some(stats) = conn.stats.as_ref() {
+                total_rx_bytes = total_rx_bytes.saturating_add(stats.rx_bytes);
+                total_tx_bytes = total_tx_bytes.saturating_add(stats.tx_bytes);
+            }
+            if !conn.is_closed {
+                if let Some(tunnel) = conn.tunnel.as_ref() {
+                    let proto = tunnel.tunnel_type.to_ascii_lowercase();
+                    if proto.contains("quic") {
+                        quic_tunnel_established = true;
+                    }
+                    if proto.contains("kcp") {
+                        kcp_tunnel_established = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut route_map: StdHashMap<u32, &_> = StdHashMap::new();
+    let mut all_ids: BTreeSet<u32> = BTreeSet::new();
+    for route in &routes {
+        if route.peer_id != local_peer_id {
+            route_map.insert(route.peer_id, route);
+            all_ids.insert(route.peer_id);
+        }
+    }
+    for snap in &peer_snaps {
+        if snap.peer_id != local_peer_id {
+            all_ids.insert(snap.peer_id);
+        }
+    }
+
+    let mut peers = Vec::with_capacity(all_ids.len());
+    for pid in all_ids {
+        let route = route_map.get(&pid).copied();
+        let snap = peer_map.get(&pid).copied();
+
+        let mesh_ipv4 = route
+            .and_then(|r| r.ipv4_addr.as_ref())
+            .and_then(|inet| inet.address.as_ref())
+            .map(|a| Ipv4Addr::from(a.addr).to_string());
+
+        let mut rx_bytes = 0u64;
+        let mut tx_bytes = 0u64;
+        let mut min_latency_us: Option<u64> = None;
+        let mut max_loss: Option<f32> = None;
+        let mut protos: BTreeSet<String> = BTreeSet::new();
+        let mut has_active_direct = false;
+        let mut fallback_remote_label: Option<String> = None;
+
+        if let Some(snap) = snap {
+            for conn in &snap.conns {
+                if let Some(stats) = conn.stats.as_ref() {
+                    rx_bytes = rx_bytes.saturating_add(stats.rx_bytes);
+                    tx_bytes = tx_bytes.saturating_add(stats.tx_bytes);
+                    if !conn.is_closed && stats.latency_us > 0 {
+                        min_latency_us = Some(
+                            min_latency_us.map_or(stats.latency_us, |cur| cur.min(stats.latency_us)),
+                        );
+                    }
+                }
+                if !conn.is_closed {
+                    has_active_direct = true;
+                    max_loss = Some(max_loss.map_or(conn.loss_rate, |cur| cur.max(conn.loss_rate)));
+                    if let Some(tunnel) = conn.tunnel.as_ref() {
+                        if !tunnel.tunnel_type.is_empty() {
+                            protos.insert(tunnel.tunnel_type.to_ascii_uppercase());
+                        }
+                        if fallback_remote_label.is_none() {
+                            if let Some(remote) = tunnel.remote_addr.as_ref() {
+                                if !remote.url.is_empty() {
+                                    fallback_remote_label = Some(remote.url.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let is_public_server = route
+            .and_then(|r| r.feature_flag.as_ref())
+            .is_some_and(|f| f.is_public_server)
+            || (route.is_none() && mesh_ipv4.is_none());
+
+        let cost = route.map_or(if has_active_direct { 1 } else { 0 }, |r| r.cost);
+        let is_p2p = has_active_direct && !is_public_server && cost <= 1;
+
+        let tunnel_proto = if !protos.is_empty() {
+            protos.into_iter().collect::<Vec<_>>().join("+")
+        } else if cost > 1 {
+            "RELAY".to_string()
+        } else {
+            "-".to_string()
+        };
+
+        let latency_ms = min_latency_us
+            .map(|us| us as f32 / 1000.0)
+            .or_else(|| route.filter(|r| r.path_latency > 0).map(|r| r.path_latency as f32));
+
+        let hostname = route
+            .map(|r| r.hostname.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .or(fallback_remote_label)
+            .unwrap_or_else(|| format!("peer-{pid}"));
+
+        let nat_type = route
+            .and_then(|r| r.stun_info.as_ref())
+            .map(|s| nat_type_label(s.udp_nat_type).to_string())
+            .unwrap_or_else(|| "Unknown".to_string());
+
+        let (kcp_input, quic_input) = route
+            .and_then(|r| r.feature_flag.as_ref())
+            .map_or((false, false), |f| (f.kcp_input, f.quic_input));
+
+        let version = route.map(|r| r.version.clone()).unwrap_or_default();
+
+        peers.push(EasyTierPeerInfo {
+            peer_id: pid,
+            hostname,
+            mesh_ipv4,
+            is_p2p,
+            is_public_server,
+            cost,
+            tunnel_proto,
+            latency_ms,
+            loss_rate: max_loss,
+            rx_bytes,
+            tx_bytes,
+            nat_type,
+            kcp_input,
+            quic_input,
+            version,
+        });
+    }
+
+    // Show mesh peers first (sorted by name/IP), followed by public relay servers.
+    peers.sort_by(|a, b| {
+        a.is_public_server
+            .cmp(&b.is_public_server)
+            .then_with(|| a.hostname.cmp(&b.hostname))
+            .then_with(|| a.mesh_ipv4.cmp(&b.mesh_ipv4))
+    });
+
+    let now = Instant::now();
+    let (rx_bytes_per_sec, tx_bytes_per_sec) = if let Some((prev_rx, prev_tx, prev_at)) = *prev_bytes
+    {
+        let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+        if dt > 0.05 {
+            let rx_rate = (total_rx_bytes.saturating_sub(prev_rx) as f64 / dt) as u64;
+            let tx_rate = (total_tx_bytes.saturating_sub(prev_tx) as f64 / dt) as u64;
+            (rx_rate, tx_rate)
+        } else {
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
+    *prev_bytes = Some((total_rx_bytes, total_tx_bytes, now));
+
+    EasyTierNetworkTelemetry {
+        local_hostname: node.hostname,
+        local_ipv4,
+        local_nat_type,
+        total_rx_bytes,
+        total_tx_bytes,
+        rx_bytes_per_sec,
+        tx_bytes_per_sec,
+        kcp_source_started,
+        kcp_dest_started,
+        kcp_active_sessions,
+        quic_source_started,
+        quic_dest_started,
+        quic_active_sessions,
+        kcp_tunnel_established,
+        quic_tunnel_established,
+        active_port_forwards,
+        peers,
+        latest_error: instance.latest_error(),
     }
 }
 
@@ -229,7 +584,6 @@ pub fn format_concise_error(err: &anyhow::Error) -> String {
         if msg.is_empty() {
             continue;
         }
-        // Trim verbose serde `expected one of `...`` field enumerations.
         if let Some(idx) = msg.find(", expected one of `") {
             msg.truncate(idx);
         }
@@ -257,13 +611,24 @@ impl EasyTierBackend for EmbeddedEasyTierBackend {
         {
             use easytier::common::config::TomlConfig;
             use easytier::instance::factory::create_native_instance;
-            let toml_cfg = TomlConfig::new_from_str(&config.sanitized_toml)
+            use easytier_core::config::gateway::PortForwardConfig;
+            use easytier_core::config::runtime::CoreInstanceRuntimeConfig;
+            use easytier_core::instance::CoreInstanceConfig;
+
+            let base_toml = config.sanitized_toml.clone();
+            let toml_cfg = TomlConfig::new_from_str(&base_toml)
                 .context("load sanitized EasyTier no-tun config")?;
             let instance = create_native_instance(toml_cfg)
                 .context("construct EasyTier no-tun instance")?;
+            let initial_forwards = usize::from(config.local_bind.is_some());
             let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let ready_bg = ready.clone();
-            let (tx, rx) = tokio::sync::oneshot::channel();
+            let telemetry = Arc::new(Mutex::new(EasyTierNetworkTelemetry {
+                active_port_forwards: initial_forwards,
+                ..Default::default()
+            }));
+            let telemetry_bg = telemetry.clone();
+            let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<InstanceCommand>();
             let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
             std::thread::Builder::new()
                 .name(format!("et-{}", config.profile_name))
@@ -281,27 +646,87 @@ impl EasyTierBackend for EmbeddedEasyTierBackend {
                     };
                     rt.block_on(async move {
                         if let Err(e) = instance.start().await {
-                            tracing::error!(error = %e, "easytier no-tun instance start failed");
+                            tracing::error!(error = %e, "easytier no-tun instance did not start");
                             let _ = start_tx.send(Err(anyhow!("start easytier instance: {e}")));
                             return;
                         }
+                        let mut active_forwards = initial_forwards;
+                        let mut prev_bytes = None;
+                        let snap = collect_easytier_telemetry(
+                            &instance,
+                            active_forwards,
+                            &mut prev_bytes,
+                        )
+                        .await;
+                        *telemetry_bg.lock().unwrap() = snap;
+
                         ready_bg.store(true, std::sync::atomic::Ordering::SeqCst);
                         let _ = start_tx.send(Ok(()));
-                        let _ = rx.await;
+
+                        let mut tick = tokio::time::interval(Duration::from_secs(1));
+                        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            tokio::select! {
+                                maybe_cmd = cmd_rx.recv() => {
+                                    match maybe_cmd {
+                                        Some(InstanceCommand::UpdateForwards { forwards, reply }) => {
+                                            let res = async {
+                                                let parsed = TomlConfig::new_from_str(&base_toml)
+                                                    .context("reload base easytier TOML")?;
+                                                let mut normalized = CoreInstanceConfig::from_toml(&parsed)
+                                                    .context("normalize easytier runtime config")?;
+                                                normalized.connectivity.runtime.gateway.port_forwards =
+                                                    forwards
+                                                        .iter()
+                                                        .map(|(bind_addr, dst_addr)| PortForwardConfig {
+                                                            bind_addr: *bind_addr,
+                                                            dst_addr: *dst_addr,
+                                                            proto: "udp".to_string(),
+                                                        })
+                                                        .collect();
+                                                let runtime_cfg = CoreInstanceRuntimeConfig {
+                                                    services: normalized.connectivity.runtime,
+                                                    peer: Arc::new(normalized.peer.snapshot),
+                                                };
+                                                instance
+                                                    .update_runtime_config(runtime_cfg)
+                                                    .await
+                                                    .context("apply easytier port forwards")?;
+                                                active_forwards = forwards.len();
+                                                Ok(())
+                                            }
+                                            .await;
+                                            let _ = reply.send(res);
+                                        }
+                                        Some(InstanceCommand::Stop) | None => break,
+                                    }
+                                }
+                                _ = tick.tick() => {
+                                    let snap = collect_easytier_telemetry(
+                                        &instance,
+                                        active_forwards,
+                                        &mut prev_bytes,
+                                    )
+                                    .await;
+                                    *telemetry_bg.lock().unwrap() = snap;
+                                }
+                            }
+                        }
+
                         ready_bg.store(false, std::sync::atomic::Ordering::SeqCst);
                         instance.stop().await;
                     });
                 })
                 .context("spawn easytier no-tun worker")?;
-            // Wait until local port_forward listener is bound before handing address to QUIC.
             match start_rx.recv_timeout(Duration::from_secs(6)) {
                 Ok(Ok(())) => Ok(Box::new(RealEasyTierInstance {
-                    cancel: Mutex::new(Some(tx)),
+                    cmd_tx,
                     ready,
+                    telemetry,
                 })),
                 Ok(Err(e)) => Err(e),
                 Err(_) => {
-                    let _ = tx.send(());
+                    let _ = cmd_tx.send(InstanceCommand::Stop);
                     Err(anyhow!("timed out starting EasyTier no-tun instance"))
                 }
             }
@@ -310,10 +735,9 @@ impl EasyTierBackend for EmbeddedEasyTierBackend {
         {
             tracing::warn!(
                 profile = %config.profile_name,
-                local_bind = %config.local_bind,
-                remote = %config.remote_target,
-                "built without `easytier-embed` feature; rebuild with `--features easytier-embed` \
-                 for live EasyTier mesh transport"
+                local_bind = ?config.local_bind,
+                remote = ?config.remote_target,
+                "built without `easytier-embed` feature"
             );
             Err(anyhow!(
                 "EasyTier runtime not compiled in (enable feature `easytier-embed`)"
@@ -326,11 +750,12 @@ struct ManagedSlot {
     instance: Box<dyn RunningInstance>,
     raw_toml: String,
     active_sessions: usize,
+    manual_warm: bool,
     idle_since: Option<Instant>,
     forwards: HashMap<(String, u16), SocketAddr>,
 }
 
-/// Manages on-demand startup and configurable warm keepalive for all `ETNet` instances.
+/// Manages on-demand startup, manual warmup/teardown, telemetry, and warm keepalive for `ETNet`s.
 pub struct EasyTierManager {
     backend: Arc<dyn EasyTierBackend>,
     keepalive: Mutex<Duration>,
@@ -354,7 +779,7 @@ impl EasyTierManager {
         *self.keepalive.lock().unwrap() = duration;
     }
 
-    /// Inspect current status (`Idle`, `Active`, or `Warm { remaining_secs }`) for an `ETNet`.
+    /// Inspect current lifecycle status for an `ETNet`.
     pub fn status(&self, et_net_id: &str) -> EasyTierStatus {
         self.reap_expired_at(Instant::now());
         let keepalive = *self.keepalive.lock().unwrap();
@@ -364,6 +789,8 @@ impl EasyTierManager {
         };
         if slot.active_sessions > 0 {
             EasyTierStatus::Active
+        } else if slot.manual_warm {
+            EasyTierStatus::ManualWarm
         } else if let Some(since) = slot.idle_since {
             let remaining = keepalive
                 .saturating_sub(Instant::now().saturating_duration_since(since))
@@ -376,6 +803,13 @@ impl EasyTierManager {
         }
     }
 
+    /// Latest live network and peer telemetry for a running `ETNet`, if available.
+    pub fn telemetry(&self, et_net_id: &str) -> Option<EasyTierNetworkTelemetry> {
+        self.reap_expired_at(Instant::now());
+        let slots = self.slots.lock().unwrap();
+        slots.get(et_net_id).and_then(|s| s.instance.telemetry())
+    }
+
     /// Returns `true` if the `ETNet` instance is already running and peer-ready (warm).
     pub fn is_warm(&self, et_net_id: &str) -> bool {
         self.reap_expired_at(Instant::now());
@@ -383,6 +817,44 @@ impl EasyTierManager {
         slots
             .get(et_net_id)
             .is_some_and(|s| s.instance.peer_ready())
+    }
+
+    /// Manually start (or pin as warm) an `ETNet` so P2P peers establish before streaming.
+    pub fn warmup(&self, profile: &EasyTierNetworkProfile) -> Result<()> {
+        self.reap_expired_at(Instant::now());
+        {
+            let mut slots = self.slots.lock().unwrap();
+            if let Some(slot) = slots.get_mut(&profile.id) {
+                if slot.raw_toml == profile.raw_toml {
+                    slot.manual_warm = true;
+                    slot.idle_since = None;
+                    return Ok(());
+                }
+                slot.instance.stop();
+                slots.remove(&profile.id);
+            }
+        }
+
+        let sanitized = sanitize_easytier_toml_for_warmup(profile)?;
+        let instance = self.backend.start(&sanitized)?;
+        let mut slots = self.slots.lock().unwrap();
+        slots.insert(
+            profile.id.clone(),
+            ManagedSlot {
+                instance,
+                raw_toml: profile.raw_toml.clone(),
+                active_sessions: 0,
+                manual_warm: true,
+                idle_since: None,
+                forwards: HashMap::new(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Stop and tear down an `ETNet` instance immediately.
+    pub fn teardown(&self, et_net_id: &str) {
+        self.stop_profile(et_net_id);
     }
 
     /// Ensure an `ETNet` instance is running with a localhost UDP `port_forward` to `et_ip:port`.
@@ -394,9 +866,12 @@ impl EasyTierManager {
     ) -> Result<PortForwardLease> {
         self.reap_expired_at(Instant::now());
         let key = (et_ip.to_string(), remote_port);
+        let mut preserve_manual_warm = false;
+
         {
             let mut slots = self.slots.lock().unwrap();
             if let Some(slot) = slots.get_mut(&profile.id) {
+                preserve_manual_warm = slot.manual_warm;
                 if slot.raw_toml == profile.raw_toml {
                     if let Some(&local_addr) = slot.forwards.get(&key) {
                         slot.active_sessions += 1;
@@ -409,8 +884,40 @@ impl EasyTierManager {
                             was_warm: slot.instance.peer_ready(),
                         });
                     }
+                    // Try hot-adding the UDP forward so a manually warmed mesh keeps its P2P tunnels.
+                    if let Ok(dst_addr) = format!("{et_ip}:{remote_port}").parse::<SocketAddr>() {
+                        if let Ok(local_port) = allocate_ephemeral_udp_port() {
+                            if let Ok(local_bind) =
+                                format!("127.0.0.1:{local_port}").parse::<SocketAddr>()
+                            {
+                                let mut all_forwards: Vec<(SocketAddr, SocketAddr)> = slot
+                                    .forwards
+                                    .iter()
+                                    .filter_map(|((ip, p), bind)| {
+                                        format!("{ip}:{p}")
+                                            .parse::<SocketAddr>()
+                                            .ok()
+                                            .map(|dst| (*bind, dst))
+                                    })
+                                    .collect();
+                                all_forwards.push((local_bind, dst_addr));
+                                if slot.instance.update_udp_forwards(&all_forwards).is_ok() {
+                                    slot.forwards.insert(key, local_bind);
+                                    slot.active_sessions += 1;
+                                    slot.idle_since = None;
+                                    return Ok(PortForwardLease {
+                                        et_net_id: profile.id.clone(),
+                                        local_addr: local_bind,
+                                        remote_et_ip: et_ip.to_string(),
+                                        remote_port,
+                                        was_warm: slot.instance.peer_ready(),
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
-                // Restart instance when the target endpoint or profile TOML changed.
+                // Fall back to restarting when TOML changed or hot forward update is unavailable.
                 slot.instance.stop();
                 slots.remove(&profile.id);
             }
@@ -418,9 +925,12 @@ impl EasyTierManager {
 
         let local_port = allocate_ephemeral_udp_port()?;
         let sanitized = sanitize_easytier_toml(profile, et_ip, remote_port, local_port)?;
+        let local_bind = sanitized
+            .local_bind
+            .ok_or_else(|| anyhow!("missing localhost bind in sanitized EasyTier config"))?;
         let instance = self.backend.start(&sanitized)?;
         let mut forwards = HashMap::new();
-        forwards.insert(key, sanitized.local_bind);
+        forwards.insert(key, local_bind);
 
         let mut slots = self.slots.lock().unwrap();
         slots.insert(
@@ -429,13 +939,14 @@ impl EasyTierManager {
                 instance,
                 raw_toml: profile.raw_toml.clone(),
                 active_sessions: 1,
+                manual_warm: preserve_manual_warm,
                 idle_since: None,
                 forwards,
             },
         );
         Ok(PortForwardLease {
             et_net_id: profile.id.clone(),
-            local_addr: sanitized.local_bind,
+            local_addr: local_bind,
             remote_et_ip: et_ip.to_string(),
             remote_port,
             was_warm: false,
@@ -450,7 +961,7 @@ impl EasyTierManager {
         }
     }
 
-    /// Release an active stream session; keeps the `ETNet` warm for the configured keepalive window.
+    /// Release an active stream session; keeps the `ETNet` warm for keepalive or while manually warmed.
     pub fn release_session(&self, et_net_id: &str) {
         self.release_session_at(et_net_id, Instant::now());
     }
@@ -459,7 +970,7 @@ impl EasyTierManager {
         let mut slots = self.slots.lock().unwrap();
         if let Some(slot) = slots.get_mut(et_net_id) {
             slot.active_sessions = slot.active_sessions.saturating_sub(1);
-            if slot.active_sessions == 0 {
+            if slot.active_sessions == 0 && !slot.manual_warm {
                 slot.idle_since = Some(now);
             }
         }
@@ -476,7 +987,7 @@ impl EasyTierManager {
         let expired: Vec<String> = slots
             .iter()
             .filter_map(|(id, slot)| {
-                if slot.active_sessions == 0 {
+                if slot.active_sessions == 0 && !slot.manual_warm {
                     if let Some(since) = slot.idle_since {
                         if now.saturating_duration_since(since) >= keepalive {
                             return Some(id.clone());
@@ -490,7 +1001,7 @@ impl EasyTierManager {
         for id in expired {
             if let Some(slot) = slots.remove(&id) {
                 slot.instance.stop();
-                tracing::info!(et_net_id = %id, "easytier warm keepalive expired — stopped instance");
+                tracing::info!(et_net_id = %id, "easytier warm keepalive expired");
             }
         }
         count
@@ -512,16 +1023,29 @@ mod tests {
 
     struct MockInstance {
         stopped: Arc<AtomicBool>,
+        allow_hot_update: bool,
+        hot_updates: Arc<AtomicUsize>,
     }
 
     impl RunningInstance for MockInstance {
         fn stop(&self) {
             self.stopped.store(true, Ordering::SeqCst);
         }
+
+        fn update_udp_forwards(&self, _forwards: &[(SocketAddr, SocketAddr)]) -> Result<()> {
+            if self.allow_hot_update {
+                self.hot_updates.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            } else {
+                Err(anyhow!("unsupported"))
+            }
+        }
     }
 
     struct MockBackend {
         starts: AtomicUsize,
+        hot_updates: Arc<AtomicUsize>,
+        allow_hot_update: bool,
         last_toml: Mutex<String>,
         stopped_flags: Mutex<Vec<Arc<AtomicBool>>>,
     }
@@ -530,8 +1054,17 @@ mod tests {
         fn new() -> Self {
             Self {
                 starts: AtomicUsize::new(0),
+                hot_updates: Arc::new(AtomicUsize::new(0)),
+                allow_hot_update: false,
                 last_toml: Mutex::new(String::new()),
                 stopped_flags: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn with_hot_update() -> Self {
+            Self {
+                allow_hot_update: true,
+                ..Self::new()
             }
         }
     }
@@ -542,7 +1075,11 @@ mod tests {
             *self.last_toml.lock().unwrap() = config.sanitized_toml.clone();
             let stopped = Arc::new(AtomicBool::new(false));
             self.stopped_flags.lock().unwrap().push(stopped.clone());
-            Ok(Box::new(MockInstance { stopped }))
+            Ok(Box::new(MockInstance {
+                stopped,
+                allow_hot_update: self.allow_hot_update,
+                hot_updates: self.hot_updates.clone(),
+            }))
         }
     }
 
@@ -582,7 +1119,10 @@ enable_kcp_proxy = true
         assert_eq!(parsed["flags"]["use_smoltcp"].as_bool(), Some(true));
         assert_eq!(parsed["flags"]["accept_dns"].as_bool(), Some(false));
         assert_eq!(parsed["flags"]["disable_upnp"].as_bool(), Some(true));
-        assert!(!parsed["flags"].as_table().unwrap().contains_key("disable_rpc_portal"));
+        assert!(!parsed["flags"]
+            .as_table()
+            .unwrap()
+            .contains_key("disable_rpc_portal"));
         assert_eq!(parsed["flags"]["enable_kcp_proxy"].as_bool(), Some(true));
         let listeners = parsed["listeners"].as_array().unwrap();
         assert_eq!(listeners.len(), 1);
@@ -618,6 +1158,21 @@ network_secret = "secret"
     }
 
     #[test]
+    fn warmup_sanitizer_omits_port_forwards() {
+        let profile = EasyTierNetworkProfile {
+            id: "et-warm".into(),
+            name: "Warm".into(),
+            raw_toml: "[network_identity]\nnetwork_name = \"warm-mesh\"\n".into(),
+        };
+        let out = sanitize_easytier_toml_for_warmup(&profile).unwrap();
+        assert!(out.local_bind.is_none());
+        assert!(out.remote_target.is_none());
+        let parsed: toml::Table = toml::from_str(&out.sanitized_toml).unwrap();
+        assert!(!parsed.contains_key("port_forward"));
+        assert_eq!(parsed["flags"]["no_tun"].as_bool(), Some(true));
+    }
+
+    #[test]
     fn concise_error_deduplicates_nested_messages_and_strips_expected_list() {
         let inner = anyhow!(
             "TOML parse error at line 12: unknown field `foo`, expected one of `a`, `b`, `c`"
@@ -636,7 +1191,7 @@ network_secret = "secret"
 
     #[cfg(feature = "easytier-embed")]
     #[test]
-    fn embedded_easytier_parses_and_starts_sanitized_no_tun_toml() {
+    fn embedded_easytier_warmup_telemetry_and_hot_forward_work() {
         let profile = EasyTierNetworkProfile {
             id: "et-real".into(),
             name: "RealTest".into(),
@@ -655,10 +1210,15 @@ disable_rpc_portal = true
 "#
             .into(),
         };
-        let port = allocate_ephemeral_udp_port().unwrap();
-        let cfg = sanitize_easytier_toml(&profile, "10.126.126.123", 9777, port).unwrap();
+        let cfg = sanitize_easytier_toml_for_warmup(&profile).unwrap();
         let inst = EmbeddedEasyTierBackend.start(&cfg).unwrap();
         assert!(inst.peer_ready());
+        let tel = inst.telemetry().expect("telemetry snapshot present");
+        assert_eq!(tel.local_ipv4.as_deref(), Some("10.126.126.9"));
+        let port = allocate_ephemeral_udp_port().unwrap();
+        let bind: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let dst: SocketAddr = "10.126.126.123:9777".parse().unwrap();
+        inst.update_udp_forwards(&[(bind, dst)]).unwrap();
         inst.stop();
     }
 
@@ -682,13 +1242,11 @@ disable_rpc_portal = true
         mgr.release_session_at("et-1", t0);
         assert!(matches!(mgr.status("et-1"), EasyTierStatus::Warm { .. }));
 
-        // Rapid reconnect reuses the warm instance without restarting.
         let lease2 = mgr.acquire_forward(&profile, "10.126.126.2", 9777).unwrap();
         assert!(lease2.was_warm);
         assert_eq!(lease2.local_addr, lease1.local_addr);
         assert_eq!(backend.starts.load(Ordering::SeqCst), 1);
 
-        // Editing the profile's TOML restarts the instance instead of reusing stale config.
         mgr.release_session_at("et-1", t0);
         let updated = EasyTierNetworkProfile {
             raw_toml: "[network_identity]\nnetwork_name = \"office-v2\"\n".into(),
@@ -703,5 +1261,39 @@ disable_rpc_portal = true
         assert_eq!(mgr.reap_expired_at(t0 + Duration::from_secs(181)), 1);
         assert_eq!(mgr.status("et-1"), EasyTierStatus::Idle);
         assert!(backend.stopped_flags.lock().unwrap()[1].load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn manual_warmup_survives_reap_and_hot_adds_forward_without_restart() {
+        let backend = Arc::new(MockBackend::with_hot_update());
+        let mgr = EasyTierManager::new(backend.clone(), Duration::from_secs(60));
+        let profile = EasyTierNetworkProfile {
+            id: "et-1".into(),
+            name: "OfficeMesh".into(),
+            raw_toml: "[network_identity]\nnetwork_name = \"office\"\n".into(),
+        };
+
+        mgr.warmup(&profile).unwrap();
+        assert_eq!(mgr.status("et-1"), EasyTierStatus::ManualWarm);
+        assert_eq!(backend.starts.load(Ordering::SeqCst), 1);
+
+        // Acquiring a stream forward hot-updates the warmed instance without restarting it.
+        let lease = mgr.acquire_forward(&profile, "10.126.126.2", 9777).unwrap();
+        assert!(lease.was_warm);
+        assert_eq!(backend.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.hot_updates.load(Ordering::SeqCst), 1);
+        assert_eq!(mgr.status("et-1"), EasyTierStatus::Active);
+
+        // Releasing the stream returns to ManualWarm and does not auto-reap.
+        let t0 = Instant::now();
+        mgr.release_session_at("et-1", t0);
+        assert_eq!(mgr.status("et-1"), EasyTierStatus::ManualWarm);
+        assert_eq!(mgr.reap_expired_at(t0 + Duration::from_secs(3600)), 0);
+        assert_eq!(mgr.status("et-1"), EasyTierStatus::ManualWarm);
+
+        // Explicit teardown stops the instance immediately.
+        mgr.teardown("et-1");
+        assert_eq!(mgr.status("et-1"), EasyTierStatus::Idle);
+        assert!(backend.stopped_flags.lock().unwrap()[0].load(Ordering::SeqCst));
     }
 }

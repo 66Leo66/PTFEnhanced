@@ -5345,6 +5345,7 @@ version = "0.48.0"
 dependencies = [
  "anyhow",
  "easytier",
+ "easytier-core",
  "hex",
  "punktfunk-core",
  "rand 0.10.3",

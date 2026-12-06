@@ -266,6 +266,14 @@ pub trait Overlay {
 
     /// Tell the overlay whether the connected host supports live `StreamPolicy` updates.
     fn set_host_supports_stream_policy(&mut self, _supported: bool) {}
+
+    /// Inform the overlay when the presenter window enters or leaves fullscreen.
+    fn set_fullscreen(&mut self, _fullscreen: bool) {}
+
+    /// Top chrome inset in logical points reserved above the video surface (0 in fullscreen).
+    fn video_top_inset_dp(&self) -> f32 {
+        0.0
+    }
 }
 
 /// Live mid-stream commands emitted by custom overlays (e.g. `custom/client-ui` sidebar).
@@ -273,9 +281,12 @@ pub trait Overlay {
 pub enum CustomStreamCommand {
     SetStreamPolicy(punktfunk_core::quic::StreamPolicy),
     SetMouseCapture(bool),
+    SetViewOnly(bool),
     SetClipboard(bool),
     SetMic(bool),
     SetStatsTier(pf_client_core::settings::StatsVerbosity),
+    ToggleFullscreen,
+    SetFullscreen(bool),
     ReleaseMouse,
     Disconnect,
 }
