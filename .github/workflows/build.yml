@@ -95,11 +95,11 @@ jobs:
       - name: Seed shallow windows-rs git cache
         shell: bash
         run: bash scripts/ci/seed-windows-rs-shallow.sh
-      - name: Test punktfunk-core, custom/client-core (easytier-embed), custom/client-ui, custom/client-android/native
+      - name: Test punktfunk-core, custom/client-core (easytier-embed), custom/client-ui, custom/client-android/native, custom/host-updater
         run: |
           cargo test -p punktfunk-core --features quic --lib -- drs master_pair pake registry reject
           cargo test -p pf-custom-client-core --features easytier-embed
-          cargo test -p pf-custom-client-ui -p pf-custom-android-ui
+          cargo test -p pf-custom-client-ui -p pf-custom-android-ui -p pf-host-updater
       - name: Verify pf-vdisplay and pf-driver-proto untouched
         run: |
           if git rev-parse --verify v0.48.0 >/dev/null 2>&1; then
@@ -114,6 +114,7 @@ jobs:
       RUSTFLAGS: "-C target-feature=+crt-static"
       LIBCLANG_PATH: "C:\\Program Files\\LLVM\\bin"
       PTF_CI_FAST_RELEASE: "1"
+      PUNKTFUNK_BUILD_VERSION: ${{ needs.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -135,18 +136,19 @@ jobs:
             choco install nasm -y --no-progress
             "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           }
-      - name: Build PTFEnhanced Windows Host (NVENC + QSV + AMF + MF) & WGC capture worker
+      - name: Build PTFEnhanced Windows Host (NVENC + QSV + AMF + MF), WGC capture worker & overlay updater
         shell: pwsh
         run: |
           cargo build --release -p punktfunk-host --features nvenc,qsv
           cargo build --release -p punktfunk-capture-worker
+          cargo build --release -p pf-host-updater
       - name: Build PTFEnhanced Web Console bundle (optional drop-in update)
         shell: pwsh
         working-directory: web
         run: |
           bun install --frozen-lockfile
           bun run build
-      - name: Package Windows Host & Web Console archives
+      - name: Package Windows Host archives & self-extracting overlay updater
         shell: pwsh
         run: |
           $Ver = "${{ needs.meta.outputs.version }}"
@@ -156,12 +158,21 @@ jobs:
           Copy-Item custom\README.md dist\host-stage\README.md
           Compress-Archive -Path dist\host-stage\* -DestinationPath "dist\ptfenhanced-host-win-x64-$Ver.zip" -Force
           Compress-Archive -Path web\.output\* -DestinationPath "dist\ptfenhanced-web-console-$Ver.zip" -Force
+          & target\release\ptfenhanced-host-updater.exe `
+            --pack `
+            --out "dist\ptfenhanced-host-updater-win-x64-$Ver.exe" `
+            --host target\release\punktfunk-host.exe `
+            --worker target\release\punktfunk-capture-worker.exe `
+            --web web\.output `
+            --pack-version "$Ver"
+          if ($LASTEXITCODE -ne 0) { throw "pack host overlay updater failed ($LASTEXITCODE)" }
           # Drop MSVC PDB symbols before rust-cache saves target/ to keep cache compact.
           Get-ChildItem -Path target -Filter *.pdb -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
         with:
           name: windows-host-release
           path: |
+            dist/ptfenhanced-host-updater-win-x64-*.exe
             dist/ptfenhanced-host-win-x64-*.zip
             dist/ptfenhanced-web-console-*.zip
 
@@ -305,10 +316,11 @@ jobs:
             "Customized Punktfunk fork (v0.48.0 baseline) with zero-web-panel Master Password pairing (SPAKE2 + Argon2id), multi-address sequential failover, strict \`no-tun\` embedded EasyTier, GPU pre-encode DRS (with untouched official \`pf-vdisplay\`), portable Windows client (zero WinUI 3), and thin \`arm64-v8a\` Android APK." \
             "" \
             "### Included Assets" \
-            "- **\`ptfenhanced-host-win-x64-${VER}.zip\`** — Modified Windows 11 22H2+ Host (\`punktfunk-host.exe\` with NVENC/QSV/AMF/MF + \`punktfunk-capture-worker.exe\`). Drop-in replacement over official \`C:\\Program Files\\Punktfunk\` keeping your official signed \`pf-vdisplay\` driver and \`%ProgramData%\\punktfunk\` state intact (see bundled \`README.md\`)." \
-            "- **\`ptfenhanced-web-console-${VER}.zip\`** — Optional updated Web Console (\`.output\`) adding the Master Password card under Devices." \
+            "- **\`ptfenhanced-host-updater-win-x64-${VER}.exe\`** — Lightweight one-click Windows Host & Web Console overlay updater. Automatically detects your existing official Punktfunk install, gracefully stops \`PunktfunkHost\` service and \`punktfunk-tray.exe\`, replaces \`punktfunk-host.exe\`, \`punktfunk-capture-worker.exe\`, and \`web\\.output\` (with automatic rollback on error), and restarts service & tray while keeping signed drivers and \`%ProgramData%\\punktfunk\` intact." \
+            "- **\`ptfenhanced-host-win-x64-${VER}.zip\`** — Raw Windows 11 22H2+ Host binaries (\`punktfunk-host.exe\` with NVENC/QSV/AMF/MF + \`punktfunk-capture-worker.exe\`) for manual drop-in replacement." \
+            "- **\`ptfenhanced-web-console-${VER}.zip\`** — Raw updated Web Console bundle (\`.output\`, EN + Simplified Chinese) for manual replacement." \
             "- **\`ptfenhanced-win-portable-${VER}-x64.zip\`** — Single portable Windows 10/11 client (\`ptfenhanced-client.exe\` + \`portable.marker\`, SDL3 + Vulkan + \`egui\` + strict \`no-tun\` EasyTier, zero WinUI 3 / MSIX / WebView2)." \
-            "- **\`ptfenhanced-android-arm64-v8a-${VER}.apk\`** — Sideloadable Android 10+ (\`arm64-v8a\`) client with zero-copy decode, transparent \`egui\` AssistiveTouch sidebar, strict \`no-tun\` EasyTier, and foreground \`KeyCaptureService\`." \
+            "- **\`ptfenhanced-android-arm64-v8a-${VER}.apk\`** — Sideloadable Android 10+ (\`arm64-v8a\`) client with zero-copy decode, transparent \`egui\` AssistiveTouch sidebar, strict \`no-tun\` EasyTier, in-app updates, and foreground \`KeyCaptureService\`." \
             "- **\`SHA256SUMS.txt\`** — SHA-256 checksums for all release artifacts." \
             > release-notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then

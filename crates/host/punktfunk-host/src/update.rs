@@ -14,6 +14,7 @@
 //! 409s apply.
 
 pub(crate) mod detect;
+pub(crate) mod github;
 pub(crate) mod jobs;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -219,6 +220,8 @@ pub(crate) fn offers_update(
 ) -> bool {
     if kind == detect::InstallKind::SteamosSource {
         source_newer(source_behind)
+    } else if github::is_ptf_version(&manifest.version) || github::is_ptf_version(current) {
+        github::ptf_version_is_newer(&manifest.version, current)
     } else {
         detect::is_newer(
             &manifest.version,
@@ -240,11 +243,9 @@ pub(crate) fn download_url(kind: detect::InstallKind, manifest: &Manifest) -> Op
 
 /// Blocking feed fetch; call from a blocking thread.
 fn fetch_manifest_blocking(channel: &str) -> Result<Manifest, FeedError> {
-    pf_update_check::feed::fetch_manifest_blocking(
-        &pf_update_check::feed::feed_base(),
+    github::fetch_latest_manifest_blocking(
         channel,
-        &pf_update_check::pinned_keys(),
-        &format!("punktfunk-host/{} (update-check)", crate::version::get()),
+        &format!("ptfenhanced-host/{} (update-check)", crate::version::get()),
     )
 }
 
@@ -260,8 +261,8 @@ pub(crate) fn refresh_blocking() -> Result<Checked, FeedError> {
     let behind: Option<u64> = None;
     let result = fetch_manifest_blocking(channel.as_str()).and_then(|m| {
         let path = state_path();
-        floor::check(&path, channel.as_str(), m.serial).map_err(FeedError::Failed)?;
-        if let Err(e) = floor::raise(&path, channel.as_str(), m.serial, write_floor) {
+        floor::check(&path, "ptfenhanced", m.serial).map_err(FeedError::Failed)?;
+        if let Err(e) = floor::raise(&path, "ptfenhanced", m.serial, write_floor) {
             tracing::warn!(path = %path.display(), error = %e, "update serial floor not raised");
         }
         Ok(m)

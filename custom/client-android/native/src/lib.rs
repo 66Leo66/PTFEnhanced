@@ -14,7 +14,7 @@ use pf_custom_client_core::{
     MouseMode, PortForwardLease, ResolutionPref, StatsHudMode, StreamPrefs,
 };
 use pf_custom_client_ui::{
-    apply_mobile_metrics, apply_ptfenhanced_theme, fonts, render_ui, AppUiState,
+    apply_mobile_metrics, apply_ptfenhanced_theme, fonts, render_ui, AppUiState, AppUpdatePhase,
     ConnectingModalState, DockEdge, PairingMethod, PairingModalState, PlatformKind, SafeInsets,
     SpecialKeyCombo, StreamConnectStage, StreamHudTelemetry, UiAction,
 };
@@ -64,6 +64,11 @@ pub enum AndroidUiBridgeAction {
         wire_mtu_cap: u16,
     },
     PickTomlFile,
+    CheckAppUpdate,
+    InstallAppUpdate,
+    OpenUrl {
+        url: String,
+    },
     OpenAppInfo,
     OpenAccessibilitySettings,
     ToggleSoftKeyboard,
@@ -233,6 +238,33 @@ impl AndroidCustomRuntime {
         self.ui_state
             .overlay
             .set_connecting_stage(StreamConnectStage::from_code(stage_code));
+    }
+
+    pub fn set_app_version(&mut self, version: &str) {
+        self.ui_state.app_update.current_version = version.trim().to_string();
+    }
+
+    pub fn set_app_update_state(
+        &mut self,
+        phase_code: u8,
+        latest_version: &str,
+        notes_url: &str,
+        download_pct: u8,
+        detail: &str,
+    ) {
+        let upd = &mut self.ui_state.app_update;
+        upd.phase = AppUpdatePhase::from_code(phase_code);
+        let lv = latest_version.trim();
+        if !lv.is_empty() {
+            upd.latest_version = Some(lv.to_string());
+        }
+        let nu = notes_url.trim();
+        if !nu.is_empty() {
+            upd.notes_url = Some(nu.to_string());
+        }
+        upd.download_pct = download_pct.min(100);
+        let dt = detail.trim();
+        upd.detail = (!dt.is_empty()).then(|| dt.to_string());
     }
 
     /// True if a touch or physical mouse event at `(x_dp, y_dp)` should be handled by `egui`
@@ -986,6 +1018,17 @@ impl AndroidCustomRuntime {
                         .ok();
                 }
                 UiAction::PickTomlFile => bridge_actions.push(AndroidUiBridgeAction::PickTomlFile),
+                UiAction::CheckAppUpdate => {
+                    self.ui_state.app_update.phase = AppUpdatePhase::Checking;
+                    self.ui_state.app_update.detail = None;
+                    bridge_actions.push(AndroidUiBridgeAction::CheckAppUpdate);
+                }
+                UiAction::InstallAppUpdate => {
+                    bridge_actions.push(AndroidUiBridgeAction::InstallAppUpdate);
+                }
+                UiAction::OpenAppReleaseNotes(url) => {
+                    bridge_actions.push(AndroidUiBridgeAction::OpenUrl { url });
+                }
                 UiAction::OpenAndroidAppInfo => {
                     bridge_actions.push(AndroidUiBridgeAction::OpenAppInfo)
                 }
@@ -1403,6 +1446,50 @@ mod jni_exports {
         active: jboolean,
     ) {
         with_runtime(|rt| rt.set_accessibility_active(active));
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeSetAppVersion<
+        'local,
+    >(
+        mut env: EnvUnowned<'local>,
+        _this: JObject<'local>,
+        version: JString<'local>,
+    ) {
+        let _ = env.with_env(|env| -> jni::errors::Result<()> {
+            let v = version.try_to_string(env).unwrap_or_default();
+            with_runtime(|rt| rt.set_app_version(&v));
+            Ok(())
+        });
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeSetUpdateState<
+        'local,
+    >(
+        mut env: EnvUnowned<'local>,
+        _this: JObject<'local>,
+        phase_code: jint,
+        latest_version: JString<'local>,
+        notes_url: JString<'local>,
+        download_pct: jint,
+        detail: JString<'local>,
+    ) {
+        let _ = env.with_env(|env| -> jni::errors::Result<()> {
+            let latest = latest_version.try_to_string(env).unwrap_or_default();
+            let notes = notes_url.try_to_string(env).unwrap_or_default();
+            let det = detail.try_to_string(env).unwrap_or_default();
+            with_runtime(|rt| {
+                rt.set_app_update_state(
+                    phase_code.clamp(0, 255) as u8,
+                    &latest,
+                    &notes,
+                    download_pct.clamp(0, 100) as u8,
+                    &det,
+                );
+            });
+            Ok(())
+        });
     }
 
     #[unsafe(no_mangle)]

@@ -69,6 +69,9 @@ export function useUpdate() {
 		check.mutate(undefined, {
 			onSuccess: (fresh) => {
 				qc.setQueryData(getGetUpdateStatusQueryKey(), fresh);
+				if (!fresh.available && !fresh.last_error && fresh.manifest) {
+					toast.success(m.update_up_to_date());
+				}
 			},
 			// The host throttles repeat checks (429); say the check was skipped and why, or the
 			// click looks dead.

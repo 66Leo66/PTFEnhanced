@@ -5534,6 +5534,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "pf-host-updater"
+version = "0.48.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "windows-sys 0.61.2",
+ "winresource",
+]
+
+[[package]]
 name = "pf-inject"
 version = "0.48.0"
 dependencies = [

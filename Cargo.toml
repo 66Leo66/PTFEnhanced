@@ -79,6 +79,7 @@ members = [
     "custom/client-ui",
     "custom/client-win",
     "custom/client-android/native",
+    "custom/host-updater",
 ]
 # Standalone PoC (built on its own; pulls usbip/tokio/libusb we don't want in the workspace).
 # The vendored `ndk` is a [patch.crates-io] source, not a member: it only compiles for the

@@ -12,8 +12,9 @@ pub mod widgets;
 pub use i18n::Lang;
 pub use overlay::{DockEdge, StreamHudTelemetry, StreamOverlayState, DESKTOP_TOP_BAR_HEIGHT};
 pub use state::{
-    ActiveTab, AppUiState, ConnectingModalState, PairingMethod, PairingModalState, PlatformKind,
-    SafeInsets, SettingsFormDraft, SpecialKeyCombo, StreamConnectStage, UiAction,
+    ActiveTab, AppUiState, AppUpdatePhase, AppUpdateState, ConnectingModalState, PairingMethod,
+    PairingModalState, PlatformKind, SafeInsets, SettingsFormDraft, SpecialKeyCombo,
+    StreamConnectStage, UiAction,
 };
 pub use theme::{apply_mobile_metrics, apply_ptfenhanced_theme};
 
@@ -411,7 +412,20 @@ mod tests {
         check_no_overflow(&ctx, &mut state, "easytier_tab_with_telemetry_and_error");
 
         state.active_tab = ActiveTab::Settings;
-        check_no_overflow(&ctx, &mut state, "settings_tab");
+        state.app_update = AppUpdateState {
+            current_version: "0.48.0-ptfenhanced.4".into(),
+            phase: AppUpdatePhase::Available,
+            latest_version: Some("0.48.0-ptfenhanced.5".into()),
+            notes_url: Some("https://github.com/66Leo66/PTFEnhanced/releases/latest".into()),
+            download_pct: 42,
+            detail: None,
+        };
+        check_no_overflow(&ctx, &mut state, "settings_tab_update_available");
+        state.app_update.phase = AppUpdatePhase::Downloading;
+        check_no_overflow(&ctx, &mut state, "settings_tab_update_downloading");
+        state.app_update.phase = AppUpdatePhase::Error;
+        state.app_update.detail = Some("Network unreachable while contacting api.github.com".into());
+        check_no_overflow(&ctx, &mut state, "settings_tab_update_error");
 
         state.active_tab = ActiveTab::Hosts;
         state.safe_insets.bottom = 310.0;

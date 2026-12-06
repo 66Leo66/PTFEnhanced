@@ -683,6 +683,9 @@ impl PtfEnhancedOverlay {
                         .push_back(CustomStreamCommand::Disconnect);
                 }
                 UiAction::SidebarToggled(_)
+                | UiAction::CheckAppUpdate
+                | UiAction::InstallAppUpdate
+                | UiAction::OpenAppReleaseNotes(_)
                 | UiAction::OpenAndroidAppInfo
                 | UiAction::OpenAndroidAccessibilitySettings
                 | UiAction::ToggleSoftKeyboard

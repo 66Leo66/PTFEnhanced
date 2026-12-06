@@ -287,8 +287,11 @@ pub enum UiAction {
     TeardownEasyTier(String),
     PickTomlFile,
 
-    // Settings & Android onboarding
+    // Settings, app updates & Android onboarding
     SaveSettings(AppSettings),
+    CheckAppUpdate,
+    InstallAppUpdate,
+    OpenAppReleaseNotes(String),
     OpenAndroidAppInfo,
     OpenAndroidAccessibilitySettings,
 
@@ -306,6 +309,48 @@ pub enum UiAction {
     SendSpecialKey(SpecialKeyCombo),
     ReleaseMouse,
     DisconnectStream,
+}
+
+/// Lifecycle phase of the in-app GitHub Releases updater (Android Settings).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AppUpdatePhase {
+    #[default]
+    Idle = 0,
+    Checking = 1,
+    UpToDate = 2,
+    Available = 3,
+    Downloading = 4,
+    Verifying = 5,
+    ReadyToInstall = 6,
+    PermissionNeeded = 7,
+    Error = 8,
+}
+
+impl AppUpdatePhase {
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Checking,
+            2 => Self::UpToDate,
+            3 => Self::Available,
+            4 => Self::Downloading,
+            5 => Self::Verifying,
+            6 => Self::ReadyToInstall,
+            7 => Self::PermissionNeeded,
+            8 => Self::Error,
+            _ => Self::Idle,
+        }
+    }
+}
+
+/// Live in-app update status rendered in the Settings tab.
+#[derive(Clone, Debug, Default)]
+pub struct AppUpdateState {
+    pub current_version: String,
+    pub phase: AppUpdatePhase,
+    pub latest_version: Option<String>,
+    pub notes_url: Option<String>,
+    pub download_pct: u8,
+    pub detail: Option<String>,
 }
 
 /// Complete mutable UI state shared across Windows portable and Android clients.
@@ -335,6 +380,9 @@ pub struct AppUiState {
 
     // Settings draft
     pub settings_draft: Option<SettingsFormDraft>,
+
+    // In-app update check / APK download state (Android Settings)
+    pub app_update: AppUpdateState,
 
     // Android hardware keyboard AccessibilityService live status
     pub android_accessibility_active: bool,
@@ -368,6 +416,7 @@ impl AppUiState {
             et_name_draft: String::new(),
             et_toml_draft: String::new(),
             settings_draft: None,
+            app_update: AppUpdateState::default(),
             android_accessibility_active: false,
             safe_insets: SafeInsets::default(),
             overlay: StreamOverlayState::default(),

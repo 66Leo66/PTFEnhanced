@@ -28,6 +28,14 @@ object CustomUiBridge {
     external fun nativeKeyEvent(keyCode: Int, pressed: Boolean)
     external fun nativeImportToml(stem: String, content: String)
     external fun nativeSetAccessibilityActive(active: Boolean)
+    external fun nativeSetAppVersion(version: String)
+    external fun nativeSetUpdateState(
+        phaseCode: Int,
+        latestVersion: String,
+        notesUrl: String,
+        downloadPct: Int,
+        detail: String
+    )
     external fun nativeToggleSidebar(): Boolean
     external fun nativeSetInStream(inStream: Boolean, hostName: String, routeLabel: String)
     external fun nativeStreamEnded(errorMsg: String)

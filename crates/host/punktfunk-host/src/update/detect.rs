@@ -27,6 +27,9 @@ fn classify(p: &pf_update_check::detect::Probe) -> (InstallKind, Channel) {
 
 /// One copy-pastable update command for this install kind. No placeholders.
 pub(crate) fn channel_hint(kind: InstallKind) -> String {
+    if kind == InstallKind::WindowsInstaller {
+        return crate::update::github::RELEASES_PAGE_URL.into();
+    }
     // Omarchy: same pacman delivery, different command. `omarchy update` snapshots
     // first. Lives here, not in `pf-update-check` — client-on-Omarchy is out of scope.
     #[cfg(target_os = "linux")]

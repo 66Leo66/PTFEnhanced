@@ -2576,6 +2576,11 @@ fn render_settings(
         });
     });
 
+    if state.platform == PlatformKind::Android {
+        ui.add_space(12.0);
+        render_android_update_card(ui, lang, &state.app_update, actions);
+    }
+
     ui.add_space(12.0);
     card_frame().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
@@ -2862,6 +2867,243 @@ fn render_settings(
             });
         });
     }
+}
+
+fn render_android_update_card(
+    ui: &mut Ui,
+    lang: Lang,
+    upd: &crate::state::AppUpdateState,
+    actions: &mut Vec<UiAction>,
+) {
+    use crate::state::AppUpdatePhase;
+
+    card_frame().show(ui, |ui| {
+        let w = ui.available_width();
+        ui.set_width(w);
+        ui.set_max_width(w);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(tr(lang, "⬆  App Updates", "⬆  应用更新"))
+                    .size(15.0)
+                    .strong(),
+            );
+            if !upd.current_version.is_empty() {
+                mono_pill(ui, "v", &upd.current_version);
+            }
+        });
+        ui.add_space(6.0);
+
+        match upd.phase {
+            AppUpdatePhase::Idle => {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(tr(
+                            lang,
+                            "Check GitHub Releases for newer PTFEnhanced Android APK builds.",
+                            "检查 GitHub Releases 获取最新的 PTFEnhanced Android 安装包。",
+                        ))
+                        .size(12.5)
+                        .color(theme::TEXT_MUTED),
+                    )
+                    .wrap(),
+                );
+            }
+            AppUpdatePhase::Checking => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(tr(
+                        lang,
+                        "Checking GitHub Releases...",
+                        "正在检查 GitHub Releases...",
+                    ));
+                });
+            }
+            AppUpdatePhase::UpToDate => {
+                status_badge(
+                    ui,
+                    "✓",
+                    tr(lang, "Up to date", "已是最新版本"),
+                    theme::SUCCESS_BG,
+                    theme::SUCCESS_FG,
+                );
+                if let Some(latest) = upd.latest_version.as_deref() {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(match lang {
+                                Lang::En => format!("Latest release: v{latest}"),
+                                Lang::ZhCn => format!("最新发行版：v{latest}"),
+                            })
+                            .size(12.5)
+                            .color(theme::TEXT_MUTED),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+            AppUpdatePhase::Available => {
+                let latest = upd.latest_version.as_deref().unwrap_or("");
+                status_badge(
+                    ui,
+                    "⬆",
+                    &match lang {
+                        Lang::En => format!("Update available: v{latest}"),
+                        Lang::ZhCn => format!("发现新版本：v{latest}"),
+                    },
+                    theme::PRIMARY_CONTAINER,
+                    theme::ON_PRIMARY_CONTAINER,
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(tr(
+                            lang,
+                            "Tap below to download the APK, verify its SHA-256 checksum, and launch the Android installer.",
+                            "点击下方按钮即可下载 APK、校验 SHA-256 完整性并拉起系统安装器。",
+                        ))
+                        .size(12.5)
+                        .color(theme::TEXT_MUTED),
+                    )
+                    .wrap(),
+                );
+            }
+            AppUpdatePhase::Downloading => {
+                let pct = upd.download_pct.min(100);
+                ui.label(match lang {
+                    Lang::En => format!("Downloading APK... {pct}%"),
+                    Lang::ZhCn => format!("正在下载安装包... {pct}%"),
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    egui::ProgressBar::new(f32::from(pct) / 100.0)
+                        .desired_width(ui.available_width())
+                        .show_percentage(),
+                );
+            }
+            AppUpdatePhase::Verifying => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(tr(
+                        lang,
+                        "Verifying SHA-256 checksum...",
+                        "正在校验 SHA-256 完整性...",
+                    ));
+                });
+            }
+            AppUpdatePhase::ReadyToInstall => {
+                status_badge(
+                    ui,
+                    "✓",
+                    tr(lang, "Installer launched", "已拉起系统安装器"),
+                    theme::SUCCESS_BG,
+                    theme::SUCCESS_FG,
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(tr(
+                            lang,
+                            "Follow Android's install prompt to finish updating. You can tap Install again if you dismissed it.",
+                            "请按系统安装提示完成更新；如误关闭提示，可再次点击下方安装按钮。",
+                        ))
+                        .size(12.5)
+                        .color(theme::TEXT_MUTED),
+                    )
+                    .wrap(),
+                );
+            }
+            AppUpdatePhase::PermissionNeeded => {
+                status_badge(
+                    ui,
+                    "⚠",
+                    tr(lang, "Install permission required", "需要允许安装未知应用"),
+                    theme::WARNING_BG,
+                    theme::WARNING_FG,
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(tr(
+                            lang,
+                            "Enable 'Allow from this source' in Android Settings, then return and tap Download & Install.",
+                            "请在系统设置中开启「允许来自此来源的应用」，返回后再点击一键下载并安装。",
+                        ))
+                        .size(12.5)
+                        .color(theme::TEXT_MUTED),
+                    )
+                    .wrap(),
+                );
+            }
+            AppUpdatePhase::Error => {
+                let msg = upd.detail.as_deref().unwrap_or(tr(
+                    lang,
+                    "Update check or download failed.",
+                    "检查更新或下载失败。",
+                ));
+                error_box(
+                    ui,
+                    lang,
+                    "android_update_err",
+                    tr(lang, "Update Error", "更新失败"),
+                    msg,
+                    90.0,
+                    false,
+                );
+            }
+        }
+
+        ui.add_space(8.0);
+        let busy = matches!(
+            upd.phase,
+            AppUpdatePhase::Checking | AppUpdatePhase::Downloading | AppUpdatePhase::Verifying
+        );
+        ui.horizontal_wrapped(|ui| {
+            if matches!(
+                upd.phase,
+                AppUpdatePhase::Available
+                    | AppUpdatePhase::ReadyToInstall
+                    | AppUpdatePhase::PermissionNeeded
+            ) {
+                let label = if upd.phase == AppUpdatePhase::ReadyToInstall {
+                    tr(lang, "Install APK", "重新安装 APK")
+                } else {
+                    tr(lang, "Download & Install", "一键下载并安装")
+                };
+                if icon_text_button(ui, "⬇", label, ButtonTone::Primary).clicked() {
+                    actions.push(UiAction::InstallAppUpdate);
+                }
+            }
+
+            if !busy
+                && icon_text_button(
+                    ui,
+                    "↻",
+                    tr(lang, "Check for Updates", "检查更新"),
+                    if upd.phase == AppUpdatePhase::Available {
+                        ButtonTone::Secondary
+                    } else {
+                        ButtonTone::Primary
+                    },
+                )
+                .clicked()
+            {
+                actions.push(UiAction::CheckAppUpdate);
+            }
+
+            if let Some(url) = upd.notes_url.as_deref().filter(|u| !u.is_empty())
+                && icon_text_button(
+                    ui,
+                    "↗",
+                    tr(lang, "Release Notes", "更新日志"),
+                    ButtonTone::Secondary,
+                )
+                .clicked()
+            {
+                actions.push(UiAction::OpenAppReleaseNotes(url.to_string()));
+            }
+        });
+    });
 }
 
 fn now_unix_secs() -> i64 {

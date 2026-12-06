@@ -53,8 +53,8 @@ pub(super) fn run_apply(
     pf_paths::create_private_dir(&dir)
         .map_err(|e| ("downloading", format!("create staging dir: {e}")))?;
 
-    let final_path = dir.join(format!("punktfunk-host-setup-{target_version}.exe"));
-    let part_path = dir.join(format!("punktfunk-host-setup-{target_version}.exe.part"));
+    let final_path = dir.join(format!("ptfenhanced-host-updater-{target_version}.exe"));
+    let part_path = dir.join(format!("ptfenhanced-host-updater-{target_version}.exe.part"));
 
     download(&asset.url, &part_path, progress).map_err(|e| ("downloading", e))?;
 
@@ -63,17 +63,24 @@ pub(super) fn run_apply(
         quarantine(&part_path);
         ("verifying", e)
     })?;
-    verify_authenticode(
-        &part_path,
-        &asset.authenticode_sha256,
-        Some(&asset.authenticode_subject)
-            .filter(|s| !s.is_empty())
-            .map(String::as_str),
-    )
-    .map_err(|e| {
-        quarantine(&part_path);
-        ("verifying", e)
-    })?;
+    if !asset.authenticode_sha256.is_empty() || !asset.authenticode_subject.is_empty() {
+        verify_authenticode(
+            &part_path,
+            &asset.authenticode_sha256,
+            Some(&asset.authenticode_subject)
+                .filter(|s| !s.is_empty())
+                .map(String::as_str),
+        )
+        .map_err(|e| {
+            quarantine(&part_path);
+            ("verifying", e)
+        })?;
+    } else {
+        tracing::info!(
+            target = target_version,
+            "update: verified SHA-256 against GitHub release checksums"
+        );
+    }
     std::fs::rename(&part_path, &final_path)
         .map_err(|e| ("verifying", format!("stage rename: {e}")))?;
     prune_installers(&dir, &final_path);
@@ -108,14 +115,20 @@ pub(super) fn run_apply(
         ("applying", format!("staging dir {}: {e:#}", dir.display()))
     })?;
 
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from));
     let spawned = {
         use std::os::windows::process::CommandExt as _;
-        std::process::Command::new(&final_path)
-            .args(SILENT_ARGS)
+        let mut cmd = std::process::Command::new(&final_path);
+        cmd.args(SILENT_ARGS)
             .arg(format!("/LOG={}", log.display()))
             .current_dir(&dir)
-            .creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW)
-            .spawn()
+            .creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW);
+        if let Some(inst) = install_dir {
+            cmd.arg("--install-dir").arg(inst);
+        }
+        cmd.spawn()
     };
     match spawned {
         Ok(mut child) => {
@@ -161,9 +174,9 @@ fn download(url: &str, part: &Path, progress: &dyn Fn(u64, Option<u64>)) -> Resu
     // multi-MB download.
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(std::time::Duration::from_secs(15)))
-        .max_redirects(3)
+        .max_redirects(5)
         .user_agent(format!(
-            "punktfunk-host/{} (update-apply)",
+            "ptfenhanced-host/{} (update-apply)",
             crate::version::get()
         ))
         .build()
@@ -463,7 +476,10 @@ fn prune_installers(dir: &Path, keep_newest: &Path) {
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.starts_with("punktfunk-host-setup-"))
+                .map(|n| {
+                    n.starts_with("ptfenhanced-host-updater-")
+                        || n.starts_with("punktfunk-host-setup-")
+                })
                 .unwrap_or(false)
         })
         .map(|p| {

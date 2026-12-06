@@ -2,6 +2,7 @@ package io.unom.punktfunk.custom
 
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.hardware.display.DisplayManager
@@ -28,6 +29,7 @@ import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -35,6 +37,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import io.unom.punktfunk.kit.NativeBridge
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -189,6 +192,18 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
     }
 
+    private lateinit var appUpdater: AndroidAppUpdater
+
+    private val unknownSourcesLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.canRequestPackageInstalls()
+        ) {
+            startAppUpdateDownloadAndInstall()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -203,6 +218,16 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             resolveDefaultDeviceName(),
             Locale.getDefault().toLanguageTag()
         )
+        val appVer = installedVersionName()
+        CustomUiBridge.nativeSetAppVersion(appVer)
+        appUpdater = AndroidAppUpdater(this, appVer) { phase, latest, notesUrl, pct, detail ->
+            CustomUiBridge.nativeSetUpdateState(phase, latest, notesUrl, pct, detail)
+            mainHandler.post {
+                if (::overlayView.isInitialized) {
+                    overlayView.requestRedraw()
+                }
+            }
+        }
 
         rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0F1115"))
@@ -297,6 +322,9 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         teardownStream(deliberate = false, errorMsg = "")
+        if (::appUpdater.isInitialized) {
+            appUpdater.shutdown()
+        }
         streamExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -1001,6 +1029,16 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             when (obj.optString("type")) {
                 "launch_stream" -> launchNativeStream(obj)
                 "pick_toml_file" -> tomlPicker.launch(arrayOf("*/*"))
+                "check_app_update" -> appUpdater.checkForUpdate()
+                "install_app_update" -> startAppUpdateDownloadAndInstall()
+                "open_url" -> {
+                    val url = obj.optString("url", "").trim()
+                    if (url.startsWith("https://")) {
+                        runCatching {
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        }
+                    }
+                }
                 "open_app_info" -> {
                     val intent = Intent(
                         Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -1090,5 +1128,46 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
         CustomUiBridge.nativeImportToml(stem, content)
         overlayView.requestRedraw()
+    }
+
+    private fun installedVersionName(): String {
+        return runCatching {
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+            info.versionName.orEmpty()
+        }.getOrDefault("")
+    }
+
+    private fun startAppUpdateDownloadAndInstall() {
+        appUpdater.downloadAndInstall(
+            requestUnknownSourcesPermission = {
+                mainHandler.post {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:$packageName")
+                        )
+                        unknownSourcesLauncher.launch(intent)
+                    }
+                }
+            },
+            launchInstaller = { apkFile ->
+                mainHandler.post { installApkFile(apkFile) }
+            }
+        )
+    }
+
+    private fun installApkFile(apkFile: File) {
+        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(intent)
     }
 }
