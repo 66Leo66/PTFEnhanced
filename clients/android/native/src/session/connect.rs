@@ -1202,7 +1202,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSetStreamPo
     bandwidth_mode: jint,
     target_kbps: jint,
 ) -> jboolean {
-    jni_guard("nativeSetStreamPolicy", false, || {
+    jni_guard(false, || {
         let policy = punktfunk_core::quic::StreamPolicy {
             max_fps: max_fps.max(0) as u32,
             scale_pct: scale_pct.clamp(0, 100) as u8,
@@ -1210,8 +1210,8 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSetStreamPo
             target_kbps: target_kbps.max(0) as u32,
         };
         SESSIONS
-            .with(handle, |s| s.client.set_stream_policy(policy).is_ok())
-            .unwrap_or(false)
+            .get(handle)
+            .is_some_and(|h| h.client.set_stream_policy(policy).is_ok())
     })
 }
 

@@ -546,7 +546,7 @@ mod jni_exports {
             let actions = with_runtime(|rt| rt.render_frame(w, h, density, &mut buf))
                 .unwrap_or_default();
             let signed: Vec<i8> = buf.into_iter().map(|b| b as i8).collect();
-            let _ = env.set_byte_array_region(&rgba_out, 0, &signed);
+            let _ = rgba_out.set_region(env, 0, &signed);
             let json = serde_json::to_string(&actions).unwrap_or_else(|_| "[]".into());
             env.new_string(json)
         })
