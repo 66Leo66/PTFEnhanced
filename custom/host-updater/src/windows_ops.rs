@@ -61,7 +61,8 @@ pub fn is_elevated() -> bool {
 
 /// True when running in Session 0 (typically LocalSystem spawned by `PunktfunkHost`).
 pub fn is_session_zero() -> bool {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, ProcessIdToSessionId};
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     let mut session_id = 0u32;
     // SAFETY: `session_id` is a valid out-pointer; `GetCurrentProcessId` always succeeds.
     let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id) };
