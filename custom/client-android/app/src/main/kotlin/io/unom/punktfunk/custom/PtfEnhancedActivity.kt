@@ -1,37 +1,40 @@
 package io.unom.punktfunk.custom
 
-import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.PixelFormat
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.KeyEvent
-import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
-import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONArray
-import java.nio.ByteBuffer
 
 /**
  * Thin Android Activity hosting:
  * 1. Native zero-copy `SurfaceView` driven by `AMediaCodec` + `AAudio` (upstream `clients/android/native`).
- * 2. Transparent `EguiOverlayView` running shared Rust `custom/client-ui` (0% GPU cost when idle).
- * 3. Native `ACTION_OPEN_DOCUMENT` `.toml` picker for EasyTier `no-tun` profiles.
- * 4. `InputMethodManager` soft keyboard bridge + Android 13+ sideload `AccessibilityService` onboarding.
+ * 2. Hardware-accelerated OpenGL ES 3.0 `EguiGlView` running shared Rust `custom/client-ui`
+ *    (0% GPU cost when idle, full 60-120 FPS during UI interaction).
+ * 3. Adaptive orientation: portrait on phones in launcher, free sensor on tablets in launcher,
+ *    and sensor-landscape on both phones and tablets while streaming.
+ * 4. Native `ACTION_OPEN_DOCUMENT` `.toml` picker + IME bridge + Android 13+ AccessibilityService.
  */
 class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
 
+    private lateinit var rootLayout: FrameLayout
     private lateinit var videoSurface: SurfaceView
-    private lateinit var overlayView: EguiOverlayView
+    private lateinit var overlayView: EguiGlView
     @Volatile
     private var streamingForeground = false
 
@@ -46,45 +49,82 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.TRANSPARENT
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = Color.TRANSPARENT
+
         CustomUiBridge.nativeInit(filesDir.absolutePath)
 
-        val root = FrameLayout(this)
+        rootLayout = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0F1115"))
+        }
         videoSurface = SurfaceView(this).apply {
             holder.addCallback(this@PtfEnhancedActivity)
+            visibility = View.GONE
         }
-        overlayView = EguiOverlayView(this) { actionsJson ->
+        overlayView = EguiGlView(this) { actionsJson ->
             handleUiActions(actionsJson)
         }
 
-        root.addView(
+        rootLayout.addView(
             videoSurface,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
-        root.addView(
+        rootLayout.addView(
             overlayView,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
-        setContentView(root)
+        setContentView(rootLayout)
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { _, windowInsets ->
+            val mask = WindowInsetsCompat.Type.systemBars() or
+                WindowInsetsCompat.Type.displayCutout() or
+                WindowInsetsCompat.Type.ime()
+            val insets = windowInsets.getInsets(mask)
+            val density = resources.displayMetrics.density.coerceAtLeast(1f)
+            CustomUiBridge.nativeSetSafeInsets(
+                insets.top / density,
+                insets.bottom / density,
+                insets.left / density,
+                insets.right / density
+            )
+            overlayView.requestRedraw()
+            windowInsets
+        }
+
+        applyOrientationAndSystemBars()
     }
 
     override fun onResume() {
         super.onResume()
+        overlayView.onResume()
         CustomUiBridge.nativeSetAccessibilityActive(KeyCaptureService.isConnected())
         KeyCaptureService.onStreamKeyEvent = { ev -> forwardHardwareKey(ev) }
         KeyCaptureService.setStreamingFocus(streamingForeground)
+        applyOrientationAndSystemBars()
         overlayView.requestRedraw()
     }
 
     override fun onPause() {
         KeyCaptureService.setStreamingFocus(false)
         KeyCaptureService.onStreamKeyEvent = null
+        overlayView.onPause()
         super.onPause()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyOrientationAndSystemBars()
+        ViewCompat.requestApplyInsets(rootLayout)
+        overlayView.requestRedraw()
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
@@ -94,8 +134,49 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        streamingForeground = false
-        KeyCaptureService.setStreamingFocus(false)
+        if (streamingForeground) {
+            setStreamingMode(false)
+        }
+    }
+
+    private fun isTablet(): Boolean = resources.configuration.smallestScreenWidthDp >= 600
+
+    /**
+     * Switch between launcher and active stream modes:
+     * - Launcher: portrait on phones, portrait/landscape sensor on tablets, visible dark system bars.
+     * - Streaming: sensor-landscape on both phones and tablets, immersive hidden system bars.
+     */
+    fun setStreamingMode(active: Boolean, hostName: String = "", routeLabel: String = "") {
+        streamingForeground = active
+        KeyCaptureService.setStreamingFocus(active)
+        CustomUiBridge.nativeSetInStream(active, hostName, routeLabel)
+        videoSurface.visibility = if (active) View.VISIBLE else View.GONE
+        applyOrientationAndSystemBars()
+        overlayView.requestRedraw()
+    }
+
+    private fun applyOrientationAndSystemBars() {
+        val targetOrientation = if (streamingForeground) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else if (isTablet()) {
+            ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        if (requestedOrientation != targetOrientation) {
+            requestedOrientation = targetOrientation
+        }
+
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.isAppearanceLightStatusBars = false
+        controller.isAppearanceLightNavigationBars = false
+        if (streamingForeground) {
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
     }
 
     private fun forwardHardwareKey(event: KeyEvent): Boolean {
@@ -105,6 +186,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             event.keyCode == KeyEvent.KEYCODE_O &&
             event.isCtrlPressed && event.isAltPressed && event.isShiftPressed
         ) {
+            CustomUiBridge.nativeToggleSidebar()
             overlayView.requestRedraw()
             return true
         }
@@ -132,13 +214,10 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                     startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 }
                 "toggle_soft_keyboard" -> {
-                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                    overlayView.requestFocus()
-                    imm.showSoftInput(overlayView, InputMethodManager.SHOW_FORCED)
+                    overlayView.showSoftKeyboard()
                 }
                 "disconnect" -> {
-                    streamingForeground = false
-                    KeyCaptureService.setStreamingFocus(false)
+                    setStreamingMode(false)
                 }
             }
         }
@@ -156,60 +235,5 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
         CustomUiBridge.nativeImportToml(stem, content)
         overlayView.requestRedraw()
-    }
-}
-
-/**
- * Transparent overlay view backed by shared Rust `custom/client-ui` (`egui`).
- * Draws on demand only (`requestRedraw`) so idle cost over zero-copy `SurfaceView` is 0% GPU.
- */
-class EguiOverlayView(
-    context: Context,
-    private val onActions: (String) -> Unit
-) : View(context) {
-
-    private var bitmap: Bitmap? = null
-    private var pixelBuffer: ByteArray = ByteArray(0)
-    private var dirty = true
-
-    init {
-        isFocusable = true
-        isFocusableInTouchMode = true
-        setWillNotDraw(false)
-    }
-
-    fun requestRedraw() {
-        dirty = true
-        invalidate()
-    }
-
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        val density = resources.displayMetrics.density.coerceAtLeast(1f)
-        CustomUiBridge.nativeTouch(event.actionMasked, event.x / density, event.y / density)
-        requestRedraw()
-        return true
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        val w = width
-        val h = height
-        if (w <= 0 || h <= 0) return
-
-        val need = w * h * 4
-        if (pixelBuffer.size != need) {
-            pixelBuffer = ByteArray(need)
-            bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            dirty = true
-        }
-        if (dirty) {
-            dirty = false
-            val density = resources.displayMetrics.density.coerceAtLeast(1f)
-            val actionsJson = CustomUiBridge.nativeRenderFrame(w, h, density, pixelBuffer)
-            bitmap?.copyPixelsFromBuffer(ByteBuffer.wrap(pixelBuffer))
-            if (actionsJson != "[]") {
-                post { onActions(actionsJson) }
-            }
-        }
-        bitmap?.let { canvas.drawBitmap(it, 0f, 0f, null) }
     }
 }

@@ -7,8 +7,25 @@ object CustomUiBridge {
     }
 
     external fun nativeInit(configDir: String): Boolean
-    external fun nativeTouch(action: Int, xDp: Float, yDp: Float)
+    external fun nativeOnSurfaceCreated()
+    external fun nativeSetSafeInsets(topDp: Float, bottomDp: Float, leftDp: Float, rightDp: Float)
+    external fun nativeTouch(
+        pointerId: Int,
+        action: Int,
+        isPrimary: Boolean,
+        xDp: Float,
+        yDp: Float
+    )
+    external fun nativeTextInput(text: String)
+    external fun nativeKeyEvent(keyCode: Int, pressed: Boolean)
     external fun nativeImportToml(stem: String, content: String)
     external fun nativeSetAccessibilityActive(active: Boolean)
-    external fun nativeRenderFrame(width: Int, height: Int, density: Float, rgbaOut: ByteArray): String
+    external fun nativeToggleSidebar(): Boolean
+    external fun nativeSetInStream(inStream: Boolean, hostName: String, routeLabel: String)
+    external fun nativeRenderGlFrame(
+        width: Int,
+        height: Int,
+        density: Float,
+        maxTextureSide: Int
+    ): ByteArray
 }

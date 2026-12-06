@@ -2,7 +2,10 @@
 
 use crate::state::{ActiveTab, AddHostDraft, AddressDraft, AppUiState, PlatformKind, UiAction};
 use crate::theme;
-use crate::widgets::{card_frame, icon_text_button, icon_toggle_row, mono_pill, status_badge, ButtonTone};
+use crate::widgets::{
+    bottom_nav_button, card_frame, icon_text_button, icon_toggle_row, mono_pill, status_badge,
+    ButtonTone,
+};
 use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui};
 use pf_custom_client_core::easytier::preview_toml_metadata;
 use pf_custom_client_core::model::new_id;
@@ -12,6 +15,11 @@ use pf_custom_client_core::{
 };
 
 const BANDWIDTH_PRESETS_MBPS: [u32; 6] = [5, 10, 20, 40, 80, 150];
+const COMPACT_WIDTH_BP: f32 = 600.0;
+
+fn clamp_i8(v: f32) -> i8 {
+    v.round().clamp(0.0, 120.0) as i8
+}
 
 pub fn render_launcher(
     ctx: &egui::Context,
@@ -20,50 +28,109 @@ pub fn render_launcher(
     et_status: &dyn Fn(&str) -> EasyTierStatus,
     actions: &mut Vec<UiAction>,
 ) {
-    render_top_bar(ctx, state, data, et_status);
+    let screen_w = ctx.screen_rect().width();
+    let compact = screen_w < COMPACT_WIDTH_BP;
+
+    render_top_bar(ctx, state, data, et_status, compact);
+    if compact {
+        render_bottom_nav(ctx, state);
+    }
+
+    let insets = state.safe_insets;
+    let pad_x = if compact { 12.0 } else { 18.0 };
+    let pad_y = if compact { 12.0 } else { 16.0 };
+    let central_margin = Margin {
+        left: clamp_i8(pad_x + insets.left),
+        right: clamp_i8(pad_x + insets.right),
+        top: clamp_i8(pad_y),
+        bottom: clamp_i8(if compact { pad_y } else { pad_y + insets.bottom }),
+    };
 
     egui::CentralPanel::default()
-        .frame(Frame::new().fill(theme::SURFACE).inner_margin(Margin::same(18)))
+        .frame(Frame::new().fill(theme::SURFACE).inner_margin(central_margin))
         .show(ctx, |ui| {
-            if let Some(err) = state.banner_error.clone() {
-                Frame::new()
-                    .fill(theme::DANGER_BG)
-                    .stroke(Stroke::new(1.0, theme::DANGER))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("⚠  {err}")).color(theme::DANGER_FG));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if icon_text_button(ui, "✕", "Dismiss", ButtonTone::Secondary)
-                                    .clicked()
-                                {
-                                    state.banner_error = None;
-                                }
-                            });
-                        });
-                    });
-                ui.add_space(10.0);
-            }
-
-            ScrollArea::vertical().show(ui, |ui| match state.active_tab {
-                ActiveTab::Hosts => {
-                    if let Some(host_id) = state.selected_host_id.clone() {
-                        if let Some(host) = data.hosts.iter().find(|h| h.id == host_id) {
-                            render_host_detail(ui, state, host, &data.easytier_profiles, actions);
-                            return;
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .drag_to_scroll(true)
+                .show(ui, |ui| {
+                    let avail = ui.available_width();
+                    let max_content_w = avail.min(1280.0);
+                    let side_pad = ((avail - max_content_w) * 0.5).max(0.0);
+                    ui.horizontal_top(|ui| {
+                        if side_pad > 0.5 {
+                            ui.add_space(side_pad);
                         }
-                        state.selected_host_id = None;
-                    }
-                    render_hosts_home(ui, state, data, et_status, actions);
-                }
-                ActiveTab::EasyTierNetworks => {
-                    render_easytier_manager(ui, state, data, et_status, actions);
-                }
-                ActiveTab::Settings => {
-                    render_settings(ui, state, data, actions);
-                }
-            });
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(max_content_w, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(max_content_w);
+                                if let Some(err) = state.banner_error.clone() {
+                                    Frame::new()
+                                        .fill(theme::DANGER_BG)
+                                        .stroke(Stroke::new(1.0, theme::DANGER))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(12, 8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!("⚠  {err}"))
+                                                        .color(theme::DANGER_FG),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if icon_text_button(
+                                                            ui,
+                                                            "✕",
+                                                            "Dismiss",
+                                                            ButtonTone::Secondary,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            state.banner_error = None;
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(10.0);
+                                }
+
+                                match state.active_tab {
+                                    ActiveTab::Hosts => {
+                                        if let Some(host_id) = state.selected_host_id.clone() {
+                                            if let Some(host) =
+                                                data.hosts.iter().find(|h| h.id == host_id)
+                                            {
+                                                render_host_detail(
+                                                    ui,
+                                                    state,
+                                                    host,
+                                                    &data.easytier_profiles,
+                                                    actions,
+                                                );
+                                                return;
+                                            }
+                                            state.selected_host_id = None;
+                                        }
+                                        render_hosts_home(ui, state, data, et_status, actions);
+                                    }
+                                    ActiveTab::EasyTierNetworks => {
+                                        render_easytier_manager(
+                                            ui, state, data, et_status, actions,
+                                        );
+                                    }
+                                    ActiveTab::Settings => {
+                                        render_settings(ui, state, data, actions);
+                                    }
+                                }
+                            },
+                        );
+                    });
+                });
         });
 }
 
@@ -72,44 +139,56 @@ fn render_top_bar(
     state: &mut AppUiState,
     data: &ClientConfigData,
     et_status: &dyn Fn(&str) -> EasyTierStatus,
+    compact: bool,
 ) {
+    let insets = state.safe_insets;
+    let margin = Margin {
+        left: clamp_i8((if compact { 12.0 } else { 18.0 }) + insets.left),
+        right: clamp_i8((if compact { 12.0 } else { 18.0 }) + insets.right),
+        top: clamp_i8(10.0 + insets.top),
+        bottom: 10,
+    };
+
     egui::TopBottomPanel::top("ptfenhanced_top_nav")
         .frame(
             Frame::new()
                 .fill(theme::SURFACE_LOW)
                 .stroke(Stroke::new(1.0, theme::OUTLINE))
-                .inner_margin(Margin::symmetric(18, 10)),
+                .inner_margin(margin),
         )
         .show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("◉  PTFEnhanced")
-                        .size(17.0)
+                        .size(if compact { 16.5 } else { 17.5 })
                         .strong()
                         .color(theme::TEXT_PRIMARY),
                 );
-                ui.add_space(12.0);
 
-                for (tab, icon, label) in [
-                    (ActiveTab::Hosts, "🖥", "Hosts"),
-                    (ActiveTab::EasyTierNetworks, "⬡", "EasyTier Networks"),
-                    (ActiveTab::Settings, "⚙", "Settings"),
-                ] {
-                    let tone = if state.active_tab == tab {
-                        ButtonTone::ActiveSegment
-                    } else {
-                        ButtonTone::Secondary
-                    };
-                    if icon_text_button(ui, icon, label, tone).clicked() {
-                        state.active_tab = tab;
-                        if tab == ActiveTab::Hosts {
-                            state.selected_host_id = None;
+                if !compact {
+                    ui.add_space(12.0);
+                    for (tab, icon, label) in [
+                        (ActiveTab::Hosts, "🖥", "Hosts"),
+                        (ActiveTab::EasyTierNetworks, "⬡", "EasyTier Networks"),
+                        (ActiveTab::Settings, "⚙", "Settings"),
+                    ] {
+                        let tone = if state.active_tab == tab {
+                            ButtonTone::ActiveSegment
+                        } else {
+                            ButtonTone::Secondary
+                        };
+                        if icon_text_button(ui, icon, label, tone).clicked() {
+                            state.active_tab = tab;
+                            if tab == ActiveTab::Hosts {
+                                state.selected_host_id = None;
+                            }
                         }
                     }
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_text_button(ui, "+", "Add Host", ButtonTone::Primary).clicked() {
+                    let add_label = if compact { "Add" } else { "Add Host" };
+                    if icon_text_button(ui, "+", add_label, ButtonTone::Primary).clicked() {
                         let mut draft = AddHostDraft::default();
                         if let Some(first_et) = data.easytier_profiles.first() {
                             draft.first_et_net_id = first_et.id.clone();
@@ -124,17 +203,29 @@ fn render_top_bar(
                     }) {
                         let (txt, bg, fg) = match st {
                             EasyTierStatus::Active => (
-                                format!("EasyTier no-tun · {name} Active"),
+                                if compact {
+                                    format!("{name} · Active")
+                                } else {
+                                    format!("EasyTier no-tun · {name} Active")
+                                },
                                 theme::SUCCESS_BG,
                                 theme::SUCCESS_FG,
                             ),
                             EasyTierStatus::Warm { remaining_secs } => (
-                                format!("EasyTier no-tun · {name} Warm ({remaining_secs}s)"),
+                                if compact {
+                                    format!("Warm {remaining_secs}s")
+                                } else {
+                                    format!("EasyTier no-tun · {name} Warm ({remaining_secs}s)")
+                                },
                                 theme::WARNING_BG,
                                 theme::WARNING_FG,
                             ),
                             EasyTierStatus::Starting => (
-                                format!("EasyTier no-tun · {name} Starting"),
+                                if compact {
+                                    "ET Starting".to_string()
+                                } else {
+                                    format!("EasyTier no-tun · {name} Starting")
+                                },
                                 theme::PRIMARY_CONTAINER,
                                 theme::ON_PRIMARY_CONTAINER,
                             ),
@@ -147,6 +238,44 @@ fn render_top_bar(
         });
 }
 
+fn render_bottom_nav(ctx: &egui::Context, state: &mut AppUiState) {
+    let insets = state.safe_insets;
+    let margin = Margin {
+        left: 8 + insets.left.round() as i8,
+        right: 8 + insets.right.round() as i8,
+        top: 6,
+        bottom: 6 + insets.bottom.round() as i8,
+    };
+
+    egui::TopBottomPanel::bottom("ptfenhanced_bottom_nav")
+        .frame(
+            Frame::new()
+                .fill(theme::SURFACE_LOW)
+                .stroke(Stroke::new(1.0, theme::OUTLINE))
+                .inner_margin(margin),
+        )
+        .show(ctx, |ui| {
+            let gap = 6.0;
+            let item_w = ((ui.available_width() - gap * 2.0) / 3.0).max(72.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (tab, icon, label) in [
+                    (ActiveTab::Hosts, "🖥", "Hosts"),
+                    (ActiveTab::EasyTierNetworks, "⬡", "EasyTier"),
+                    (ActiveTab::Settings, "⚙", "Settings"),
+                ] {
+                    if bottom_nav_button(ui, icon, label, state.active_tab == tab, item_w).clicked()
+                    {
+                        state.active_tab = tab;
+                        if tab == ActiveTab::Hosts {
+                            state.selected_host_id = None;
+                        }
+                    }
+                }
+            });
+        });
+}
+
 fn render_hosts_home(
     ui: &mut Ui,
     state: &mut AppUiState,
@@ -154,22 +283,21 @@ fn render_hosts_home(
     _et_status: &dyn Fn(&str) -> EasyTierStatus,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(RichText::new("Configured Hosts").size(20.0).strong());
-            ui.label(
-                RichText::new(
-                    "Select a host to connect with automatic sequential address failover.",
-                )
-                .size(13.0)
-                .color(theme::TEXT_MUTED),
-            );
-        });
+    ui.vertical(|ui| {
+        ui.label(RichText::new("Configured Hosts").size(20.0).strong());
+        ui.label(
+            RichText::new(
+                "Select a host to connect with automatic sequential address failover.",
+            )
+            .size(13.0)
+            .color(theme::TEXT_MUTED),
+        );
     });
     ui.add_space(12.0);
 
     if data.hosts.is_empty() {
         card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.vertical_centered(|ui| {
                 ui.add_space(20.0);
                 ui.label(RichText::new("No hosts configured yet").size(16.0).strong());
@@ -181,7 +309,11 @@ fn render_hosts_home(
                 );
                 ui.add_space(10.0);
                 if icon_text_button(ui, "+", "Add First Host", ButtonTone::Primary).clicked() {
-                    state.add_host_modal = Some(AddHostDraft::default());
+                    let mut draft = AddHostDraft::default();
+                    if let Some(first_et) = data.easytier_profiles.first() {
+                        draft.first_et_net_id = first_et.id.clone();
+                    }
+                    state.add_host_modal = Some(draft);
                 }
                 ui.add_space(20.0);
             });
@@ -190,18 +322,33 @@ fn render_hosts_home(
     }
 
     let now_unix = now_unix_secs();
-    let cols = if ui.available_width() >= 760.0 { 2 } else { 1 };
+    let avail = ui.available_width();
+    let cols = if avail >= 1060.0 {
+        3
+    } else if avail >= 640.0 {
+        2
+    } else {
+        1
+    };
     let gap = 12.0;
-    let card_w = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
+    let card_w = (avail - gap * (cols as f32 - 1.0)) / cols as f32;
 
     for chunk in data.hosts.chunks(cols) {
         ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
             for host in chunk {
                 ui.allocate_ui_with_layout(
                     egui::vec2(card_w, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        render_host_card(ui, state, host, &data.easytier_profiles, now_unix, actions);
+                        render_host_card(
+                            ui,
+                            state,
+                            host,
+                            &data.easytier_profiles,
+                            now_unix,
+                            actions,
+                        );
                     },
                 );
             }
@@ -220,7 +367,7 @@ fn render_host_card(
 ) {
     card_frame().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
                 ui.label(RichText::new(format!("🖥  {}", host.name)).size(16.0).strong());
                 let types: Vec<&str> = host
@@ -262,7 +409,7 @@ fn render_host_card(
         });
 
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let connect_icon = if host.is_paired() { "▶" } else { "🔑" };
             if icon_text_button(ui, connect_icon, "Connect", ButtonTone::Primary).clicked() {
                 actions.push(UiAction::ConnectAuto(host.id.clone()));
@@ -344,10 +491,12 @@ fn render_host_detail(
 
     ui.add_space(12.0);
     card_frame().show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.set_min_width(ui.available_width());
+        let input_w = ui.available_width().min(240.0);
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Host Display Name").strong());
             if ui
-                .add(egui::TextEdit::singleline(&mut state.host_name_draft).desired_width(240.0))
+                .add(egui::TextEdit::singleline(&mut state.host_name_draft).desired_width(input_w))
                 .changed()
             {}
             if state.host_name_draft.trim() != host.name
@@ -363,7 +512,8 @@ fn render_host_detail(
     ui.add_space(12.0);
     // Ordered Multi-Address List
     card_frame().show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
                 ui.label(RichText::new("Connection Priority Order").size(16.0).strong());
                 ui.label(
@@ -854,7 +1004,7 @@ fn render_easytier_manager(
     et_status: &dyn Fn(&str) -> EasyTierStatus,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.vertical(|ui| {
             ui.label(RichText::new("EasyTier Network Profiles").size(20.0).strong());
             ui.label(
@@ -912,6 +1062,7 @@ fn render_et_list(
     et_status: &dyn Fn(&str) -> EasyTierStatus,
 ) {
     card_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.label(RichText::new("Saved ETNet Profiles").strong());
         ui.add_space(6.0);
         if data.easytier_profiles.is_empty() {
@@ -995,12 +1146,14 @@ fn render_et_editor(
     data: &ClientConfigData,
     actions: &mut Vec<UiAction>,
 ) {
+    let narrow = ui.available_width() < 520.0;
     card_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Profile Name:").strong());
             ui.add(
                 egui::TextEdit::singleline(&mut state.et_name_draft)
-                    .desired_width(200.0)
+                    .desired_width(if narrow { 160.0 } else { 200.0 })
                     .hint_text("OfficeMesh"),
             );
             if icon_text_button(ui, "📂", "Import .toml File", ButtonTone::Secondary).clicked() {
@@ -1037,7 +1190,7 @@ fn render_et_editor(
         ui.add(
             egui::TextEdit::multiline(&mut state.et_toml_draft)
                 .font(egui::TextStyle::Monospace)
-                .desired_rows(14)
+                .desired_rows(if narrow { 10 } else { 14 })
                 .desired_width(f32::INFINITY),
         );
 
@@ -1080,69 +1233,151 @@ fn render_settings(
     let draft = state
         .settings_draft
         .get_or_insert_with(|| data.settings.clone());
+    let narrow = ui.available_width() < 520.0;
 
     ui.label(RichText::new("Client Settings").size(20.0).strong());
     ui.add_space(10.0);
 
     card_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.label(RichText::new("Connection & Failover").size(15.0).strong());
-        ui.add_space(6.0);
-        egui::Grid::new("settings_grid")
-            .num_columns(2)
-            .spacing([16.0, 10.0])
-            .show(ui, |ui| {
-                ui.label("Client Device Name:");
-                ui.add(egui::TextEdit::singleline(&mut draft.device_name).desired_width(240.0));
-                ui.end_row();
+        ui.add_space(8.0);
 
-                ui.label("Sidebar Toggle Hotkey:");
-                ui.add(egui::TextEdit::singleline(&mut draft.sidebar_hotkey).desired_width(240.0));
-                ui.end_row();
+        if narrow {
+            ui.label(RichText::new("Client Device Name").size(12.5).color(theme::TEXT_MUTED));
+            ui.add(egui::TextEdit::singleline(&mut draft.device_name).desired_width(f32::INFINITY));
+            ui.add_space(8.0);
 
-                ui.label("Direct Address Timeout (ms):");
-                let mut direct_ms = draft.direct_timeout_ms as u32;
-                if ui
-                    .add(egui::Slider::new(&mut direct_ms, 500..=10_000).suffix(" ms"))
-                    .changed()
-                {
-                    draft.direct_timeout_ms = u64::from(direct_ms);
-                }
-                ui.end_row();
+            ui.label(RichText::new("Sidebar Toggle Hotkey").size(12.5).color(theme::TEXT_MUTED));
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.sidebar_hotkey).desired_width(f32::INFINITY),
+            );
+            ui.add_space(8.0);
 
-                ui.label("EasyTier Cold-Start Timeout (ms):");
-                let mut et_cold = draft.easytier_cold_timeout_ms as u32;
-                if ui
-                    .add(egui::Slider::new(&mut et_cold, 4_000..=15_000).suffix(" ms"))
-                    .changed()
-                {
-                    draft.easytier_cold_timeout_ms = u64::from(et_cold);
-                }
-                ui.end_row();
+            ui.label(
+                RichText::new("Direct Address Timeout (ms)")
+                    .size(12.5)
+                    .color(theme::TEXT_MUTED),
+            );
+            let mut direct_ms = draft.direct_timeout_ms as u32;
+            if ui
+                .add(egui::Slider::new(&mut direct_ms, 500..=10_000).suffix(" ms"))
+                .changed()
+            {
+                draft.direct_timeout_ms = u64::from(direct_ms);
+            }
+            ui.add_space(8.0);
 
-                ui.label("EasyTier Warm Timeout (ms):");
-                let mut et_warm = draft.easytier_warm_timeout_ms as u32;
-                if ui
-                    .add(egui::Slider::new(&mut et_warm, 1_000..=8_000).suffix(" ms"))
-                    .changed()
-                {
-                    draft.easytier_warm_timeout_ms = u64::from(et_warm);
-                }
-                ui.end_row();
+            ui.label(
+                RichText::new("EasyTier Cold-Start Timeout (ms)")
+                    .size(12.5)
+                    .color(theme::TEXT_MUTED),
+            );
+            let mut et_cold = draft.easytier_cold_timeout_ms as u32;
+            if ui
+                .add(egui::Slider::new(&mut et_cold, 4_000..=15_000).suffix(" ms"))
+                .changed()
+            {
+                draft.easytier_cold_timeout_ms = u64::from(et_cold);
+            }
+            ui.add_space(8.0);
 
-                ui.label("EasyTier Warm Keepalive (sec):");
-                let mut keepalive = draft.easytier_keepalive_secs as u32;
-                if ui
-                    .add(egui::Slider::new(&mut keepalive, 60..=600).suffix(" s"))
-                    .changed()
-                {
-                    draft.easytier_keepalive_secs = u64::from(keepalive);
-                }
-                ui.end_row();
+            ui.label(
+                RichText::new("EasyTier Warm Timeout (ms)")
+                    .size(12.5)
+                    .color(theme::TEXT_MUTED),
+            );
+            let mut et_warm = draft.easytier_warm_timeout_ms as u32;
+            if ui
+                .add(egui::Slider::new(&mut et_warm, 1_000..=8_000).suffix(" ms"))
+                .changed()
+            {
+                draft.easytier_warm_timeout_ms = u64::from(et_warm);
+            }
+            ui.add_space(8.0);
 
-                ui.label("EasyTier Tunnel Wire MTU Cap:");
-                ui.add(egui::Slider::new(&mut draft.easytier_wire_mtu, 1200..=1280).suffix(" B"));
-                ui.end_row();
-            });
+            ui.label(
+                RichText::new("EasyTier Warm Keepalive (sec)")
+                    .size(12.5)
+                    .color(theme::TEXT_MUTED),
+            );
+            let mut keepalive = draft.easytier_keepalive_secs as u32;
+            if ui
+                .add(egui::Slider::new(&mut keepalive, 60..=600).suffix(" s"))
+                .changed()
+            {
+                draft.easytier_keepalive_secs = u64::from(keepalive);
+            }
+            ui.add_space(8.0);
+
+            ui.label(
+                RichText::new("EasyTier Tunnel Wire MTU Cap")
+                    .size(12.5)
+                    .color(theme::TEXT_MUTED),
+            );
+            ui.add(egui::Slider::new(&mut draft.easytier_wire_mtu, 1200..=1280).suffix(" B"));
+        } else {
+            egui::Grid::new("settings_grid")
+                .num_columns(2)
+                .spacing([16.0, 10.0])
+                .show(ui, |ui| {
+                    ui.label("Client Device Name:");
+                    ui.add(egui::TextEdit::singleline(&mut draft.device_name).desired_width(240.0));
+                    ui.end_row();
+
+                    ui.label("Sidebar Toggle Hotkey:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.sidebar_hotkey).desired_width(240.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Direct Address Timeout (ms):");
+                    let mut direct_ms = draft.direct_timeout_ms as u32;
+                    if ui
+                        .add(egui::Slider::new(&mut direct_ms, 500..=10_000).suffix(" ms"))
+                        .changed()
+                    {
+                        draft.direct_timeout_ms = u64::from(direct_ms);
+                    }
+                    ui.end_row();
+
+                    ui.label("EasyTier Cold-Start Timeout (ms):");
+                    let mut et_cold = draft.easytier_cold_timeout_ms as u32;
+                    if ui
+                        .add(egui::Slider::new(&mut et_cold, 4_000..=15_000).suffix(" ms"))
+                        .changed()
+                    {
+                        draft.easytier_cold_timeout_ms = u64::from(et_cold);
+                    }
+                    ui.end_row();
+
+                    ui.label("EasyTier Warm Timeout (ms):");
+                    let mut et_warm = draft.easytier_warm_timeout_ms as u32;
+                    if ui
+                        .add(egui::Slider::new(&mut et_warm, 1_000..=8_000).suffix(" ms"))
+                        .changed()
+                    {
+                        draft.easytier_warm_timeout_ms = u64::from(et_warm);
+                    }
+                    ui.end_row();
+
+                    ui.label("EasyTier Warm Keepalive (sec):");
+                    let mut keepalive = draft.easytier_keepalive_secs as u32;
+                    if ui
+                        .add(egui::Slider::new(&mut keepalive, 60..=600).suffix(" s"))
+                        .changed()
+                    {
+                        draft.easytier_keepalive_secs = u64::from(keepalive);
+                    }
+                    ui.end_row();
+
+                    ui.label("EasyTier Tunnel Wire MTU Cap:");
+                    ui.add(
+                        egui::Slider::new(&mut draft.easytier_wire_mtu, 1200..=1280).suffix(" B"),
+                    );
+                    ui.end_row();
+                });
+        }
 
         ui.add_space(10.0);
         if icon_text_button(ui, "💾", "Save Settings", ButtonTone::Primary).clicked() {
@@ -1153,7 +1388,8 @@ fn render_settings(
     if state.platform == PlatformKind::Android {
         ui.add_space(12.0);
         card_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("⌨  Android External Keyboard (AccessibilityService)")
                         .size(15.0)

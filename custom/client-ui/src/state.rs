@@ -12,6 +12,15 @@ pub enum PlatformKind {
     Android,
 }
 
+/// System bar, display cutout, and IME safe-area insets in logical points (dp).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SafeInsets {
+    pub top: f32,
+    pub bottom: f32,
+    pub left: f32,
+    pub right: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveTab {
     Hosts,
@@ -169,6 +178,9 @@ pub struct AppUiState {
     // Android hardware keyboard AccessibilityService live status
     pub android_accessibility_active: bool,
 
+    // System bar, cutout, and IME insets in logical points (dp)
+    pub safe_insets: SafeInsets,
+
     // In-stream AssistiveTouch dock + slide-over sidebar + HUD
     pub overlay: StreamOverlayState,
 }
@@ -191,6 +203,7 @@ impl AppUiState {
             et_toml_draft: String::new(),
             settings_draft: None,
             android_accessibility_active: false,
+            safe_insets: SafeInsets::default(),
             overlay: StreamOverlayState::default(),
         }
     }

@@ -14,10 +14,10 @@ pub mod widgets;
 
 pub use overlay::{DockEdge, StreamHudTelemetry, StreamOverlayState};
 pub use state::{
-    ActiveTab, AppUiState, ConnectingModalState, PairingModalState, PlatformKind, SpecialKeyCombo,
-    UiAction,
+    ActiveTab, AppUiState, ConnectingModalState, PairingModalState, PlatformKind, SafeInsets,
+    SpecialKeyCombo, UiAction,
 };
-pub use theme::apply_ptfenhanced_theme;
+pub use theme::{apply_mobile_metrics, apply_ptfenhanced_theme};
 
 /// Render the active UI layer (launcher or in-stream overlay) and collect all raised [`UiAction`]s.
 pub fn render_ui(
@@ -133,5 +133,76 @@ mod tests {
             let _ = render_ui(c, &mut state, &data, &status_fn);
         });
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn phone_portrait_and_tablet_layouts_with_modals_render_cleanly() {
+        let ctx = egui::Context::default();
+        theme::apply_ptfenhanced_theme(&ctx);
+        theme::apply_mobile_metrics(&ctx);
+        fonts::install_fonts(&ctx, None);
+
+        let data = sample_data();
+        let status_fn = |_: &str| EasyTierStatus::Active;
+
+        for (w, h, insets) in [
+            (
+                360.0_f32,
+                800.0_f32,
+                SafeInsets {
+                    top: 36.0,
+                    bottom: 24.0,
+                    left: 0.0,
+                    right: 0.0,
+                },
+            ),
+            (
+                768.0_f32,
+                1024.0_f32,
+                SafeInsets {
+                    top: 24.0,
+                    bottom: 16.0,
+                    left: 0.0,
+                    right: 0.0,
+                },
+            ),
+            (
+                1280.0_f32,
+                800.0_f32,
+                SafeInsets {
+                    top: 24.0,
+                    bottom: 16.0,
+                    left: 28.0,
+                    right: 0.0,
+                },
+            ),
+        ] {
+            let mut state = AppUiState::new(PlatformKind::Android);
+            state.safe_insets = insets;
+            state.add_host_modal = Some(state::AddHostDraft::default());
+
+            for tab in [
+                ActiveTab::Hosts,
+                ActiveTab::EasyTierNetworks,
+                ActiveTab::Settings,
+            ] {
+                state.active_tab = tab;
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(w, h),
+                    )),
+                    ..Default::default()
+                };
+                raw.viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .native_pixels_per_point = Some(3.0);
+                let out = ctx.run(raw, |c| {
+                    let _ = render_ui(c, &mut state, &data, &status_fn);
+                });
+                assert!(!out.shapes.is_empty());
+            }
+        }
     }
 }

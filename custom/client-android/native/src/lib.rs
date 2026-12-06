@@ -1,24 +1,32 @@
-//! Android shared `egui` + `client-core` host controller & JNI bridge.
+//! Android shared `egui` + `client-core` host controller & OpenGL ES 3.0 JNI bridge.
 //!
-//! Renders `custom/client-ui` into a caller-provided RGBA8 pixel buffer ONLY when dirty
-//! (zero CPU/GPU cost while hidden during streaming!), manages `ClientStore` + strict `no-tun`
-//! `EasyTierManager` + sequential failover, and emits JSON actions to the thin Kotlin Activity.
+//! Emits compact little-endian GPU draw lists (`render_gl_frame`) and JSON UI actions to Kotlin's
+//! `EguiGlView` (`GLSurfaceView` with `RENDERMODE_WHEN_DIRTY`), keeping idle cost at 0% GPU/CPU
+//! while rendering at native HiDPI resolution and full display refresh rate during interaction.
 
-use egui::{ClippedPrimitive, ImageData, TextureId, TexturesDelta};
+use egui::{
+    ClippedPrimitive, ImageData, Key, Modifiers, PointerButton, Pos2, TextureId, TexturesDelta,
+    TouchDeviceId, TouchId, TouchPhase, ViewportId,
+};
 use pf_custom_client_core::{
     ClientStore, EasyTierManager, FailoverOrchestrator, MouseMode, StatsHudMode,
 };
 use pf_custom_client_ui::{
-    apply_ptfenhanced_theme, fonts, render_ui, AppUiState, PlatformKind, SpecialKeyCombo,
-    StreamHudTelemetry, UiAction,
+    apply_mobile_metrics, apply_ptfenhanced_theme, fonts, render_ui, AppUiState, PlatformKind,
+    SafeInsets, SpecialKeyCombo, StreamHudTelemetry, UiAction,
 };
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 #[cfg(target_os = "android")]
 use std::sync::{Mutex, OnceLock};
-use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Binary GL draw-list magic (`"PFG1"` little-endian).
+pub const GL_PACKET_MAGIC: u32 = 0x3147_4650;
+pub const FLAG_WANTS_KEYBOARD: u32 = 1 << 0;
+pub const FLAG_IN_STREAM: u32 = 1 << 1;
 
 /// Serializable action bridge from Rust `custom/client-ui` to Kotlin `PtfEnhancedActivity`.
 #[derive(Clone, Debug, Serialize)]
@@ -79,9 +87,10 @@ pub struct AndroidCustomRuntime {
     pub orchestrator: Arc<FailoverOrchestrator>,
     pub egui_ctx: egui::Context,
     pub ui_state: AppUiState,
+    start_time: Instant,
     pending_events: Vec<egui::Event>,
     textures: HashMap<TextureId, Tex>,
-    pub dirty: bool,
+    force_reupload_textures: bool,
 }
 
 impl AndroidCustomRuntime {
@@ -92,6 +101,7 @@ impl AndroidCustomRuntime {
         let orchestrator = Arc::new(FailoverOrchestrator::new(easytier.clone()));
         let egui_ctx = egui::Context::default();
         apply_ptfenhanced_theme(&egui_ctx);
+        apply_mobile_metrics(&egui_ctx);
         fonts::install_fonts(&egui_ctx, None);
 
         Ok(Self {
@@ -100,61 +110,108 @@ impl AndroidCustomRuntime {
             orchestrator,
             egui_ctx,
             ui_state: AppUiState::new(PlatformKind::Android),
+            start_time: Instant::now(),
             pending_events: Vec::new(),
             textures: HashMap::new(),
-            dirty: true,
+            force_reupload_textures: true,
         })
     }
 
-    pub fn push_touch(&mut self, action: i32, x_dp: f32, y_dp: f32) {
-        let pos = egui::Pos2::new(x_dp, y_dp);
-        match action {
-            // ACTION_DOWN
-            0 => {
-                self.pending_events.push(egui::Event::PointerMoved(pos));
-                self.pending_events.push(egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                });
+    /// Mark all cached textures for full re-upload after Android recreates the GL context.
+    pub fn on_surface_created(&mut self) {
+        self.force_reupload_textures = true;
+    }
+
+    pub fn set_safe_insets(&mut self, top: f32, bottom: f32, left: f32, right: f32) {
+        self.ui_state.safe_insets = SafeInsets {
+            top: top.max(0.0),
+            bottom: bottom.max(0.0),
+            left: left.max(0.0),
+            right: right.max(0.0),
+        };
+    }
+
+    /// Forward an Android MotionEvent sample (`action`: Android `ACTION_*` masked value).
+    pub fn push_touch(
+        &mut self,
+        pointer_id: i32,
+        action: i32,
+        is_primary: bool,
+        x_dp: f32,
+        y_dp: f32,
+    ) {
+        let pos = Pos2::new(x_dp, y_dp);
+        let id = TouchId(pointer_id as u64);
+        let device_id = TouchDeviceId(0);
+
+        let phase = match action {
+            0 | 5 => TouchPhase::Start, // ACTION_DOWN / ACTION_POINTER_DOWN
+            2 => TouchPhase::Move,      // ACTION_MOVE
+            1 | 6 => TouchPhase::End,   // ACTION_UP / ACTION_POINTER_UP
+            3 => TouchPhase::Cancel,    // ACTION_CANCEL
+            _ => return,
+        };
+
+        self.pending_events.push(egui::Event::Touch {
+            device_id,
+            id,
+            phase,
+            pos,
+            force: None,
+        });
+
+        if is_primary {
+            match phase {
+                TouchPhase::Start => {
+                    self.pending_events.push(egui::Event::PointerMoved(pos));
+                    self.pending_events.push(egui::Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+                TouchPhase::Move => {
+                    self.pending_events.push(egui::Event::PointerMoved(pos));
+                }
+                TouchPhase::End | TouchPhase::Cancel => {
+                    self.pending_events.push(egui::Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    });
+                    self.pending_events.push(egui::Event::PointerGone);
+                }
             }
-            // ACTION_UP / ACTION_CANCEL
-            1 | 3 => {
-                self.pending_events.push(egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: egui::Modifiers::NONE,
-                });
-                self.pending_events.push(egui::Event::PointerGone);
-            }
-            // ACTION_MOVE
-            2 => {
-                self.pending_events.push(egui::Event::PointerMoved(pos));
-            }
-            _ => {}
         }
-        self.dirty = true;
     }
 
     pub fn push_text(&mut self, text: String) {
         if !text.is_empty() {
             self.pending_events.push(egui::Event::Text(text));
-            self.dirty = true;
         }
+    }
+
+    pub fn push_key(&mut self, android_key_code: i32, pressed: bool) {
+        let Some(key) = android_keycode_to_egui(android_key_code) else {
+            return;
+        };
+        self.pending_events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
     }
 
     pub fn import_toml(&mut self, stem: &str, content: String) {
         self.ui_state.apply_imported_toml(stem, content);
-        self.dirty = true;
     }
 
     pub fn set_accessibility_active(&mut self, active: bool) {
-        if self.ui_state.android_accessibility_active != active {
-            self.ui_state.android_accessibility_active = active;
-            self.dirty = true;
-        }
+        self.ui_state.android_accessibility_active = active;
     }
 
     pub fn set_in_stream(&mut self, in_stream: bool, host_name: &str, route_label: &str) {
@@ -162,39 +219,43 @@ impl AndroidCustomRuntime {
         self.ui_state.overlay.sidebar_open = false;
         self.ui_state.overlay.telemetry.host_name = host_name.to_string();
         self.ui_state.overlay.telemetry.route_label = route_label.to_string();
-        self.dirty = true;
     }
 
     pub fn update_telemetry(&mut self, t: StreamHudTelemetry) {
         self.ui_state.overlay.telemetry = t;
-        self.dirty = true;
     }
 
     pub fn toggle_sidebar(&mut self) -> bool {
-        let open = self.ui_state.overlay.toggle_sidebar();
-        self.dirty = true;
-        open
+        self.ui_state.overlay.toggle_sidebar()
     }
 
-    /// Render one frame into `out_rgba` (`width * height * 4` premultiplied RGBA8) and return
-    /// JSON actions for the Kotlin Activity.
-    pub fn render_frame(
+    /// Run one egui pass and encode a compact little-endian GL draw-list packet for `EguiGlView`.
+    pub fn render_gl_frame(
         &mut self,
         width: u32,
         height: u32,
         density: f32,
-        out_rgba: &mut [u8],
-    ) -> Vec<AndroidUiBridgeAction> {
+        max_texture_side: u32,
+    ) -> Vec<u8> {
         self.easytier.reap_expired();
-        let scale = density.clamp(0.75, 4.0);
-        let raw_input = egui::RawInput {
+        let scale = density.clamp(0.75, 5.0);
+        let max_tex = max_texture_side.clamp(2048, 8192) as usize;
+
+        let mut raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
+                Pos2::ZERO,
                 egui::vec2(width as f32 / scale, height as f32 / scale),
             )),
+            time: Some(self.start_time.elapsed().as_secs_f64()),
+            max_texture_side: Some(max_tex),
             events: std::mem::take(&mut self.pending_events),
             ..Default::default()
         };
+        raw_input
+            .viewports
+            .entry(ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(scale);
 
         let mut raised = Vec::new();
         let snapshot = self.store.data().clone();
@@ -203,11 +264,48 @@ impl AndroidCustomRuntime {
             raised = render_ui(c, &mut self.ui_state, &snapshot, &|id| et_ref.status(id));
         });
 
-        self.apply_textures(&out.textures_delta);
-        let prims = self.egui_ctx.tessellate(out.shapes, scale);
-        rasterize_into(width, height, scale, &prims, &self.textures, out_rgba);
-        self.dirty = false;
+        let bridge_actions = self.process_actions(raised);
+        let actions_json = serde_json::to_string(&bridge_actions).unwrap_or_else(|_| "[]".into());
 
+        // Mirror textures in CPU RAM so GL context recreation can re-upload them without losing glyphs.
+        let mut delta_uploads = self.apply_textures(&out.textures_delta);
+        if self.force_reupload_textures {
+            self.force_reupload_textures = false;
+            delta_uploads.clear();
+            for (id, tex) in &self.textures {
+                delta_uploads.push(TexUpload {
+                    id: *id,
+                    pos: None,
+                    w: tex.w as u32,
+                    h: tex.h as u32,
+                    rgba: tex.rgba.clone(),
+                });
+            }
+        }
+
+        let repaint_delay_ms = compute_repaint_delay_ms(&out);
+        let prims = self.egui_ctx.tessellate(out.shapes, out.pixels_per_point);
+
+        let mut flags = 0u32;
+        if self.egui_ctx.wants_keyboard_input() {
+            flags |= FLAG_WANTS_KEYBOARD;
+        }
+        if self.ui_state.in_stream {
+            flags |= FLAG_IN_STREAM;
+        }
+
+        encode_gl_packet(
+            repaint_delay_ms,
+            flags,
+            out.pixels_per_point,
+            &delta_uploads,
+            &out.textures_delta.free,
+            &prims,
+            actions_json.as_bytes(),
+        )
+    }
+
+    fn process_actions(&mut self, raised: Vec<UiAction>) -> Vec<AndroidUiBridgeAction> {
         let mut bridge_actions = Vec::new();
         for act in raised {
             match act {
@@ -322,20 +420,26 @@ impl AndroidCustomRuntime {
         bridge_actions
     }
 
-    fn apply_textures(&mut self, delta: &TexturesDelta) {
+    fn apply_textures(&mut self, delta: &TexturesDelta) -> Vec<TexUpload> {
+        let mut uploads = Vec::with_capacity(delta.set.len());
         for (id, img) in &delta.set {
             let (w, h, rgba): (usize, usize, Vec<u8>) = match &img.image {
-                ImageData::Color(c) => (
-                    c.size[0],
-                    c.size[1],
-                    c.pixels.iter().flat_map(|p| p.to_array()).collect(),
-                ),
-                ImageData::Font(f) => (
-                    f.size[0],
-                    f.size[1],
-                    f.srgba_pixels(None).flat_map(|c| c.to_array()).collect(),
-                ),
+                ImageData::Color(c) => {
+                    let mut buf = Vec::with_capacity(c.pixels.len() * 4);
+                    for p in &c.pixels {
+                        buf.extend_from_slice(&p.to_array());
+                    }
+                    (c.size[0], c.size[1], buf)
+                }
+                ImageData::Font(f) => {
+                    let mut buf = Vec::with_capacity(f.pixels.len() * 4);
+                    for p in f.srgba_pixels(None) {
+                        buf.extend_from_slice(&p.to_array());
+                    }
+                    (f.size[0], f.size[1], buf)
+                }
             };
+
             if let Some([x0, y0]) = img.pos {
                 if let Some(t) = self.textures.get_mut(id) {
                     for row in 0..h {
@@ -348,114 +452,165 @@ impl AndroidCustomRuntime {
                         let len = w.min(t.w.saturating_sub(x0)) * 4;
                         t.rgba[dst..dst + len].copy_from_slice(&rgba[src..src + len]);
                     }
+                    uploads.push(TexUpload {
+                        id: *id,
+                        pos: Some([x0 as u32, y0 as u32]),
+                        w: w as u32,
+                        h: h as u32,
+                        rgba,
+                    });
                     continue;
                 }
             }
+
+            uploads.push(TexUpload {
+                id: *id,
+                pos: None,
+                w: w as u32,
+                h: h as u32,
+                rgba: rgba.clone(),
+            });
             self.textures.insert(*id, Tex { w, h, rgba });
         }
         for id in &delta.free {
             self.textures.remove(id);
         }
+        uploads
     }
 }
 
-fn rasterize_into(
-    width: u32,
-    height: u32,
-    ppp: f32,
-    prims: &[ClippedPrimitive],
-    textures: &HashMap<TextureId, Tex>,
-    out: &mut [u8],
-) {
-    let need = (width as usize) * (height as usize) * 4;
-    if out.len() < need {
-        return;
+struct TexUpload {
+    id: TextureId,
+    pos: Option<[u32; 2]>,
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+}
+
+fn encode_tex_id(id: TextureId) -> u64 {
+    match id {
+        TextureId::Managed(n) => n,
+        TextureId::User(n) => n | (1u64 << 63),
     }
-    out[..need].fill(0);
-    let w_i = width as i32;
-    let h_i = height as i32;
+}
+
+fn compute_repaint_delay_ms(out: &egui::FullOutput) -> i32 {
+    let min_delay = out
+        .viewport_output
+        .values()
+        .map(|v| v.repaint_delay)
+        .min()
+        .unwrap_or(Duration::MAX);
+    if min_delay.is_zero() {
+        0
+    } else if min_delay < Duration::from_secs(60) {
+        (min_delay.as_millis().min(60_000) as i32).max(1)
+    } else {
+        -1
+    }
+}
+
+fn encode_gl_packet(
+    repaint_delay_ms: i32,
+    flags: u32,
+    pixels_per_point: f32,
+    uploads: &[TexUpload],
+    frees: &[TextureId],
+    prims: &[ClippedPrimitive],
+    actions_json: &[u8],
+) -> Vec<u8> {
+    let mut mesh_count = 0u32;
+    let mut approx_bytes = 64 + actions_json.len() + frees.len() * 8;
+    for u in uploads {
+        approx_bytes += 28 + u.rgba.len();
+    }
+    for prim in prims {
+        if let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive {
+            if !mesh.vertices.is_empty() && !mesh.indices.is_empty() {
+                mesh_count += 1;
+                approx_bytes += 32 + mesh.vertices.len() * 20 + mesh.indices.len() * 4;
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(approx_bytes);
+    out.extend_from_slice(&GL_PACKET_MAGIC.to_le_bytes());
+    out.extend_from_slice(&repaint_delay_ms.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&pixels_per_point.to_le_bytes());
+    out.extend_from_slice(&(uploads.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(frees.len() as u32).to_le_bytes());
+    out.extend_from_slice(&mesh_count.to_le_bytes());
+
+    for u in uploads {
+        out.extend_from_slice(&encode_tex_id(u.id).to_le_bytes());
+        match u.pos {
+            Some([x, y]) => {
+                out.extend_from_slice(&1u32.to_le_bytes());
+                out.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&y.to_le_bytes());
+            }
+            None => {
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&u.w.to_le_bytes());
+        out.extend_from_slice(&u.h.to_le_bytes());
+        out.extend_from_slice(&u.rgba);
+    }
+
+    for id in frees {
+        out.extend_from_slice(&encode_tex_id(*id).to_le_bytes());
+    }
 
     for prim in prims {
         let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive else {
             continue;
         };
-        let cx0 = ((prim.clip_rect.min.x * ppp).floor() as i32).clamp(0, w_i);
-        let cy0 = ((prim.clip_rect.min.y * ppp).floor() as i32).clamp(0, h_i);
-        let cx1 = ((prim.clip_rect.max.x * ppp).ceil() as i32).clamp(0, w_i);
-        let cy1 = ((prim.clip_rect.max.y * ppp).ceil() as i32).clamp(0, h_i);
-        if cx1 <= cx0 || cy1 <= cy0 {
+        if mesh.vertices.is_empty() || mesh.indices.is_empty() {
             continue;
         }
-        let tex = textures.get(&mesh.texture_id);
-        for tri in mesh.indices.chunks_exact(3) {
-            let v0 = mesh.vertices[tri[0] as usize];
-            let v1 = mesh.vertices[tri[1] as usize];
-            let v2 = mesh.vertices[tri[2] as usize];
-            let (x0, y0) = (v0.pos.x * ppp, v0.pos.y * ppp);
-            let (x1, y1) = (v1.pos.x * ppp, v1.pos.y * ppp);
-            let (x2, y2) = (v2.pos.x * ppp, v2.pos.y * ppp);
-            let bx0 = (x0.min(x1).min(x2).floor() as i32).max(cx0);
-            let by0 = (y0.min(y1).min(y2).floor() as i32).max(cy0);
-            let bx1 = (x0.max(x1).max(x2).ceil() as i32).min(cx1);
-            let by1 = (y0.max(y1).max(y2).ceil() as i32).min(cy1);
-            if bx1 <= bx0 || by1 <= by0 {
-                continue;
-            }
-            let area = (x2 - x0) * (y1 - y0) - (y2 - y0) * (x1 - x0);
-            if area.abs() < 1e-6 {
-                continue;
-            }
-            let inv = 1.0 / area;
-            let c0 = v0.color.to_array();
-            let c1 = v1.color.to_array();
-            let c2 = v2.color.to_array();
-            for py in by0..by1 {
-                let sy = py as f32 + 0.5;
-                let row = (py as usize) * (width as usize) * 4;
-                for px in bx0..bx1 {
-                    let sx = px as f32 + 0.5;
-                    let w0 = ((sx - x1) * (y2 - y1) - (sy - y1) * (x2 - x1)) * inv;
-                    let w1 = ((sx - x2) * (y0 - y2) - (sy - y2) * (x0 - x2)) * inv;
-                    let w2 = 1.0 - w0 - w1;
-                    if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
-                        continue;
-                    }
-                    let mut sr = w0 * c0[0] as f32 + w1 * c1[0] as f32 + w2 * c2[0] as f32;
-                    let mut sg = w0 * c0[1] as f32 + w1 * c1[1] as f32 + w2 * c2[1] as f32;
-                    let mut sb = w0 * c0[2] as f32 + w1 * c1[2] as f32 + w2 * c2[2] as f32;
-                    let mut sa = w0 * c0[3] as f32 + w1 * c1[3] as f32 + w2 * c2[3] as f32;
-                    if let Some(t) = tex {
-                        if t.w > 0 && t.h > 0 {
-                            let u = w0 * v0.uv.x + w1 * v1.uv.x + w2 * v2.uv.x;
-                            let v = w0 * v0.uv.y + w1 * v1.uv.y + w2 * v2.uv.y;
-                            let tx = ((u * t.w as f32).floor() as usize).min(t.w - 1);
-                            let ty = ((v * t.h as f32).floor() as usize).min(t.h - 1);
-                            let ti = (ty * t.w + tx) * 4;
-                            sr = sr * t.rgba[ti] as f32 / 255.0;
-                            sg = sg * t.rgba[ti + 1] as f32 / 255.0;
-                            sb = sb * t.rgba[ti + 2] as f32 / 255.0;
-                            sa = sa * t.rgba[ti + 3] as f32 / 255.0;
-                        }
-                    }
-                    let a = sa.clamp(0.0, 255.0) as u32;
-                    if a == 0 {
-                        continue;
-                    }
-                    let o = row + (px as usize) * 4;
-                    let inv_a = 255 - a;
-                    out[o] = ((sr.clamp(0.0, 255.0) as u32) + (out[o] as u32 * inv_a) / 255)
-                        .min(255) as u8;
-                    out[o + 1] = ((sg.clamp(0.0, 255.0) as u32)
-                        + (out[o + 1] as u32 * inv_a) / 255)
-                        .min(255) as u8;
-                    out[o + 2] = ((sb.clamp(0.0, 255.0) as u32)
-                        + (out[o + 2] as u32 * inv_a) / 255)
-                        .min(255) as u8;
-                    out[o + 3] = (a + (out[o + 3] as u32 * inv_a) / 255).min(255) as u8;
-                }
-            }
+        out.extend_from_slice(&encode_tex_id(mesh.texture_id).to_le_bytes());
+        out.extend_from_slice(&prim.clip_rect.min.x.to_le_bytes());
+        out.extend_from_slice(&prim.clip_rect.min.y.to_le_bytes());
+        out.extend_from_slice(&prim.clip_rect.max.x.to_le_bytes());
+        out.extend_from_slice(&prim.clip_rect.max.y.to_le_bytes());
+        out.extend_from_slice(&(mesh.vertices.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(mesh.indices.len() as u32).to_le_bytes());
+        for v in &mesh.vertices {
+            out.extend_from_slice(&v.pos.x.to_le_bytes());
+            out.extend_from_slice(&v.pos.y.to_le_bytes());
+            out.extend_from_slice(&v.uv.x.to_le_bytes());
+            out.extend_from_slice(&v.uv.y.to_le_bytes());
+            out.extend_from_slice(&v.color.to_array());
+        }
+        for &idx in &mesh.indices {
+            out.extend_from_slice(&idx.to_le_bytes());
         }
     }
+
+    out.extend_from_slice(&(actions_json.len() as u32).to_le_bytes());
+    out.extend_from_slice(actions_json);
+    out
+}
+
+fn android_keycode_to_egui(code: i32) -> Option<Key> {
+    Some(match code {
+        19 => Key::ArrowUp,
+        20 => Key::ArrowDown,
+        21 => Key::ArrowLeft,
+        22 => Key::ArrowRight,
+        61 => Key::Tab,
+        66 | 160 => Key::Enter,
+        67 => Key::Backspace,
+        111 => Key::Escape,
+        112 => Key::Delete,
+        122 => Key::Home,
+        123 => Key::End,
+        _ => return None,
+    })
 }
 
 #[cfg(target_os = "android")]
@@ -496,14 +651,59 @@ mod jni_exports {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeOnSurfaceCreated(
+        _env: EnvUnowned,
+        _this: JObject,
+    ) {
+        with_runtime(|rt| rt.on_surface_created());
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeSetSafeInsets(
+        _env: EnvUnowned,
+        _this: JObject,
+        top: jfloat,
+        bottom: jfloat,
+        left: jfloat,
+        right: jfloat,
+    ) {
+        with_runtime(|rt| rt.set_safe_insets(top, bottom, left, right));
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeTouch(
         _env: EnvUnowned,
         _this: JObject,
+        pointer_id: jint,
         action: jint,
+        is_primary: jboolean,
         x_dp: jfloat,
         y_dp: jfloat,
     ) {
-        with_runtime(|rt| rt.push_touch(action, x_dp, y_dp));
+        with_runtime(|rt| rt.push_touch(pointer_id, action, is_primary, x_dp, y_dp));
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeTextInput<'local>(
+        mut env: EnvUnowned<'local>,
+        _this: JObject<'local>,
+        text: JString<'local>,
+    ) {
+        let _ = env.with_env(|env| -> jni::errors::Result<()> {
+            let s = text.try_to_string(env).unwrap_or_default();
+            with_runtime(|rt| rt.push_text(s));
+            Ok(())
+        });
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeKeyEvent(
+        _env: EnvUnowned,
+        _this: JObject,
+        key_code: jint,
+        pressed: jboolean,
+    ) {
+        with_runtime(|rt| rt.push_key(key_code, pressed));
     }
 
     #[unsafe(no_mangle)]
@@ -531,24 +731,47 @@ mod jni_exports {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeRenderFrame<'local>(
+    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeToggleSidebar(
+        _env: EnvUnowned,
+        _this: JObject,
+    ) -> jboolean {
+        with_runtime(|rt| rt.toggle_sidebar()).unwrap_or(false)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeSetInStream<'local>(
+        mut env: EnvUnowned<'local>,
+        _this: JObject<'local>,
+        in_stream: jboolean,
+        host_name: JString<'local>,
+        route_label: JString<'local>,
+    ) {
+        let _ = env.with_env(|env| -> jni::errors::Result<()> {
+            let host = host_name.try_to_string(env).unwrap_or_default();
+            let route = route_label.try_to_string(env).unwrap_or_default();
+            with_runtime(|rt| rt.set_in_stream(in_stream, &host, &route));
+            Ok(())
+        });
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeRenderGlFrame<
+        'local,
+    >(
         mut env: EnvUnowned<'local>,
         _this: JObject<'local>,
         width: jint,
         height: jint,
         density: jfloat,
-        rgba_out: JByteArray<'local>,
-    ) -> JString<'local> {
-        env.with_env(|env| -> jni::errors::Result<JString<'local>> {
+        max_texture_side: jint,
+    ) -> JByteArray<'local> {
+        env.with_env(|env| -> jni::errors::Result<JByteArray<'local>> {
             let w = width.max(1) as u32;
             let h = height.max(1) as u32;
-            let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
-            let actions = with_runtime(|rt| rt.render_frame(w, h, density, &mut buf))
+            let max_tex = max_texture_side.max(2048) as u32;
+            let pkt = with_runtime(|rt| rt.render_gl_frame(w, h, density, max_tex))
                 .unwrap_or_default();
-            let signed: Vec<i8> = buf.into_iter().map(|b| b as i8).collect();
-            let _ = rgba_out.set_region(env, 0, &signed);
-            let json = serde_json::to_string(&actions).unwrap_or_else(|_| "[]".into());
-            env.new_string(json)
+            env.byte_array_from_slice(&pkt)
         })
         .resolve::<jni::errors::LogErrorAndDefault>()
     }
@@ -558,19 +781,64 @@ mod jni_exports {
 mod tests {
     use super::*;
 
+    fn read_u32(buf: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+    }
+
+    fn read_f32(buf: &[u8], off: usize) -> f32 {
+        f32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+    }
+
     #[test]
-    fn android_runtime_renders_egui_and_imports_toml_cleanly() {
+    fn gl_packet_uses_native_dpi_uploads_atlas_once_and_reuploads_on_surface_recreate() {
         let dir = std::env::temp_dir().join(format!(
-            "pf-android-ui-test-{}",
+            "pf-android-gl-test-{}",
             pf_custom_client_core::model::new_id("a")
         ));
         let mut rt = AndroidCustomRuntime::open(dir.clone()).unwrap();
+        rt.set_safe_insets(32.0, 24.0, 0.0, 0.0);
         rt.set_accessibility_active(true);
-        rt.import_toml("OfficeMesh", "[network_identity]\nnetwork_name=\"office\"\n".into());
-        let mut rgba = vec![0u8; 400 * 240 * 4];
-        let actions = rt.render_frame(400, 240, 1.5, &mut rgba);
-        assert!(actions.is_empty());
-        assert!(rgba.iter().any(|&b| b > 0));
+        rt.import_toml(
+            "OfficeMesh",
+            "[network_identity]\nnetwork_name=\"office\"\n".into(),
+        );
+
+        // Phone portrait: 1080x2400 @ 3.0x density -> 360x800 dp.
+        let pkt1 = rt.render_gl_frame(1080, 2400, 3.0, 4096);
+        assert_eq!(read_u32(&pkt1, 0), GL_PACKET_MAGIC);
+        assert!((read_f32(&pkt1, 12) - 3.0).abs() < 1e-4);
+        let tex_set_1 = read_u32(&pkt1, 16);
+        let mesh_count_1 = read_u32(&pkt1, 24);
+        assert!(tex_set_1 >= 1, "first frame must upload font atlas");
+        assert!(mesh_count_1 >= 1, "first frame must emit UI meshes");
+
+        // Second idle frame on same GL context must NOT re-upload the full atlas.
+        let pkt2 = rt.render_gl_frame(1080, 2400, 3.0, 4096);
+        assert_eq!(read_u32(&pkt2, 0), GL_PACKET_MAGIC);
+        let tex_set_2 = read_u32(&pkt2, 16);
+        assert_eq!(tex_set_2, 0, "steady frame should skip texture uploads");
+        assert!(pkt2.len() < pkt1.len(), "steady packet must stay compact");
+
+        // Simulating GL context recreation (rotation / resume) forces full texture re-upload.
+        rt.on_surface_created();
+        let pkt3 = rt.render_gl_frame(2560, 1600, 2.0, 4096);
+        assert_eq!(read_u32(&pkt3, 0), GL_PACKET_MAGIC);
+        assert!((read_f32(&pkt3, 12) - 2.0).abs() < 1e-4);
+        assert!(
+            read_u32(&pkt3, 16) >= 1,
+            "surface recreate must re-upload live font atlas"
+        );
+
+        // Touch & text input events are queued and consumed cleanly.
+        rt.push_touch(0, 0, true, 180.0, 400.0);
+        rt.push_touch(0, 2, true, 180.0, 320.0);
+        rt.push_touch(0, 1, true, 180.0, 320.0);
+        rt.push_text("abc".into());
+        rt.push_key(67, true);
+        rt.push_key(67, false);
+        let pkt4 = rt.render_gl_frame(1080, 2400, 3.0, 4096);
+        assert_eq!(read_u32(&pkt4, 0), GL_PACKET_MAGIC);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

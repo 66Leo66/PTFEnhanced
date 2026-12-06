@@ -22,7 +22,7 @@ use punktfunk_core::hud::StatsSnapshot;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Resolved stream launch specification handed from `PtfEnhancedOverlay` to `run_browse`'s callback.
 #[derive(Clone, Debug)]
@@ -78,6 +78,7 @@ pub struct PtfEnhancedOverlay {
     vk_surface: Option<EguiVkSurface>,
     pending_events: Vec<egui::Event>,
     modifiers: egui::Modifiers,
+    start_time: Instant,
     last_scale: f32,
     pending_actions: VecDeque<OverlayAction>,
     pending_custom: VecDeque<CustomStreamCommand>,
@@ -114,6 +115,7 @@ impl PtfEnhancedOverlay {
             vk_surface: None,
             pending_events: Vec::new(),
             modifiers: egui::Modifiers::default(),
+            start_time: Instant::now(),
             last_scale: 1.0,
             pending_actions: VecDeque::new(),
             pending_custom: VecDeque::new(),
@@ -765,15 +767,22 @@ impl Overlay for PtfEnhancedOverlay {
             }
         }
 
-        let raw_input = egui::RawInput {
+        let mut raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(ctx.width as f32 / scale, ctx.height as f32 / scale),
             )),
+            time: Some(self.start_time.elapsed().as_secs_f64()),
+            max_texture_side: Some(4096),
             events: std::mem::take(&mut self.pending_events),
             modifiers: self.modifiers,
             ..Default::default()
         };
+        raw_input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(scale);
 
         let mut raised = Vec::new();
         let data_snapshot = self.store.data().clone();
@@ -786,10 +795,10 @@ impl Overlay for PtfEnhancedOverlay {
 
         self.execute_actions(raised);
         self.rasterizer.apply_textures(&out.textures_delta);
-        let primitives = self.egui_ctx.tessellate(out.shapes, scale);
+        let primitives = self.egui_ctx.tessellate(out.shapes, out.pixels_per_point);
         let (pixels, rects) = self
             .rasterizer
-            .rasterize(ctx.width, ctx.height, scale, &primitives);
+            .rasterize(ctx.width, ctx.height, out.pixels_per_point, &primitives);
 
         self.last_width = ctx.width;
         self.last_height = ctx.height;

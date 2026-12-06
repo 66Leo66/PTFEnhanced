@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- All foreground geometry stays strictly within the 66x66dp safe zone (21..87) -->
+
+    <!-- Outer rounded monitor bezel -->
+    <path
+        android:pathData="M31,31 L77,31 Q83,31 83,37 L83,65 Q83,71 77,71 L31,71 Q25,71 25,65 L25,37 Q25,31 31,31 Z"
+        android:strokeWidth="4.2"
+        android:strokeLineJoin="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:endX="83"
+                android:endY="71"
+                android:startX="25"
+                android:startY="31"
+                android:type="linear">
+                <item android:color="#FF60A5FA" android:offset="0.0" />
+                <item android:color="#FF3B82F6" android:offset="0.55" />
+                <item android:color="#FF22D3EE" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle inner display surface fill -->
+    <path
+        android:fillColor="#FF111B2E"
+        android:pathData="M31,34.5 L77,34.5 Q79.5,34.5 79.5,37 L79.5,65 Q79.5,67.5 77,67.5 L31,67.5 Q28.5,67.5 28.5,65 L28.5,37 Q28.5,34.5 31,34.5 Z" />
+
+    <!-- Crisp stream play chevron inside the monitor -->
+    <path android:pathData="M45,42 L66,51 L45,60 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="66"
+                android:endY="60"
+                android:startX="45"
+                android:startY="42"
+                android:type="linear">
+                <item android:color="#FFF8FAFC" android:offset="0.0" />
+                <item android:color="#FF93C5FD" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Low-latency mesh signal dot (emerald accent) at top-right of screen -->
+    <path
+        android:fillColor="#FF10B981"
+        android:pathData="M71.5,39.5 m-3,0 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0" />
+
+    <!-- Monitor stand neck + clean horizontal base -->
+    <path
+        android:fillColor="#FF3B82F6"
+        android:pathData="M50.5,71 L57.5,71 L57.5,77.5 L50.5,77.5 Z" />
+    <path
+        android:fillColor="#FF60A5FA"
+        android:pathData="M40,76.5 L68,76.5 Q70,76.5 70,78.5 Q70,80.5 68,80.5 L40,80.5 Q38,80.5 38,78.5 Q38,76.5 40,76.5 Z" />
+</vector>

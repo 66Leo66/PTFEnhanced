@@ -1,7 +1,6 @@
-//! Cross-platform CJK fallback font loading for egui (Windows, Android, Linux, macOS).
+//! Cross-platform CJK and vector symbol fallback font loading for egui.
 //!
-//! Ensures Chinese/Japanese/Korean host names, UI labels, and file paths render crisply without
-//! missing-glyph tofu boxes on both portable Windows and sideloaded Android builds.
+//! Ensures CJK text and UI icon glyphs render crisply without tofu boxes on Windows and Android.
 
 use egui::{FontData, FontDefinitions, FontFamily};
 use std::path::Path;
@@ -15,8 +14,11 @@ const SYSTEM_CJK_CANDIDATES: &[&str] = &[
     r"C:\Windows\Fonts\malgun.ttf",
     r"C:\Windows\Fonts\simhei.ttf",
     r"C:\Windows\Fonts\simsun.ttc",
-    // Android 10+
+    // Android 10+ (AOSP, Pixel, Xiaomi/HyperOS, Huawei/Honor, OPPO/Vivo/OnePlus, Samsung)
     "/system/fonts/NotoSansCJK-Regular.ttc",
+    "/system/fonts/MiSansVF.ttf",
+    "/system/fonts/HarmonyOS_Sans_SC.ttf",
+    "/system/fonts/SourceHanSansCN-Regular.otf",
     "/system/fonts/NotoSerifCJK-Regular.ttc",
     "/system/fonts/DroidSansFallback.ttf",
     // Linux
@@ -30,38 +32,74 @@ const SYSTEM_CJK_CANDIDATES: &[&str] = &[
     "/System/Library/Fonts/Hiragino Sans GB.ttc",
 ];
 
-/// Install default fonts plus a CJK fallback font (caller-provided bundled bytes or OS system font).
+/// Vector outline symbol fonts (avoiding bitmap emoji fonts) for sharp UI icons on all platforms.
+const SYSTEM_SYMBOL_CANDIDATES: &[&str] = &[
+    // Windows
+    r"C:\Windows\Fonts\seguisym.ttf",
+    // Android 10+
+    "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf",
+    "/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf",
+    "/system/fonts/NotoSansSymbols-Regular.ttf",
+    // Linux
+    "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    // macOS
+    "/System/Library/Fonts/Apple Symbols.ttf",
+];
+
+/// Install default fonts plus CJK and vector symbol fallbacks.
 pub fn install_fonts(ctx: &egui::Context, bundled_cjk_bytes: Option<Vec<u8>>) -> bool {
     let mut defs = FontDefinitions::default();
-    let cjk_bytes = bundled_cjk_bytes.or_else(load_system_cjk_font);
+    let cjk_bytes = bundled_cjk_bytes.or_else(|| load_first_font(SYSTEM_CJK_CANDIDATES, "CJK"));
 
     let loaded = if let Some(bytes) = cjk_bytes {
-        defs.font_data
-            .insert("cjk_fallback".to_owned(), FontData::from_owned(bytes).into());
-        defs.families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .push("cjk_fallback".to_owned());
-        defs.families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .push("cjk_fallback".to_owned());
+        push_fallback(&mut defs, "cjk_fallback", bytes);
         true
     } else {
         tracing::warn!("no system CJK fallback font found; CJK glyphs may render as fallback boxes");
         false
     };
 
+    // Load up to two vector symbol fonts (Android splits NotoSansSymbols into two subsets).
+    let mut sym_idx = 0usize;
+    for path in SYSTEM_SYMBOL_CANDIDATES {
+        let p = Path::new(path);
+        if p.is_file() {
+            if let Ok(bytes) = std::fs::read(p) {
+                tracing::info!(font = path, bytes = bytes.len(), "loaded symbol fallback font");
+                push_fallback(&mut defs, &format!("sym_fallback_{sym_idx}"), bytes);
+                sym_idx += 1;
+                if sym_idx >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+
     ctx.set_fonts(defs);
     loaded
 }
 
-fn load_system_cjk_font() -> Option<Vec<u8>> {
-    for path in SYSTEM_CJK_CANDIDATES {
+fn push_fallback(defs: &mut FontDefinitions, name: &str, bytes: Vec<u8>) {
+    defs.font_data
+        .insert(name.to_owned(), FontData::from_owned(bytes).into());
+    defs.families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .push(name.to_owned());
+    defs.families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .push(name.to_owned());
+}
+
+fn load_first_font(candidates: &[&str], kind: &str) -> Option<Vec<u8>> {
+    for path in candidates {
         let p = Path::new(path);
         if p.is_file() {
             if let Ok(bytes) = std::fs::read(p) {
-                tracing::info!(font = path, bytes = bytes.len(), "loaded CJK fallback font");
+                tracing::info!(font = path, bytes = bytes.len(), kind, "loaded fallback font");
                 return Some(bytes);
             }
         }

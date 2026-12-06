@@ -81,7 +81,7 @@ pub fn render_stream_overlay(
     state: &mut AppUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    render_stats_hud(ctx, &state.overlay);
+    render_stats_hud(ctx, state);
 
     if state.overlay.sidebar_open {
         render_slide_over_sidebar(ctx, state, actions);
@@ -90,15 +90,17 @@ pub fn render_stream_overlay(
     }
 }
 
-fn render_stats_hud(ctx: &egui::Context, overlay: &StreamOverlayState) {
+fn render_stats_hud(ctx: &egui::Context, state: &AppUiState) {
+    let overlay = &state.overlay;
     let mode = overlay.live_prefs.stats_hud;
     if mode == StatsHudMode::Off {
         return;
     }
     let t = &overlay.telemetry;
+    let insets = state.safe_insets;
     egui::Area::new("ptfenhanced_stats_hud".into())
         .order(Order::Foreground)
-        .fixed_pos(Pos2::new(14.0, 14.0))
+        .fixed_pos(Pos2::new(14.0 + insets.left, 14.0 + insets.top))
         .interactable(false)
         .show(ctx, |ui| {
             Frame::new()
@@ -141,13 +143,15 @@ fn render_assistive_dock(
     actions: &mut Vec<UiAction>,
 ) {
     let screen = ctx.screen_rect();
+    let insets = state.safe_insets;
     let pill_size = Vec2::new(78.0, 38.0);
     let edge_pad = 10.0;
-    let y = (screen.height() * state.overlay.dock_y_ratio)
-        .clamp(48.0, (screen.height() - pill_size.y - 48.0).max(48.0));
+    let min_y = (32.0 + insets.top).max(16.0);
+    let max_y = (screen.height() - pill_size.y - 32.0 - insets.bottom).max(min_y);
+    let y = (screen.height() * state.overlay.dock_y_ratio).clamp(min_y, max_y);
     let x = match state.overlay.dock_edge {
-        DockEdge::Left => screen.left() + edge_pad,
-        DockEdge::Right => (screen.right() - pill_size.x - edge_pad).max(edge_pad),
+        DockEdge::Left => screen.left() + edge_pad + insets.left,
+        DockEdge::Right => (screen.right() - pill_size.x - edge_pad - insets.right).max(edge_pad),
     };
 
     let idle_secs = state.overlay.last_dock_interaction.elapsed().as_secs_f32();
@@ -225,19 +229,37 @@ fn render_slide_over_sidebar(
     state: &mut AppUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    let side = match state.overlay.dock_edge {
-        DockEdge::Left => egui::panel::Side::Left,
-        DockEdge::Right => egui::panel::Side::Right,
+    let insets = state.safe_insets;
+    let (side, margin) = match state.overlay.dock_edge {
+        DockEdge::Left => (
+            egui::panel::Side::Left,
+            Margin {
+                left: (14.0 + insets.left).round().clamp(0.0, 120.0) as i8,
+                right: 14,
+                top: (14.0 + insets.top).round().clamp(0.0, 120.0) as i8,
+                bottom: (14.0 + insets.bottom).round().clamp(0.0, 120.0) as i8,
+            },
+        ),
+        DockEdge::Right => (
+            egui::panel::Side::Right,
+            Margin {
+                left: 14,
+                right: (14.0 + insets.right).round().clamp(0.0, 120.0) as i8,
+                top: (14.0 + insets.top).round().clamp(0.0, 120.0) as i8,
+                bottom: (14.0 + insets.bottom).round().clamp(0.0, 120.0) as i8,
+            },
+        ),
     };
+    let sidebar_w = SIDEBAR_WIDTH.min((ctx.screen_rect().width() * 0.85).max(240.0));
 
     egui::SidePanel::new(side, "ptfenhanced_stream_sidebar")
-        .exact_width(SIDEBAR_WIDTH)
+        .exact_width(sidebar_w)
         .resizable(false)
         .frame(
             Frame::new()
                 .fill(theme::SIDEBAR_BG)
                 .stroke(Stroke::new(1.0, theme::OUTLINE_STRONG))
-                .inner_margin(Margin::same(14)),
+                .inner_margin(margin),
         )
         .show(ctx, |ui| {
             // 1. Header — Connection Status Badge
@@ -281,7 +303,7 @@ fn render_slide_over_sidebar(
             );
             ui.separator();
 
-            ScrollArea::vertical().show(ui, |ui| {
+            ScrollArea::vertical().drag_to_scroll(true).show(ui, |ui| {
                 // 2. Network & Quality
                 ui.label(
                     RichText::new("📶  Network & Quality")

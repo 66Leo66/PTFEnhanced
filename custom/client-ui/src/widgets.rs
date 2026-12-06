@@ -69,6 +69,35 @@ pub fn sidebar_action_button(
     ui.add(btn)
 }
 
+/// Equal-width bottom navigation item with stacked icon + label for compact portrait screens.
+pub fn bottom_nav_button(
+    ui: &mut Ui,
+    icon: &str,
+    label: &str,
+    active: bool,
+    width: f32,
+) -> egui::Response {
+    let (fill, stroke, text_color) = if active {
+        (
+            theme::PRIMARY_CONTAINER,
+            theme::ELECTRIC_BLUE,
+            theme::ON_PRIMARY_CONTAINER,
+        )
+    } else {
+        (theme::SURFACE_LOW, Color32::TRANSPARENT, theme::TEXT_MUTED)
+    };
+    let text = RichText::new(format!("{icon}\n{label}"))
+        .color(text_color)
+        .size(12.0)
+        .strong();
+    let btn = egui::Button::new(text)
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke))
+        .corner_radius(CornerRadius::same(8))
+        .min_size(egui::vec2(width, 46.0));
+    ui.add(btn)
+}
+
 /// Status badge pill with semantic tint.
 pub fn status_badge(ui: &mut Ui, icon: &str, text: &str, bg: Color32, fg: Color32) {
     Frame::new()
