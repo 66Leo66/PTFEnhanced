@@ -1,0 +1,53 @@
+name: PtfEnhancedIOS
+options:
+  bundleIdPrefix: io.unom.punktfunk
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+
+packages:
+  PunktfunkApple:
+    path: ../../clients/apple
+
+targets:
+  PtfEnhancedIOS:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: App
+    info:
+      path: Config/Info.plist
+    dependencies:
+      - package: PunktfunkApple
+        product: PunktfunkKit
+      - sdk: Metal.framework
+      - sdk: QuartzCore.framework
+      - sdk: VideoToolbox.framework
+      - sdk: AVFoundation.framework
+      - sdk: AudioToolbox.framework
+      - sdk: GameController.framework
+      - sdk: CoreText.framework
+      - sdk: CoreGraphics.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: Network.framework
+      - sdk: libresolv.tbd
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.unom.punktfunk.enhanced
+        PRODUCT_NAME: PtfEnhancedIOS
+        MARKETING_VERSION: "0.48.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.9"
+        SWIFT_OBJC_BRIDGING_HEADER: App/Bridging-Header.h
+        SUPPORTS_MACCATALYST: NO
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        DEVELOPMENT_TEAM: ""
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        GCSupportsGameMode: YES
+        ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: NO

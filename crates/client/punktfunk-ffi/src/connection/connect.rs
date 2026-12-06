@@ -841,8 +841,11 @@ pub struct PunktfunkConnectOpts {
     /// round to `refresh_hz`, asks for the whole rate.
     /// [`punktfunk_connection_refresh_mhz`] reads what the host delivers.
     pub refresh_mhz: u32,
+    /// Conservative wire MTU cap in bytes (e.g. `1240` over EasyTier `no_tun`). `0` leaves the
+    /// default MTU.
+    pub max_wire_mtu: u16,
     /// Always `0`. Fills what would otherwise be padding.
-    pub reserved7: u32,
+    pub reserved7: u16,
 }
 
 /// [`PunktfunkProfileUnlock::kind`]: the account password as typed.
@@ -1120,6 +1123,7 @@ impl Default for PunktfunkConnectOpts {
             screen_views: ptr::null(),
             host_screen: ptr::null(),
             refresh_mhz: 0,
+            max_wire_mtu: 0,
             reserved7: 0,
         }
     }
@@ -1462,6 +1466,7 @@ unsafe fn connect_params(
             let hook = PendingHook(f, o.on_pending_ctx as usize);
             std::sync::Arc::new(move || hook.call()) as std::sync::Arc<dyn Fn() + Send + Sync>
         }),
+        max_wire_mtu: (o.max_wire_mtu > 0).then_some(o.max_wire_mtu),
         // The rest stays default: Legacy coupling (embedders decode what the host answers),
         // no display volume, whole AUs (`PunktfunkFrame` cannot tell a part), no abort.
         ..punktfunk_core::client::ConnectParams::new(

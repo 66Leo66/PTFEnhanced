@@ -253,7 +253,7 @@ public final class StreamViewController: StreamViewControllerBase {
     /// without this the layer keeps its pre-resize aspect and stretches the new frame into it. Main.
     private var lastDecodedContentSize: CGSize?
 
-    var captureEnabled = true {
+    public var captureEnabled = true {
         didSet {
             guard captureEnabled != oldValue else { return }
             #if os(iOS) || os(visionOS)
@@ -269,6 +269,40 @@ public final class StreamViewController: StreamViewControllerBase {
             #endif
         }
     }
+
+    #if os(iOS) || os(visionOS)
+    /// Optional live override for pointer capture (Game Capture relative vs Desktop absolute).
+    public var pointerCaptureOverride: Bool? {
+        didSet {
+            guard pointerCaptureOverride != oldValue, isViewLoaded else { return }
+            setNeedsUpdateOfPrefersPointerLocked()
+            updatePointerLockChain()
+            syncPointerLock()
+        }
+    }
+
+    /// Attach a live session directly from a UIKit parent controller.
+    public func attach(
+        connection: PunktfunkConnection,
+        onFrame: (@Sendable (AccessUnit) -> Void)? = nil,
+        onSessionEnd: (@Sendable () -> Void)? = nil,
+        onDecodedSize: (@Sendable (Int, Int) -> Void)? = nil
+    ) {
+        self.onDecodedSize = onDecodedSize
+        start(connection: connection, onFrame: onFrame, onSessionEnd: onSessionEnd)
+    }
+
+    /// Tear down the active session from a UIKit parent controller.
+    public func detach() {
+        stop()
+    }
+
+    /// Show or hide the iOS soft keyboard targeting the remote stream.
+    public func toggleSoftKeyboard() {
+        guard isViewLoaded else { return }
+        streamView.setSoftKeyboardVisible(!streamView.isFirstResponder)
+    }
+    #endif
 
     private var streamView: StreamLayerUIView {
         // swiftlint:disable:next force_cast
@@ -318,7 +352,7 @@ public final class StreamViewController: StreamViewControllerBase {
     /// tier G — this device's input hardware — so no preset can move it); defaults to on when
     /// unset. iPad-only — gated again in `prefersPointerLocked`.
     private var pointerCaptureEnabled: Bool {
-        connection?.settings.pointerCapture ?? true
+        pointerCaptureOverride ?? connection?.settings.pointerCapture ?? true
     }
 
     /// Whether the pointer should be CAPTURED right now: iPad, capture engaged, the quick-action
@@ -625,7 +659,9 @@ public final class StreamViewController: StreamViewControllerBase {
         // also emits UIKit indirect events pinned at the lock point while GCMouse owns motion and
         // buttons, so this path is gated off (`gcMouseForwarding`). Otherwise a click sends twice.
         streamView.onPointerMoveAbs = { [weak self] p in
-            guard let self, self.inputCapture?.gcMouseForwarding == false else { return }
+            guard let self, self.captureEnabled, self.inputCapture?.gcMouseForwarding == false else {
+                return
+            }
             self.inputCapture?.sendMouseAbs(
                 x: p.x, y: p.y, surfaceWidth: p.w, surfaceHeight: p.h)
         }
@@ -650,7 +686,8 @@ public final class StreamViewController: StreamViewControllerBase {
         // Every scroll, wheel and trackpad, locked or not: UIKit applies Natural Scrolling, which
         // GCMouse's raw wheel does not, so the direction never changes with the lock.
         streamView.onScroll = { [weak self] dx, dy, source, phase in
-            self?.inputCapture?.sendScroll(dx: dx, dy: dy, source: source, phase: phase)
+            guard let self, self.captureEnabled else { return }
+            self.inputCapture?.sendScroll(dx: dx, dy: dy, source: source, phase: phase)
         }
         #if os(iOS)
         // Toward a touchpad host, Trackpad mode's fingers are its contacts (`refreshTouchpad`).

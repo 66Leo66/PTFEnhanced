@@ -1,0 +1,189 @@
+import CoreText
+import PunktfunkKit
+import UIKit
+
+/// Root UIKit container layering upstream `StreamViewController` underneath `EguiMetalView`.
+@MainActor
+final class RootContainerViewController: UIViewController {
+    private var eguiView: EguiMetalView?
+    private var coordinator: StreamSessionCoordinator?
+    private var keyboardInset: CGFloat = 0
+
+    override var prefersStatusBarHidden: Bool { true }
+    override var prefersHomeIndicatorAutoHidden: Bool { true }
+
+    override var childViewControllerForPointerLock: UIViewController? {
+        coordinator?.activeStreamController
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = UIColor(red: 0.04, green: 0.05, blue: 0.08, alpha: 1.0)
+
+        initializeRustRuntime()
+
+        guard let metalView = EguiMetalView() else {
+            fatalError("Metal is unavailable on this device")
+        }
+        metalView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(metalView)
+        NSLayoutConstraint.activate([
+            metalView.topAnchor.constraint(equalTo: view.topAnchor),
+            metalView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            metalView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            metalView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+        ])
+        eguiView = metalView
+
+        let coord = StreamSessionCoordinator(hostVC: self, eguiView: metalView)
+        coordinator = coord
+        metalView.onActions = { [weak coord] json in
+            coord?.handleActionsJson(json)
+        }
+
+        let nc = NotificationCenter.default
+        nc.addObserver(
+            self,
+            selector: #selector(onKeyboardFrameChange(_:)),
+            name: UIResponder.keyboardWillChangeFrameNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(onKeyboardWillHide(_:)),
+            name: UIResponder.keyboardWillHideNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(onDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(onWillEnterForeground),
+            name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        pushSafeInsets()
+    }
+
+    func mountStreamController(_ child: StreamViewController) {
+        addChild(child)
+        child.view.translatesAutoresizingMaskIntoConstraints = false
+        if let eguiView {
+            view.insertSubview(child.view, belowSubview: eguiView)
+        } else {
+            view.addSubview(child.view)
+        }
+        NSLayoutConstraint.activate([
+            child.view.topAnchor.constraint(equalTo: view.topAnchor),
+            child.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            child.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            child.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+        ])
+        child.didMove(toParent: self)
+        setNeedsUpdateOfPrefersPointerLocked()
+    }
+
+    func unmountStreamController(_ child: StreamViewController) {
+        child.willMove(toParent: nil)
+        child.view.removeFromSuperview()
+        child.removeFromParent()
+        setNeedsUpdateOfPrefersPointerLocked()
+    }
+
+    // MARK: - Rust Runtime & CoreText System CJK Font Discovery
+
+    private func initializeRustRuntime() {
+        let appSupport = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first!
+            .appendingPathComponent("PTFEnhanced", isDirectory: true)
+        try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
+
+        let deviceName = UIDevice.current.name
+        let locale = Locale.preferredLanguages.first ?? "en-US"
+        let cjkData = Self.loadSystemCjkFontBytes()
+
+        appSupport.path.withCString { dirC in
+            deviceName.withCString { devC in
+                locale.withCString { locC in
+                    if let cjkData, !cjkData.isEmpty {
+                        cjkData.withUnsafeBytes { buf in
+                            let ptr = buf.bindMemory(to: UInt8.self).baseAddress
+                            _ = pf_custom_ios_init(dirC, devC, locC, ptr, cjkData.count)
+                        }
+                    } else {
+                        _ = pf_custom_ios_init(dirC, devC, locC, nil, 0)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Resolve the system's Simplified Chinese UI font (PingFang SC) via CoreText so Chinese
+    /// glyphs render crisply without bundling a 15 MB TTF in the `.ipa`.
+    private static func loadSystemCjkFontBytes() -> Data? {
+        let baseFont = CTFontCreateUIFontForLanguage(.system, 16.0, "zh-Hans" as CFString)
+            ?? CTFontCreateWithName("PingFangSC-Regular" as CFString, 16.0, nil)
+        let fallback = CTFontCreateForString(baseFont, "中文主机设置" as CFString, CFRange(location: 0, length: 6))
+        for font in [fallback, baseFont] {
+            if let url = CTFontCopyAttribute(font, kCTFontURLAttribute) as? URL,
+               let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+               !data.isEmpty
+            {
+                return data
+            }
+        }
+        let candidates = [
+            "/System/Library/Fonts/LanguageSupport/PingFang.ttc",
+            "/System/Library/Fonts/Core/PingFang.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+        ]
+        for path in candidates {
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
+               !data.isEmpty
+            {
+                return data
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Insets & Lifecycle
+
+    private func pushSafeInsets() {
+        let sa = view.safeAreaInsets
+        let bottom = max(sa.bottom, keyboardInset)
+        pf_custom_ios_set_safe_insets(Float(sa.top), Float(bottom), Float(sa.left), Float(sa.right))
+        eguiView?.requestRedraw()
+    }
+
+    @objc private func onKeyboardFrameChange(_ note: Notification) {
+        guard let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else {
+            return
+        }
+        let local = view.convert(frame, from: nil)
+        keyboardInset = max(0, view.bounds.maxY - local.minY)
+        pushSafeInsets()
+    }
+
+    @objc private func onKeyboardWillHide(_ note: Notification) {
+        keyboardInset = 0
+        pushSafeInsets()
+    }
+
+    @objc private func onDidEnterBackground() {
+        eguiView?.pauseRendering()
+    }
+
+    @objc private func onWillEnterForeground() {
+        eguiView?.requestRedraw()
+    }
+}

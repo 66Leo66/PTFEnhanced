@@ -134,8 +134,8 @@ pub fn render_stream_overlay(
     } else {
         state.overlay.last_sidebar_rect = None;
         // Desktop windowed mode places the Menu button outside the stream in the top bar;
-        // fullscreen desktop and Android use the edge-docked pill.
-        if state.platform == PlatformKind::Android || state.overlay.is_fullscreen {
+        // fullscreen desktop and mobile platforms use the edge-docked pill.
+        if state.platform.is_mobile() || state.overlay.is_fullscreen {
             render_assistive_dock(ctx, state, actions);
         } else {
             state.overlay.last_dock_rect = None;
@@ -442,6 +442,7 @@ fn render_assistive_dock(
     egui::Area::new("ptfenhanced_assistive_dock".into())
         .order(Order::Foreground)
         .fixed_pos(Pos2::new(x, y))
+        .default_size(pill_size)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(pill_size, Sense::click_and_drag());
             state.overlay.last_dock_rect = Some(rect);
@@ -659,8 +660,8 @@ fn render_slide_over_sidebar(
                 ui.add_space(8.0);
                 ui.separator();
 
-                // Input (Android Soft Keyboard, Special Keys & Accessibility Status)
-                if state.platform == PlatformKind::Android {
+                // Input (mobile soft keyboard, special keys, and Android Accessibility status)
+                if state.platform.is_mobile() {
                     ui.label(
                         RichText::new(tr(
                             lang,
@@ -695,44 +696,46 @@ fn render_slide_over_sidebar(
                             }
                         }
                     });
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if state.android_accessibility_active {
-                            status_badge(
-                                ui,
-                                "✓",
-                                tr(
-                                    lang,
-                                    "Hardware Keyboard Capture: Active",
-                                    "外接键盘捕获：已启用",
-                                ),
-                                theme::SUCCESS_BG,
-                                theme::SUCCESS_FG,
-                            );
-                        } else {
-                            status_badge(
-                                ui,
-                                "⚠",
-                                tr(
-                                    lang,
-                                    "Hardware Keyboard Capture: Off",
-                                    "外接键盘捕获：未启用",
-                                ),
-                                theme::WARNING_BG,
-                                theme::WARNING_FG,
-                            );
-                            if icon_text_button(
-                                ui,
-                                "⚙",
-                                tr(lang, "Enable", "去开启"),
-                                ButtonTone::Primary,
-                            )
-                            .clicked()
-                            {
-                                actions.push(UiAction::OpenAndroidAccessibilitySettings);
+                    if state.platform == PlatformKind::Android {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if state.android_accessibility_active {
+                                status_badge(
+                                    ui,
+                                    "✓",
+                                    tr(
+                                        lang,
+                                        "Hardware Keyboard Capture: Active",
+                                        "外接键盘捕获：已启用",
+                                    ),
+                                    theme::SUCCESS_BG,
+                                    theme::SUCCESS_FG,
+                                );
+                            } else {
+                                status_badge(
+                                    ui,
+                                    "⚠",
+                                    tr(
+                                        lang,
+                                        "Hardware Keyboard Capture: Off",
+                                        "外接键盘捕获：未启用",
+                                    ),
+                                    theme::WARNING_BG,
+                                    theme::WARNING_FG,
+                                );
+                                if icon_text_button(
+                                    ui,
+                                    "⚙",
+                                    tr(lang, "Enable", "去开启"),
+                                    ButtonTone::Primary,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::OpenAndroidAccessibilitySettings);
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
                     ui.add_space(8.0);
                     ui.separator();
                 }

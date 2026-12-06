@@ -1267,6 +1267,7 @@ public final class PunktfunkConnection: @unchecked Sendable {
         screens: ScreenAsk = .none,
         showsScreens: Bool = false,
         unlock: ProfileUnlock? = nil,
+        maxWireMtu: UInt16 = 0,
         // Called once, on this thread, when the host answers that its operator is deciding about
         // this device; the connect then waits for that verdict instead of `timeoutMs`.
         onPending: (@Sendable () -> Void)? = nil
@@ -1306,6 +1307,7 @@ public final class PunktfunkConnection: @unchecked Sendable {
         opts.refresh_hz = refreshHz
         // The display's exact rate. The core drops one that is not `refreshHz`'s fraction.
         opts.refresh_mhz = refreshMilliHz
+        opts.max_wire_mtu = maxWireMtu
         opts.view_width = view?.width ?? 0
         opts.view_height = view?.height ?? 0
         opts.compositor = compositor.rawValue
@@ -1831,6 +1833,60 @@ public final class PunktfunkConnection: @unchecked Sendable {
         }
     }
 
+    /// Numeric snapshot of the last drained HUD window for custom telemetry HUDs.
+    public struct StreamStatsSample: Sendable {
+        public let windowMs: UInt32
+        public let receivedFps: Float
+        public let decodedFps: Float
+        public let presentedFps: Float
+        public let mbps: Float
+        public let decodeMs: Float
+        public let rttMs: Float
+        public let lossPct: Float
+        public let fecPct: UInt32
+    }
+
+    /// Read numeric metrics from the last drained HUD window, or nil after close.
+    public func hudSample() -> StreamStatsSample? {
+        withLiveHandle(or: nil) { h in
+            var raw = PunktfunkStatsSample()
+            guard punktfunk_connection_hud_sample(h, &raw) == statusOK else { return nil }
+            return StreamStatsSample(
+                windowMs: raw.window_ms,
+                receivedFps: raw.received_fps,
+                decodedFps: raw.decoded_fps,
+                presentedFps: raw.presented_fps,
+                mbps: raw.mbps,
+                decodeMs: raw.decode_ms,
+                rttMs: raw.rtt_ms,
+                lossPct: raw.loss_pct,
+                fecPct: raw.fec_pct
+            )
+        }
+    }
+
+    /// True when the connected host supports live StreamPolicy (DRS / FPS / bandwidth) updates.
+    public var supportsStreamPolicy: Bool {
+        withLiveHandle(or: false) { h in
+            punktfunk_connection_supports_stream_policy(h)
+        }
+    }
+
+    /// Push live adaptive bandwidth, target FPS, and pre-encode DRS scale to the host.
+    @discardableResult
+    public func setStreamPolicy(
+        maxFps: UInt32,
+        scalePct: UInt8,
+        bandwidthMode: UInt8,
+        targetKbps: UInt32
+    ) -> Bool {
+        withLiveHandle(or: false) { h in
+            punktfunk_connection_set_stream_policy(
+                h, maxFps, scalePct, bandwidthMode, targetKbps
+            ) == statusOK
+        }
+    }
+
     /// The last drained window as overlay lines at `tier`, in the Advanced vocabulary when
     /// `advanced`. Empty after close.
     public func hudLines(tier: StatsVerbosity, advanced: Bool, facts: HudFacts) -> [HudLine] {
@@ -2318,6 +2374,11 @@ public final class PunktfunkConnection: @unchecked Sendable {
         withLiveHandle(or: ()) { h in
             _ = punktfunk_connection_send_input(h, &ev)
         }
+    }
+
+    /// Send a single Windows virtual-key press or release without importing `PunktfunkCore`.
+    public func sendKey(vk: UInt32, down: Bool) {
+        send(InputEvents.key(vk, down: down))
     }
 
     /// Send one stylus sample batch (≤ `PUNKTFUNK_PEN_BATCH_MAX`, oldest first) on the pen

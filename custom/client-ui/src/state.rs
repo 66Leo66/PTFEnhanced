@@ -12,6 +12,14 @@ use pf_custom_client_core::{
 pub enum PlatformKind {
     Desktop,
     Android,
+    Ios,
+}
+
+impl PlatformKind {
+    /// True on touch-first mobile/tablet platforms (Android and iOS/iPadOS).
+    pub const fn is_mobile(self) -> bool {
+        matches!(self, Self::Android | Self::Ios)
+    }
 }
 
 /// System bar, display cutout, and IME safe-area insets in logical points (dp).

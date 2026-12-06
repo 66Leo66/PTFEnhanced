@@ -814,6 +814,103 @@ pub unsafe extern "C" fn punktfunk_connection_disconnect_quit(c: *mut PunktfunkC
     });
 }
 
+/// Numeric telemetry from the last drained HUD window (`punktfunk_connection_hud_drain`).
+#[cfg(feature = "quic")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PunktfunkStatsSample {
+    pub window_ms: u32,
+    pub received_fps: f32,
+    pub decoded_fps: f32,
+    pub presented_fps: f32,
+    pub mbps: f32,
+    pub decode_ms: f32,
+    pub rtt_ms: f32,
+    pub loss_pct: f32,
+    pub fec_pct: u32,
+}
+
+/// Copy numeric metrics from the last drained HUD window into `out`.
+///
+/// # Safety
+/// `c` is a valid connection handle; `out` is non-null and writable.
+#[cfg(feature = "quic")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn punktfunk_connection_hud_sample(
+    c: *const PunktfunkConnection,
+    out: *mut PunktfunkStatsSample,
+) -> PunktfunkStatus {
+    if out.is_null() {
+        return PunktfunkStatus::NullPointer;
+    }
+    with_conn!(c => {
+        let snap = lock_recover(&c.hud_snap).clone();
+        let recv_plus_lost = snap.received.saturating_add(snap.lost);
+        let fec_pct = if recv_plus_lost > 0 {
+            ((u64::from(snap.fec) * 100) / u64::from(recv_plus_lost)).min(100) as u32
+        } else {
+            0
+        };
+        let sample = PunktfunkStatsSample {
+            window_ms: snap.window_ms,
+            received_fps: snap.received_fps() as f32,
+            decoded_fps: snap.decoded_fps().unwrap_or(0.0) as f32,
+            presented_fps: snap.presented_fps().unwrap_or(0.0) as f32,
+            mbps: snap.mbps() as f32,
+            decode_ms: snap.decode.mean_us as f32 / 1000.0,
+            rtt_ms: snap.rtt_us.map_or(0.0, |u| u as f32 / 1000.0),
+            loss_pct: snap.lost_pct() as f32,
+            fec_pct,
+        };
+        // SAFETY: `out` was null-checked above and is caller-owned.
+        unsafe { *out = sample };
+        PunktfunkStatus::Ok
+    })
+}
+
+/// True when the connected host advertised `FEATURE_STREAM_POLICY` (live DRS / bitrate / FPS).
+///
+/// # Safety
+/// `c` is null or a valid connection handle.
+#[cfg(feature = "quic")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn punktfunk_connection_supports_stream_policy(
+    c: *const PunktfunkConnection,
+) -> bool {
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller handle or null; `as_ref` never dereferences null.
+        unsafe { c.as_ref() }.is_some_and(|c| c.inner.supports_stream_policy())
+    }))
+    .unwrap_or(false)
+}
+
+/// Push live adaptive bandwidth, target FPS, and pre-encode DRS scale preferences.
+///
+/// # Safety
+/// `c` is a valid connection handle.
+#[cfg(feature = "quic")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn punktfunk_connection_set_stream_policy(
+    c: *const PunktfunkConnection,
+    max_fps: u32,
+    scale_pct: u8,
+    bandwidth_mode: u8,
+    target_kbps: u32,
+) -> PunktfunkStatus {
+    with_conn!(c => {
+        let policy = punktfunk_core::quic::StreamPolicy {
+            max_fps,
+            scale_pct,
+            bandwidth_mode,
+            target_kbps,
+        };
+        match c.inner.set_stream_policy(policy) {
+            Ok(()) => PunktfunkStatus::Ok,
+            Err(e) => e.status(),
+        }
+    })
+}
+
 /// Close the connection and free the handle (joins the internal threads). NULL is a no-op.
 ///
 /// # Safety

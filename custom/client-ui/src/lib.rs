@@ -1,10 +1,11 @@
-//! Shared cross-platform `egui` UI (`custom/client-ui`) for Windows portable and Android clients.
+//! Shared cross-platform `egui` UI (`custom/client-ui`) for Windows, Android, and i(Pad)OS clients.
 
 pub mod fonts;
 pub mod i18n;
 pub mod launcher;
 pub mod modals;
 pub mod overlay;
+pub mod pfg1;
 pub mod state;
 pub mod theme;
 pub mod widgets;
@@ -513,5 +514,45 @@ mod tests {
             assert!(actions.is_empty());
         });
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn ios_platform_renders_launcher_dock_and_sidebar_cleanly() {
+        let ctx = egui::Context::default();
+        theme::apply_ptfenhanced_theme(&ctx);
+        theme::apply_mobile_metrics(&ctx);
+        fonts::install_fonts(&ctx, None);
+
+        let data = sample_data();
+        let status_fn = |_: &str| EasyTierStatus::ManualWarm;
+        let tel_fn = |_: &str| Some(sample_telemetry());
+        let mut state = AppUiState::new(PlatformKind::Ios);
+
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 768.0),
+            )),
+            ..Default::default()
+        };
+
+        state.active_tab = ActiveTab::Settings;
+        let _ = ctx.run(raw(), |c| {
+            let _ = render_ui(c, &mut state, &data, &status_fn, &tel_fn);
+        });
+
+        state.in_stream = true;
+        state.overlay.sidebar_open = false;
+        let _ = ctx.run(raw(), |c| {
+            let _ = render_ui(c, &mut state, &data, &status_fn, &tel_fn);
+        });
+        assert!(state.overlay.last_dock_rect.is_some());
+
+        state.overlay.sidebar_open = true;
+        let out = ctx.run(raw(), |c| {
+            let _ = render_ui(c, &mut state, &data, &status_fn, &tel_fn);
+        });
+        assert!(!out.shapes.is_empty());
+        assert!(state.overlay.last_sidebar_rect.is_some());
     }
 }

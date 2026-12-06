@@ -1,0 +1,30 @@
+[package]
+name = "pf-custom-ios-native"
+description = "Unified i(Pad)OS static library: punktfunk C ABI plus shared custom/client-ui (egui) and custom/client-core (no-tun EasyTier + failover)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "pf_custom_ios_native"
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = []
+easytier-embed = ["pf-custom-client-core/easytier-embed"]
+
+[dependencies]
+punktfunk-ffi = { path = "../../../crates/client/punktfunk-ffi", features = ["quic"] }
+pf-custom-client-core = { path = "../../client-core" }
+pf-custom-client-ui = { path = "../../client-ui" }
+punktfunk-core = { path = "../../../crates/core/punktfunk-core", features = ["quic", "serde"] }
+egui = "0.31"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+tracing = "0.1"
+
+[lints]
+workspace = true

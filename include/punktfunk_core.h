@@ -476,7 +476,7 @@
 //
 // The wire is versioned by ALPN, not by this. Pin the integer in `punktfunk-ffi`
 // (`abi_version_is_pinned`). Per-bump notes live in `CHANGELOG.md`.
-#define PUNKTFUNK_ABI_VERSION 75
+#define PUNKTFUNK_ABI_VERSION 76
 
 // This client silenced its own speakers (`client::NativeClient::set_audio_muted`). The host
 // keeps sending, so a session joined to the same sink still hears the game.
@@ -1260,6 +1260,19 @@
 // Longest [`SessionPreset::name`] in UTF-8 bytes.
 #define PRESET_NAME_MAX 64
 
+// Conservative default wire MTU when streaming through an EasyTier `no_tun` tunnel.
+#define EASYTIER_DEFAULT_WIRE_MTU 1240
+
+// Minimum and maximum configurable EasyTier wire MTU bounds.
+#define EASYTIER_MIN_WIRE_MTU 1200
+
+#define EASYTIER_MAX_WIRE_MTU 1280
+
+// Bandwidth control mode carried in [`StreamPolicy`].
+#define BANDWIDTH_MODE_AUTO 0
+
+#define BANDWIDTH_MODE_FIXED 1
+
 #define PUNKTFUNK_MSG_PAIR_REQUEST 16
 
 #define PUNKTFUNK_MSG_PAIR_CHALLENGE 17
@@ -1321,6 +1334,22 @@
 // 64 KiB write size.
 #define PUNKTFUNK_CLIP_CHUNK (64 * 1024)
 #endif
+
+// Default Argon2id parameters (19 MiB, 2 iterations, 1 lane) — memory-hard yet fast on mobile.
+#define MASTER_KDF_M_COST (19 * 1024)
+
+#define MASTER_KDF_T_COST 2
+
+#define MASTER_KDF_P_COST 1
+
+// Safe client-side bounds for host-supplied Argon2id parameters.
+#define MASTER_KDF_M_MIN (4 * 1024)
+
+#define MASTER_KDF_M_MAX (64 * 1024)
+
+#define MASTER_KDF_T_MAX 6
+
+#define MASTER_KDF_P_MAX 4
 
 // Consecutive no-output AUs that force a keyframe request. 3 ≈ 50 ms at 60 Hz: skip a one-frame
 // decoder hiccup, still recover a lost initial IDR before the picture stays dark.
@@ -1403,6 +1432,9 @@
 // `PATH_SHRANK_CLOSE_CODE`.
 #define PROFILE_LOCKED_CLOSE_CODE 116
 
+// Client is not paired and opted out of operator approval parking.
+#define PAIR_UNPAIRED_CLOSE_CODE 117
+
 // Under-render floor; presenter upscales.
 #define PUNKTFUNK_MIN_SCALE 0.5
 
@@ -1462,6 +1494,7 @@ enum PunktfunkStatus
     PUNKTFUNK_STATUS_REJECTED_SEAT_OCCUPIED = -35,
     PUNKTFUNK_STATUS_REJECTED_SEAT_UNAVAILABLE = -36,
     PUNKTFUNK_STATUS_REJECTED_PROFILE_LOCKED = -37,
+    PUNKTFUNK_STATUS_REJECTED_UNPAIRED = -38,
     PUNKTFUNK_STATUS_PANIC = -99,
 };
 #ifndef __cplusplus
@@ -1926,8 +1959,11 @@ typedef struct {
     // round to `refresh_hz`, asks for the whole rate.
     // [`punktfunk_connection_refresh_mhz`] reads what the host delivers.
     uint32_t refresh_mhz;
+    // Conservative wire MTU cap in bytes (e.g. `1240` over EasyTier `no_tun`). `0` leaves the
+    // default MTU.
+    uint16_t max_wire_mtu;
     // Always `0`. Fills what would otherwise be padding.
-    uint32_t reserved7;
+    uint16_t reserved7;
 } PunktfunkConnectOpts;
 #endif
 
@@ -2327,6 +2363,21 @@ typedef struct {
     uint8_t n_findings;
     PunktfunkHealthFinding findings[PUNKTFUNK_HEALTH_FINDINGS_MAX];
 } PunktfunkHealthReport;
+
+#if defined(PUNKTFUNK_FEATURE_QUIC)
+// Numeric telemetry from the last drained HUD window (`punktfunk_connection_hud_drain`).
+typedef struct {
+    uint32_t window_ms;
+    float received_fps;
+    float decoded_fps;
+    float presented_fps;
+    float mbps;
+    float decode_ms;
+    float rtt_ms;
+    float loss_pct;
+    uint32_t fec_pct;
+} PunktfunkStatsSample;
+#endif
 
 // One buffer the embedder lent for an AU, filled in by [`PunktfunkAuMemory::take`].
 typedef struct {
@@ -4364,6 +4415,35 @@ PunktfunkStatus punktfunk_connection_network_check(const PunktfunkConnection *c,
 // # Safety
 // `c` was returned by [`punktfunk_connect`] and remains valid until `punktfunk_connection_close`.
 void punktfunk_connection_disconnect_quit(PunktfunkConnection *c);
+#endif
+
+#if defined(PUNKTFUNK_FEATURE_QUIC)
+// Copy numeric metrics from the last drained HUD window into `out`.
+//
+// # Safety
+// `c` is a valid connection handle; `out` is non-null and writable.
+PunktfunkStatus punktfunk_connection_hud_sample(const PunktfunkConnection *c,
+                                                PunktfunkStatsSample *out);
+#endif
+
+#if defined(PUNKTFUNK_FEATURE_QUIC)
+// True when the connected host advertised `FEATURE_STREAM_POLICY` (live DRS / bitrate / FPS).
+//
+// # Safety
+// `c` is null or a valid connection handle.
+bool punktfunk_connection_supports_stream_policy(const PunktfunkConnection *c);
+#endif
+
+#if defined(PUNKTFUNK_FEATURE_QUIC)
+// Push live adaptive bandwidth, target FPS, and pre-encode DRS scale preferences.
+//
+// # Safety
+// `c` is a valid connection handle.
+PunktfunkStatus punktfunk_connection_set_stream_policy(const PunktfunkConnection *c,
+                                                       uint32_t max_fps,
+                                                       uint8_t scale_pct,
+                                                       uint8_t bandwidth_mode,
+                                                       uint32_t target_kbps);
 #endif
 
 #if defined(PUNKTFUNK_FEATURE_QUIC)

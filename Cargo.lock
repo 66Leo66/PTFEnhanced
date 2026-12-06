@@ -5385,6 +5385,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "pf-custom-ios-native"
+version = "0.48.0"
+dependencies = [
+ "anyhow",
+ "egui",
+ "pf-custom-client-core",
+ "pf-custom-client-ui",
+ "punktfunk-core",
+ "punktfunk-ffi",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "pf-dmabuf"
 version = "0.48.0"
 dependencies = [
