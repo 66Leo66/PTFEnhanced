@@ -1,6 +1,6 @@
-//! Modal dialogs: Connecting Progress (Sequential Failover), Master-Password Pairing, Add Host.
+//! Modal dialogs: Connecting Progress (Sequential Failover), Pairing (Master Password / Host PIN), Add Host.
 
-use crate::state::{AppUiState, UiAction};
+use crate::state::{AppUiState, PairingMethod, UiAction};
 use crate::theme;
 use crate::widgets::{icon_text_button, mono_pill, status_badge, ButtonTone};
 use egui::{Align2, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke};
@@ -16,7 +16,6 @@ fn modal_bounds(ctx: &egui::Context, state: &AppUiState, max_w: f32) -> (f32, f3
     let avail_w = (screen.width() - insets.left - insets.right - 24.0).max(260.0);
     let avail_h = (screen.height() - insets.top - insets.bottom - 48.0).max(200.0);
     let width = avail_w.min(max_w);
-    // Shift center slightly toward the visible area when IME or top/bottom bars are asymmetric.
     let offset_y = (insets.top - insets.bottom) * 0.5;
     (width, avail_h, egui::vec2(0.0, offset_y))
 }
@@ -93,37 +92,27 @@ fn render_connecting_modal(
                             .inner_margin(Margin::symmetric(10, 8))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "[{}/{}] {}",
-                                                step.attempt_index,
-                                                step.total_attempts,
-                                                step.summary
-                                            ))
-                                            .strong()
-                                            .size(13.0),
-                                        );
-                                        ui.label(
-                                            RichText::new(&step.detail)
-                                                .size(12.0)
-                                                .color(theme::TEXT_MUTED),
-                                        );
-                                    });
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            status_badge(ui, badge_icon, badge_txt, bg, fg);
-                                        },
-                                    );
-                                });
+                                ui.label(
+                                    RichText::new(format!(
+                                        "[{}/{}] {}",
+                                        step.attempt_index, step.total_attempts, step.summary
+                                    ))
+                                    .strong()
+                                    .size(13.0),
+                                );
+                                ui.label(
+                                    RichText::new(&step.detail)
+                                        .size(12.0)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                                ui.add_space(4.0);
+                                status_badge(ui, badge_icon, badge_txt, bg, fg);
                             });
                         ui.add_space(6.0);
                     }
 
                     ui.add_space(8.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.horizontal(|ui| {
                         if icon_text_button(ui, "✕", "Cancel", ButtonTone::Danger).clicked() {
                             actions.push(UiAction::CancelConnect);
                             state.connecting_modal = None;
@@ -163,17 +152,55 @@ fn render_pairing_modal(
                 .max_height(max_h)
                 .drag_to_scroll(true)
                 .show(ui, |ui| {
-                    let reason_text = match modal.reason {
-                        AuthErrorKind::Unpaired => {
-                            "This device is not paired with the host. Enter the host Master Password to pair over QUIC (SPAKE2)."
+                    // Dual-mode selector: Master Password (PTFEnhanced Host) or Host PIN (Official & PTFEnhanced).
+                    ui.horizontal_wrapped(|ui| {
+                        if icon_text_button(
+                            ui,
+                            "🔑",
+                            "Master Password",
+                            if modal.method == PairingMethod::MasterPassword {
+                                ButtonTone::ActiveSegment
+                            } else {
+                                ButtonTone::Secondary
+                            },
+                        )
+                        .clicked()
+                        {
+                            modal.method = PairingMethod::MasterPassword;
+                            modal.error_message = None;
                         }
-                        AuthErrorKind::CredentialExpired => {
-                            "Your credential for this host has expired. Re-enter the Master Password to renew trust (host & addresses preserved)."
+                        if icon_text_button(
+                            ui,
+                            "🔢",
+                            "Host PIN",
+                            if modal.method == PairingMethod::HostPin {
+                                ButtonTone::ActiveSegment
+                            } else {
+                                ButtonTone::Secondary
+                            },
+                        )
+                        .clicked()
+                        {
+                            modal.method = PairingMethod::HostPin;
+                            modal.error_message = None;
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    let reason_text = match (modal.method, modal.reason) {
+                        (PairingMethod::MasterPassword, AuthErrorKind::Unpaired) => {
+                            "PTFEnhanced Host: enter the host Master Password to pair directly over QUIC (SPAKE2)."
+                        }
+                        (PairingMethod::MasterPassword, AuthErrorKind::CredentialExpired) => {
+                            "Your credential has expired. Re-enter the Master Password to renew trust (host & addresses preserved)."
+                        }
+                        (PairingMethod::HostPin, _) => {
+                            "Official Punktfunk / Web PIN: open the host web console (Devices → Pair with PIN) and enter the PIN below."
                         }
                     };
                     ui.label(
                         RichText::new(reason_text)
-                            .size(13.0)
+                            .size(12.5)
                             .color(theme::TEXT_MUTED),
                     );
                     ui.add_space(8.0);
@@ -185,7 +212,7 @@ fn render_pairing_modal(
                         } else {
                             "⌁"
                         },
-                        &format!("Reachable Address: {}", modal.address.endpoint_display()),
+                        &format!("Address: {}", modal.address.endpoint_display()),
                     );
                     if let Some(ref fp) = modal.verified_fingerprint {
                         ui.add_space(4.0);
@@ -193,77 +220,119 @@ fn render_pairing_modal(
                         status_badge(
                             ui,
                             "✓",
-                            &format!("Pinned Host Fingerprint: SHA256:{short}..."),
+                            &format!("Pinned: SHA256:{short}..."),
                             theme::SUCCESS_BG,
                             theme::SUCCESS_FG,
                         );
                     }
 
                     ui.add_space(10.0);
-                    ui.label(RichText::new("Host Master Password").strong().size(13.0));
-                    let pw_w = (ui.available_width() - 96.0).max(160.0);
-                    ui.horizontal(|ui| {
-                        let edit = egui::TextEdit::singleline(&mut modal.password_input)
-                            .password(!modal.reveal_password)
-                            .desired_width(pw_w)
-                            .hint_text("Enter host master password");
-                        let resp = ui.add(edit);
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            if !modal.password_input.is_empty() && !modal.submitting {
+                    match modal.method {
+                        PairingMethod::MasterPassword => {
+                            ui.label(RichText::new("Host Master Password").strong().size(13.0));
+                            let pw_w = (ui.available_width() - 96.0).max(140.0);
+                            ui.horizontal(|ui| {
+                                let edit = egui::TextEdit::singleline(&mut modal.password_input)
+                                    .password(!modal.reveal_password)
+                                    .desired_width(pw_w)
+                                    .hint_text("Enter host master password");
+                                let resp = ui.add(edit);
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    && !modal.password_input.is_empty()
+                                    && !modal.submitting
+                                {
+                                    modal.submitting = true;
+                                    modal.error_message = None;
+                                    actions.push(UiAction::SubmitMasterPair {
+                                        host_id: modal.host_id.clone(),
+                                        address: modal.address.clone(),
+                                        password: modal.password_input.clone(),
+                                        ttl_choice: modal.ttl_choice,
+                                    });
+                                }
+                                if icon_text_button(
+                                    ui,
+                                    "👁",
+                                    if modal.reveal_password { "Hide" } else { "Show" },
+                                    ButtonTone::Secondary,
+                                )
+                                .clicked()
+                                {
+                                    modal.reveal_password = !modal.reveal_password;
+                                }
+                            });
+
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Credential Validity").strong().size(13.0));
+                            ui.horizontal_wrapped(|ui| {
+                                for ttl in CredentialTtlChoice::ALL {
+                                    let icon = match ttl {
+                                        CredentialTtlChoice::Hours24 => "⏱",
+                                        CredentialTtlChoice::Days7 => "📅",
+                                        CredentialTtlChoice::Days30 => "🗓",
+                                        CredentialTtlChoice::NoExpire => "∞",
+                                    };
+                                    let tone = if modal.ttl_choice == ttl {
+                                        ButtonTone::ActiveSegment
+                                    } else {
+                                        ButtonTone::Secondary
+                                    };
+                                    if icon_text_button(ui, icon, ttl.label(), tone).clicked() {
+                                        modal.ttl_choice = ttl;
+                                    }
+                                }
+                            });
+                        }
+                        PairingMethod::HostPin => {
+                            ui.label(RichText::new("Host Pairing PIN").strong().size(13.0));
+                            let edit = egui::TextEdit::singleline(&mut modal.pin_input)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Enter 4-6 digit PIN from host console");
+                            let resp = ui.add(edit);
+                            if resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                && !modal.pin_input.trim().is_empty()
+                                && !modal.submitting
+                            {
                                 modal.submitting = true;
-                                actions.push(UiAction::SubmitMasterPair {
+                                modal.error_message = None;
+                                actions.push(UiAction::SubmitPinPair {
                                     host_id: modal.host_id.clone(),
                                     address: modal.address.clone(),
-                                    password: modal.password_input.clone(),
-                                    ttl_choice: modal.ttl_choice,
+                                    pin: modal.pin_input.trim().to_string(),
                                 });
                             }
                         }
-                        if icon_text_button(
-                            ui,
-                            "👁",
-                            if modal.reveal_password {
-                                "Hide"
-                            } else {
-                                "Reveal"
-                            },
-                            ButtonTone::Secondary,
-                        )
-                        .clicked()
-                        {
-                            modal.reveal_password = !modal.reveal_password;
-                        }
-                    });
-
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("Credential Validity").strong().size(13.0));
-                    ui.horizontal_wrapped(|ui| {
-                        for ttl in CredentialTtlChoice::ALL {
-                            let icon = match ttl {
-                                CredentialTtlChoice::Hours24 => "⏱",
-                                CredentialTtlChoice::Days7 => "📅",
-                                CredentialTtlChoice::Days30 => "🗓",
-                                CredentialTtlChoice::NoExpire => "∞",
-                            };
-                            let tone = if modal.ttl_choice == ttl {
-                                ButtonTone::ActiveSegment
-                            } else {
-                                ButtonTone::Secondary
-                            };
-                            if icon_text_button(ui, icon, ttl.label(), tone).clicked() {
-                                modal.ttl_choice = ttl;
-                            }
-                        }
-                    });
+                    }
 
                     if let Some(ref err) = modal.error_message {
                         ui.add_space(8.0);
-                        status_badge(ui, "⚠", err, theme::DANGER_BG, theme::DANGER_FG);
+                        Frame::new()
+                            .fill(theme::DANGER_BG)
+                            .stroke(Stroke::new(1.0, theme::DANGER))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(format!("⚠  {err}"))
+                                        .size(12.0)
+                                        .color(theme::DANGER_FG),
+                                );
+                            });
                     }
 
                     ui.add_space(12.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let can_submit = !modal.password_input.is_empty() && !modal.submitting;
+                    ui.horizontal_wrapped(|ui| {
+                        let can_submit = match modal.method {
+                            PairingMethod::MasterPassword => {
+                                !modal.password_input.is_empty() && !modal.submitting
+                            }
+                            PairingMethod::HostPin => {
+                                !modal.pin_input.trim().is_empty() && !modal.submitting
+                            }
+                        };
                         ui.add_enabled_ui(can_submit, |ui| {
                             if icon_text_button(
                                 ui,
@@ -278,12 +347,24 @@ fn render_pairing_modal(
                             .clicked()
                             {
                                 modal.submitting = true;
-                                actions.push(UiAction::SubmitMasterPair {
-                                    host_id: modal.host_id.clone(),
-                                    address: modal.address.clone(),
-                                    password: modal.password_input.clone(),
-                                    ttl_choice: modal.ttl_choice,
-                                });
+                                modal.error_message = None;
+                                match modal.method {
+                                    PairingMethod::MasterPassword => {
+                                        actions.push(UiAction::SubmitMasterPair {
+                                            host_id: modal.host_id.clone(),
+                                            address: modal.address.clone(),
+                                            password: modal.password_input.clone(),
+                                            ttl_choice: modal.ttl_choice,
+                                        });
+                                    }
+                                    PairingMethod::HostPin => {
+                                        actions.push(UiAction::SubmitPinPair {
+                                            host_id: modal.host_id.clone(),
+                                            address: modal.address.clone(),
+                                            pin: modal.pin_input.trim().to_string(),
+                                        });
+                                    }
+                                }
                             }
                         });
                         if icon_text_button(ui, "✕", "Cancel", ButtonTone::Secondary).clicked() {
@@ -412,7 +493,7 @@ fn render_add_host_modal(
                         ui.add(
                             egui::TextEdit::singleline(&mut draft.first_port_text)
                                 .desired_width(72.0)
-                                .hint_text("47990"),
+                                .hint_text("9777"),
                         );
                     });
 
@@ -425,7 +506,7 @@ fn render_add_host_modal(
                     );
 
                     ui.add_space(12.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let valid = !draft.name.trim().is_empty()
                             && !draft.first_host_or_ip.trim().is_empty()
                             && (!draft.first_is_easytier || !draft.first_et_net_id.is_empty());

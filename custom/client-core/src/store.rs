@@ -45,21 +45,41 @@ impl ClientStore {
     }
 
     pub fn open(dir: PathBuf) -> Result<Self> {
+        Self::open_with_device_name(dir, None)
+    }
+
+    /// Open store and initialize `settings.device_name` from `default_device_name` on first run
+    /// (or if still unset/generic), e.g., Android device model or desktop hostname.
+    pub fn open_with_device_name(
+        dir: PathBuf,
+        default_device_name: Option<&str>,
+    ) -> Result<Self> {
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
         let config_path = dir.join(CONFIG_FILE);
-        let data = if config_path.exists() {
+        let existed = config_path.exists();
+        let mut data: ClientConfigData = if existed {
             let raw = std::fs::read_to_string(&config_path)
                 .with_context(|| format!("read {}", config_path.display()))?;
             serde_json::from_str(&raw).unwrap_or_default()
         } else {
             ClientConfigData::default()
         };
+        if let Some(hint) = default_device_name.map(str::trim).filter(|s| !s.is_empty()) {
+            let cur = data.settings.device_name.trim();
+            if !existed || cur.is_empty() || cur == "PTFEnhanced-Client" {
+                data.settings.device_name = hint.to_string();
+            }
+        }
         let identity = load_or_create_identity(&dir)?;
-        Ok(Self {
+        let store = Self {
             dir,
             data,
             identity,
-        })
+        };
+        if !existed {
+            let _ = store.save();
+        }
+        Ok(store)
     }
 
     pub fn dir(&self) -> &Path {

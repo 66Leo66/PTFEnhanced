@@ -46,20 +46,100 @@ pub struct ConnectingModalState {
     pub steps: Vec<ConnectProgress>,
 }
 
-/// Master-password pairing / renewal modal opened when a reachable host returns
-/// `Unpaired` or `CredentialExpired`.
+/// Authentication mechanism selected inside the pairing modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PairingMethod {
+    #[default]
+    MasterPassword,
+    HostPin,
+}
+
+/// Pairing / credential renewal modal opened when a host is unpaired or expired.
 #[derive(Clone, Debug)]
 pub struct PairingModalState {
     pub host_id: String,
     pub host_name: String,
     pub address: HostAddress,
     pub reason: AuthErrorKind,
+    pub method: PairingMethod,
     pub verified_fingerprint: Option<String>,
     pub password_input: String,
+    pub pin_input: String,
     pub reveal_password: bool,
     pub ttl_choice: CredentialTtlChoice,
     pub submitting: bool,
     pub error_message: Option<String>,
+}
+
+/// Text-editable numeric draft for Client Settings (avoids clunky touch sliders).
+#[derive(Clone, Debug)]
+pub struct SettingsFormDraft {
+    pub device_name: String,
+    pub sidebar_hotkey: String,
+    pub direct_timeout_ms: String,
+    pub easytier_cold_timeout_ms: String,
+    pub easytier_warm_timeout_ms: String,
+    pub easytier_keepalive_secs: String,
+    pub easytier_wire_mtu: String,
+}
+
+impl SettingsFormDraft {
+    pub fn from_settings(s: &AppSettings) -> Self {
+        Self {
+            device_name: s.device_name.clone(),
+            sidebar_hotkey: s.sidebar_hotkey.clone(),
+            direct_timeout_ms: s.direct_timeout_ms.to_string(),
+            easytier_cold_timeout_ms: s.easytier_cold_timeout_ms.to_string(),
+            easytier_warm_timeout_ms: s.easytier_warm_timeout_ms.to_string(),
+            easytier_keepalive_secs: s.easytier_keepalive_secs.to_string(),
+            easytier_wire_mtu: s.easytier_wire_mtu.to_string(),
+        }
+    }
+
+    pub fn to_settings(&self, base: &AppSettings) -> AppSettings {
+        AppSettings {
+            device_name: if self.device_name.trim().is_empty() {
+                base.device_name.clone()
+            } else {
+                self.device_name.trim().to_string()
+            },
+            sidebar_hotkey: if self.sidebar_hotkey.trim().is_empty() {
+                base.sidebar_hotkey.clone()
+            } else {
+                self.sidebar_hotkey.trim().to_string()
+            },
+            direct_timeout_ms: self
+                .direct_timeout_ms
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(base.direct_timeout_ms)
+                .clamp(500, 10_000),
+            easytier_cold_timeout_ms: self
+                .easytier_cold_timeout_ms
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(base.easytier_cold_timeout_ms)
+                .clamp(4_000, 15_000),
+            easytier_warm_timeout_ms: self
+                .easytier_warm_timeout_ms
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(base.easytier_warm_timeout_ms)
+                .clamp(1_000, 8_000),
+            easytier_keepalive_secs: self
+                .easytier_keepalive_secs
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(base.easytier_keepalive_secs)
+                .clamp(60, 600),
+            easytier_wire_mtu: self
+                .easytier_wire_mtu
+                .trim()
+                .parse::<u16>()
+                .unwrap_or(base.easytier_wire_mtu)
+                .clamp(1200, 1280),
+        }
+    }
 }
 
 /// Inline form state for adding or editing a [`HostAddress`].
@@ -123,12 +203,22 @@ pub enum UiAction {
         host_id: String,
         address_id: String,
     },
+    OpenPairModal {
+        host_id: String,
+        address: HostAddress,
+        prefer_pin: bool,
+    },
     CancelConnect,
     SubmitMasterPair {
         host_id: String,
         address: HostAddress,
         password: String,
         ttl_choice: CredentialTtlChoice,
+    },
+    SubmitPinPair {
+        host_id: String,
+        address: HostAddress,
+        pin: String,
     },
 
     // EasyTier TOML profiles
@@ -173,7 +263,7 @@ pub struct AppUiState {
     pub et_toml_draft: String,
 
     // Settings draft
-    pub settings_draft: Option<AppSettings>,
+    pub settings_draft: Option<SettingsFormDraft>,
 
     // Android hardware keyboard AccessibilityService live status
     pub android_accessibility_active: bool,
@@ -219,6 +309,41 @@ impl AppUiState {
             self.et_name_draft = filename_stem.to_string();
         }
         self.et_toml_draft = toml_text;
+    }
+
+    /// Navigate one level back (Android system back gesture / button).
+    /// Returns `true` if handled in-app, `false` when already on the root launcher screen.
+    pub fn handle_back(&mut self) -> bool {
+        if self.in_stream {
+            // Toggle sidebar instead of abruptly killing the live stream on accidental edge-swipe.
+            self.overlay.toggle_sidebar();
+            return true;
+        }
+        if self.add_host_modal.is_some() {
+            self.add_host_modal = None;
+            return true;
+        }
+        if self.pairing_modal.is_some() {
+            self.pairing_modal = None;
+            return true;
+        }
+        if self.connecting_modal.is_some() {
+            self.connecting_modal = None;
+            return true;
+        }
+        if self.address_draft.is_some() {
+            self.address_draft = None;
+            return true;
+        }
+        if self.selected_host_id.is_some() {
+            self.selected_host_id = None;
+            return true;
+        }
+        if self.active_tab != ActiveTab::Hosts {
+            self.active_tab = ActiveTab::Hosts;
+            return true;
+        }
+        false
     }
 
     /// True whenever the in-stream sidebar is expanded and pointer capture should be released.

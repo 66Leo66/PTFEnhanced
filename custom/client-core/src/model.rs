@@ -355,10 +355,24 @@ fn default_easytier_mtu() -> u16 {
 fn default_sidebar_hotkey() -> String {
     "Ctrl+Alt+Shift+O".to_string()
 }
+pub fn system_default_device_name() -> String {
+    if let Ok(name) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "PTFEnhanced-Client".to_string()
+}
+
 fn default_device_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "PTFEnhanced-Client".to_string())
+    system_default_device_name()
 }
 
 impl Default for AppSettings {

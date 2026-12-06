@@ -1,6 +1,8 @@
 //! Launcher screens: Hosts Home, Host Detail & Multi-Address List, EasyTier TOML Manager, Settings.
 
-use crate::state::{ActiveTab, AddHostDraft, AddressDraft, AppUiState, PlatformKind, UiAction};
+use crate::state::{
+    ActiveTab, AddHostDraft, AddressDraft, AppUiState, PlatformKind, SettingsFormDraft, UiAction,
+};
 use crate::theme;
 use crate::widgets::{
     bottom_nav_button, card_frame, icon_text_button, icon_toggle_row, mono_pill, status_badge,
@@ -72,29 +74,22 @@ pub fn render_launcher(
                                         .corner_radius(CornerRadius::same(6))
                                         .inner_margin(Margin::symmetric(12, 8))
                                         .show(ui, |ui| {
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.label(
-                                                    RichText::new(format!("⚠  {err}"))
-                                                        .color(theme::DANGER_FG),
-                                                );
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        if icon_text_button(
-                                                            ui,
-                                                            "✕",
-                                                            "Dismiss",
-                                                            ButtonTone::Secondary,
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            state.banner_error = None;
-                                                        }
-                                                    },
-                                                );
-                                            });
+                                            ui.set_min_width(ui.available_width());
+                                            ui.label(
+                                                RichText::new(format!("⚠  {err}"))
+                                                    .color(theme::DANGER_FG),
+                                            );
+                                            ui.add_space(6.0);
+                                            if icon_text_button(
+                                                ui,
+                                                "✕",
+                                                "Dismiss",
+                                                ButtonTone::Secondary,
+                                            )
+                                            .clicked()
+                                            {
+                                                state.banner_error = None;
+                                            }
                                         });
                                     ui.add_space(10.0);
                                 }
@@ -157,7 +152,7 @@ fn render_top_bar(
                 .inner_margin(margin),
         )
         .show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("◉  PTFEnhanced")
                         .size(if compact { 16.5 } else { 17.5 })
@@ -367,21 +362,36 @@ fn render_host_card(
 ) {
     card_frame().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new(format!("🖥  {}", host.name)).size(16.0).strong());
-                let types: Vec<&str> = host
-                    .addresses
-                    .iter()
-                    .map(|a| if a.is_easytier() { "EasyTier" } else { "Direct" })
-                    .collect();
-                let summary = format!("{} address(es): {}", host.addresses.len(), types.join(", "));
-                ui.label(RichText::new(summary).size(12.0).color(theme::TEXT_MUTED));
+        let narrow = ui.available_width() < 420.0;
+        if narrow {
+            ui.label(RichText::new(format!("🖥  {}", host.name)).size(16.0).strong());
+            let types: Vec<&str> = host
+                .addresses
+                .iter()
+                .map(|a| if a.is_easytier() { "EasyTier" } else { "Direct" })
+                .collect();
+            let summary = format!("{} address(es): {}", host.addresses.len(), types.join(", "));
+            ui.label(RichText::new(summary).size(12.0).color(theme::TEXT_MUTED));
+            ui.add_space(4.0);
+            render_credential_badge(ui, host, now_unix);
+        } else {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(format!("🖥  {}", host.name)).size(16.0).strong());
+                    let types: Vec<&str> = host
+                        .addresses
+                        .iter()
+                        .map(|a| if a.is_easytier() { "EasyTier" } else { "Direct" })
+                        .collect();
+                    let summary =
+                        format!("{} address(es): {}", host.addresses.len(), types.join(", "));
+                    ui.label(RichText::new(summary).size(12.0).color(theme::TEXT_MUTED));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    render_credential_badge(ui, host, now_unix);
+                });
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                render_credential_badge(ui, host, now_unix);
-            });
-        });
+        }
 
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
@@ -410,11 +420,21 @@ fn render_host_card(
 
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
-            let connect_icon = if host.is_paired() { "▶" } else { "🔑" };
-            if icon_text_button(ui, connect_icon, "Connect", ButtonTone::Primary).clicked() {
+            if icon_text_button(ui, "▶", "Connect", ButtonTone::Primary).clicked() {
                 actions.push(UiAction::ConnectAuto(host.id.clone()));
             }
-            if icon_text_button(ui, "☰", "Addresses / Edit", ButtonTone::Secondary).clicked() {
+            if !host.is_paired() {
+                if let Some(first_addr) = host.addresses.first() {
+                    if icon_text_button(ui, "🔑", "Pair", ButtonTone::Secondary).clicked() {
+                        actions.push(UiAction::OpenPairModal {
+                            host_id: host.id.clone(),
+                            address: first_addr.clone(),
+                            prefer_pin: false,
+                        });
+                    }
+                }
+            }
+            if icon_text_button(ui, "☰", "Edit", ButtonTone::Secondary).clicked() {
                 state.selected_host_id = Some(host.id.clone());
                 state.host_name_draft = host.name.clone();
                 state.address_draft = None;
@@ -462,78 +482,100 @@ fn render_host_detail(
 ) {
     let mut updated = host.clone();
     let mut dirty = false;
+    let narrow = ui.available_width() < 560.0;
 
+    // Row 1: Back button + Host Name + Credential status
     ui.horizontal_wrapped(|ui| {
-        if icon_text_button(ui, "←", "Back to Hosts", ButtonTone::Secondary).clicked() {
+        if icon_text_button(ui, "←", "Back", ButtonTone::Secondary).clicked() {
             state.selected_host_id = None;
             state.address_draft = None;
             return;
         }
-        ui.add_space(6.0);
-        ui.label(RichText::new(&host.name).size(20.0).strong());
+        ui.add_space(4.0);
+        ui.label(RichText::new(&host.name).size(19.0).strong());
         render_credential_badge(ui, host, now_unix_secs());
+    });
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icon_text_button(ui, "▶", "Connect Auto", ButtonTone::Primary).clicked() {
-                actions.push(UiAction::ConnectAuto(host.id.clone()));
+    ui.add_space(8.0);
+    // Row 2: Host-level actions in clean left-to-right wrapped flow (zero overlap)
+    ui.horizontal_wrapped(|ui| {
+        if icon_text_button(ui, "▶", "Connect Auto", ButtonTone::Primary).clicked() {
+            actions.push(UiAction::ConnectAuto(host.id.clone()));
+        }
+        if !host.is_paired() {
+            if let Some(first_addr) = host.addresses.first() {
+                if icon_text_button(ui, "🔑", "Pair Host", ButtonTone::Secondary).clicked() {
+                    actions.push(UiAction::OpenPairModal {
+                        host_id: host.id.clone(),
+                        address: first_addr.clone(),
+                        prefer_pin: false,
+                    });
+                }
             }
-            if host.is_paired()
-                && icon_text_button(ui, "🔓", "Forget Trust", ButtonTone::Secondary).clicked()
-            {
-                actions.push(UiAction::ForgetHostCredential(host.id.clone()));
-            }
-            if icon_text_button(ui, "🗑", "Delete Host", ButtonTone::Danger).clicked() {
-                actions.push(UiAction::DeleteHost(host.id.clone()));
-                state.selected_host_id = None;
-            }
-        });
+        } else if icon_text_button(ui, "🔓", "Forget Trust", ButtonTone::Secondary).clicked() {
+            actions.push(UiAction::ForgetHostCredential(host.id.clone()));
+        }
+        if icon_text_button(ui, "🗑", "Delete Host", ButtonTone::Danger).clicked() {
+            actions.push(UiAction::DeleteHost(host.id.clone()));
+            state.selected_host_id = None;
+        }
     });
 
     ui.add_space(12.0);
     card_frame().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        let input_w = ui.available_width().min(240.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Host Display Name").strong());
-            if ui
-                .add(egui::TextEdit::singleline(&mut state.host_name_draft).desired_width(input_w))
-                .changed()
-            {}
+        ui.label(RichText::new("Host Display Name").strong());
+        ui.add_space(4.0);
+        if narrow {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.host_name_draft)
+                    .desired_width(f32::INFINITY),
+            );
             if state.host_name_draft.trim() != host.name
                 && !state.host_name_draft.trim().is_empty()
-                && icon_text_button(ui, "💾", "Save Name", ButtonTone::Primary).clicked()
             {
-                updated.name = state.host_name_draft.trim().to_string();
-                dirty = true;
+                ui.add_space(6.0);
+                if icon_text_button(ui, "💾", "Save Name", ButtonTone::Primary).clicked() {
+                    updated.name = state.host_name_draft.trim().to_string();
+                    dirty = true;
+                }
             }
-        });
+        } else {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.host_name_draft).desired_width(260.0),
+                );
+                if state.host_name_draft.trim() != host.name
+                    && !state.host_name_draft.trim().is_empty()
+                    && icon_text_button(ui, "💾", "Save Name", ButtonTone::Primary).clicked()
+                {
+                    updated.name = state.host_name_draft.trim().to_string();
+                    dirty = true;
+                }
+            });
+        }
     });
 
     ui.add_space(12.0);
     // Ordered Multi-Address List
     card_frame().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Connection Priority Order").size(16.0).strong());
-                ui.label(
-                    RichText::new(
-                        "Addresses are tried top-to-bottom during automatic failover. All addresses share one pinned credential.",
-                    )
-                    .size(12.0)
-                    .color(theme::TEXT_MUTED),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icon_text_button(ui, "+", "Add Address", ButtonTone::Primary).clicked() {
-                    let mut draft = AddressDraft::default();
-                    if let Some(first_et) = profiles.first() {
-                        draft.et_net_id = first_et.id.clone();
-                    }
-                    state.address_draft = Some(draft);
-                }
-            });
-        });
+        ui.label(RichText::new("Connection Priority Order").size(16.0).strong());
+        ui.label(
+            RichText::new(
+                "Addresses are tried top-to-bottom during automatic failover. All addresses share one pinned credential.",
+            )
+            .size(12.0)
+            .color(theme::TEXT_MUTED),
+        );
+        ui.add_space(8.0);
+        if icon_text_button(ui, "+", "Add Address", ButtonTone::Primary).clicked() {
+            let mut draft = AddressDraft::default();
+            if let Some(first_et) = profiles.first() {
+                draft.et_net_id = first_et.id.clone();
+            }
+            state.address_draft = Some(draft);
+        }
 
         ui.add_space(10.0);
         let len = updated.addresses.len();
@@ -546,8 +588,10 @@ fn render_host_detail(
                 .fill(theme::SURFACE_LOW)
                 .stroke(Stroke::new(1.0, theme::OUTLINE))
                 .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(12, 8))
+                .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    // Row 1: Priority index + address type badge + endpoint pill + note
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(format!("#{}", idx + 1))
@@ -555,17 +599,6 @@ fn render_host_detail(
                                 .strong()
                                 .color(theme::ELECTRIC_BLUE),
                         );
-                        if idx > 0
-                            && icon_text_button(ui, "↑", "Up", ButtonTone::Secondary).clicked()
-                        {
-                            move_up = Some(idx);
-                        }
-                        if idx + 1 < len
-                            && icon_text_button(ui, "↓", "Down", ButtonTone::Secondary).clicked()
-                        {
-                            move_down = Some(idx);
-                        }
-
                         match addr {
                             HostAddress::Direct {
                                 label, host, port, ..
@@ -607,52 +640,73 @@ fn render_host_detail(
                                 }
                             }
                         }
+                    });
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_text_button(ui, "🗑", "Delete", ButtonTone::Danger).clicked() {
-                                remove_idx = Some(idx);
-                            }
-                            if icon_text_button(ui, "✎", "Edit", ButtonTone::Secondary).clicked() {
-                                state.address_draft = Some(match addr {
-                                    HostAddress::Direct {
-                                        id,
-                                        label,
-                                        host,
-                                        port,
-                                    } => AddressDraft {
-                                        editing_id: Some(id.clone()),
-                                        is_easytier: false,
-                                        label: label.clone().unwrap_or_default(),
-                                        host_or_ip: host.clone(),
-                                        et_net_id: profiles
-                                            .first()
-                                            .map(|p| p.id.clone())
-                                            .unwrap_or_default(),
-                                        port_text: port.to_string(),
-                                    },
-                                    HostAddress::EasyTier {
-                                        id,
-                                        label,
-                                        et_net_id,
-                                        et_ip,
-                                        port,
-                                    } => AddressDraft {
-                                        editing_id: Some(id.clone()),
-                                        is_easytier: true,
-                                        label: label.clone().unwrap_or_default(),
-                                        host_or_ip: et_ip.clone(),
-                                        et_net_id: et_net_id.clone(),
-                                        port_text: port.to_string(),
-                                    },
-                                });
-                            }
-                            if icon_text_button(ui, "▶", "Connect", ButtonTone::Primary).clicked() {
-                                actions.push(UiAction::ConnectSpecific {
-                                    host_id: host.id.clone(),
-                                    address_id: addr.id().to_string(),
-                                });
-                            }
-                        });
+                    ui.add_space(8.0);
+                    // Row 2: Clean non-overlapping action row
+                    ui.horizontal_wrapped(|ui| {
+                        if icon_text_button(ui, "▶", "Connect", ButtonTone::Primary).clicked() {
+                            actions.push(UiAction::ConnectSpecific {
+                                host_id: host.id.clone(),
+                                address_id: addr.id().to_string(),
+                            });
+                        }
+                        if !host.is_paired()
+                            && icon_text_button(ui, "🔑", "Pair", ButtonTone::Secondary).clicked()
+                        {
+                            actions.push(UiAction::OpenPairModal {
+                                host_id: host.id.clone(),
+                                address: addr.clone(),
+                                prefer_pin: false,
+                            });
+                        }
+                        if icon_text_button(ui, "✎", "Edit", ButtonTone::Secondary).clicked() {
+                            state.address_draft = Some(match addr {
+                                HostAddress::Direct {
+                                    id,
+                                    label,
+                                    host,
+                                    port,
+                                } => AddressDraft {
+                                    editing_id: Some(id.clone()),
+                                    is_easytier: false,
+                                    label: label.clone().unwrap_or_default(),
+                                    host_or_ip: host.clone(),
+                                    et_net_id: profiles
+                                        .first()
+                                        .map(|p| p.id.clone())
+                                        .unwrap_or_default(),
+                                    port_text: port.to_string(),
+                                },
+                                HostAddress::EasyTier {
+                                    id,
+                                    label,
+                                    et_net_id,
+                                    et_ip,
+                                    port,
+                                } => AddressDraft {
+                                    editing_id: Some(id.clone()),
+                                    is_easytier: true,
+                                    label: label.clone().unwrap_or_default(),
+                                    host_or_ip: et_ip.clone(),
+                                    et_net_id: et_net_id.clone(),
+                                    port_text: port.to_string(),
+                                },
+                            });
+                        }
+                        if idx > 0
+                            && icon_text_button(ui, "↑", "Up", ButtonTone::Secondary).clicked()
+                        {
+                            move_up = Some(idx);
+                        }
+                        if idx + 1 < len
+                            && icon_text_button(ui, "↓", "Down", ButtonTone::Secondary).clicked()
+                        {
+                            move_down = Some(idx);
+                        }
+                        if icon_text_button(ui, "🗑", "Delete", ButtonTone::Danger).clicked() {
+                            remove_idx = Some(idx);
+                        }
                     });
                 });
             ui.add_space(6.0);
@@ -1004,33 +1058,28 @@ fn render_easytier_manager(
     et_status: &dyn Fn(&str) -> EasyTierStatus,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.vertical(|ui| {
-            ui.label(RichText::new("EasyTier Network Profiles").size(20.0).strong());
-            ui.label(
-                RichText::new(
-                    "Import or paste EasyTier TOML profiles. Client enforces no_tun = true automatically.",
-                )
-                .size(13.0)
-                .color(theme::TEXT_MUTED),
-            );
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icon_text_button(ui, "+", "New Profile", ButtonTone::Primary).clicked() {
-                state.selected_et_id = Some(new_id("etnet"));
-                state.et_name_draft = "OfficeMesh".to_string();
-                state.et_toml_draft = concat!(
-                    "listeners = []\n\n",
-                    "[network_identity]\n",
-                    "network_name = \"my-mesh\"\n",
-                    "network_secret = \"\"\n\n",
-                    "[[peer]]\n",
-                    "uri = \"tcp://public.easytier.top:11010\"\n"
-                )
-                .to_string();
-            }
-        });
-    });
+    ui.label(RichText::new("EasyTier Network Profiles").size(20.0).strong());
+    ui.label(
+        RichText::new(
+            "Import or paste EasyTier TOML profiles. Client enforces no_tun = true automatically.",
+        )
+        .size(13.0)
+        .color(theme::TEXT_MUTED),
+    );
+    ui.add_space(8.0);
+    if icon_text_button(ui, "+", "New Profile", ButtonTone::Primary).clicked() {
+        state.selected_et_id = Some(new_id("etnet"));
+        state.et_name_draft = "OfficeMesh".to_string();
+        state.et_toml_draft = concat!(
+            "listeners = []\n\n",
+            "[network_identity]\n",
+            "network_name = \"my-mesh\"\n",
+            "network_secret = \"\"\n\n",
+            "[[peer]]\n",
+            "uri = \"tcp://public.easytier.top:11010\"\n"
+        )
+        .to_string();
+    }
 
     ui.add_space(12.0);
     let side_by_side = ui.available_width() >= 720.0;
@@ -1068,7 +1117,7 @@ fn render_et_list(
         if data.easytier_profiles.is_empty() {
             ui.label(
                 RichText::new(
-                    "No EasyTier profiles yet. Click 'New Profile' or import a .toml file.",
+                    "No EasyTier profiles yet. Tap 'New Profile' or import a .toml file.",
                 )
                 .color(theme::TEXT_MUTED)
                 .size(12.5),
@@ -1094,6 +1143,7 @@ fn render_et_list(
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
                         if ui
                             .selectable_label(selected, RichText::new(&profile.name).strong())
@@ -1149,14 +1199,16 @@ fn render_et_editor(
     let narrow = ui.available_width() < 520.0;
     card_frame().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
+        ui.label(RichText::new("Profile Name").strong());
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut state.et_name_draft)
+                .desired_width(if narrow { f32::INFINITY } else { 240.0 })
+                .hint_text("OfficeMesh"),
+        );
+        ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Profile Name:").strong());
-            ui.add(
-                egui::TextEdit::singleline(&mut state.et_name_draft)
-                    .desired_width(if narrow { 160.0 } else { 200.0 })
-                    .hint_text("OfficeMesh"),
-            );
-            if icon_text_button(ui, "📂", "Import .toml File", ButtonTone::Secondary).clicked() {
+            if icon_text_button(ui, "📂", "Import .toml", ButtonTone::Secondary).clicked() {
                 actions.push(UiAction::PickTomlFile);
             }
             if icon_text_button(ui, "💾", "Save Profile", ButtonTone::Primary).clicked()
@@ -1199,29 +1251,54 @@ fn render_et_editor(
             Ok(net_name) => {
                 let msg = match net_name {
                     Some(n) => format!(
-                        "Valid TOML (network: {n}). Client runs strictly in no-tun mode (flags.no_tun = true, ipv4 = \"\", dhcp = false, dynamic UDP port_forward)."
+                        "ℹ  Valid TOML (network: {n}). Strictly enforced in no-tun mode (flags.no_tun = true, dynamic UDP port_forward)."
                     ),
-                    None => "Valid TOML. Client runs strictly in no-tun mode (enforced automatically; zero WinTun / VpnService).".to_string(),
+                    None => "ℹ  Valid TOML. Strictly enforced in no-tun mode (zero WinTun / VpnService).".to_string(),
                 };
-                status_badge(
-                    ui,
-                    "ℹ",
-                    &msg,
-                    theme::PRIMARY_CONTAINER,
-                    theme::ON_PRIMARY_CONTAINER,
-                );
+                Frame::new()
+                    .fill(theme::PRIMARY_CONTAINER)
+                    .stroke(Stroke::new(1.0, theme::ELECTRIC_BLUE))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            RichText::new(msg)
+                                .size(12.0)
+                                .color(theme::ON_PRIMARY_CONTAINER),
+                        );
+                    });
             }
             Err(e) => {
-                status_badge(
-                    ui,
-                    "⚠",
-                    &format!("TOML syntax error: {e}"),
-                    theme::DANGER_BG,
-                    theme::DANGER_FG,
-                );
+                Frame::new()
+                    .fill(theme::DANGER_BG)
+                    .stroke(Stroke::new(1.0, theme::DANGER))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            RichText::new(format!("⚠  TOML syntax error: {e}"))
+                                .size(12.0)
+                                .color(theme::DANGER_FG),
+                        );
+                    });
             }
         }
     });
+}
+
+fn render_numeric_setting(ui: &mut Ui, label: &str, value: &mut String, unit_hint: &str) {
+    ui.label(RichText::new(label).size(12.5).color(theme::TEXT_MUTED));
+    ui.horizontal(|ui| {
+        ui.add(egui::TextEdit::singleline(value).desired_width(120.0));
+        ui.label(
+            RichText::new(unit_hint)
+                .size(12.0)
+                .color(theme::TEXT_MUTED),
+        );
+    });
+    ui.add_space(8.0);
 }
 
 fn render_settings(
@@ -1232,8 +1309,8 @@ fn render_settings(
 ) {
     let draft = state
         .settings_draft
-        .get_or_insert_with(|| data.settings.clone());
-    let narrow = ui.available_width() < 520.0;
+        .get_or_insert_with(|| SettingsFormDraft::from_settings(&data.settings));
+    let narrow = ui.available_width() < 540.0;
 
     ui.label(RichText::new("Client Settings").size(20.0).strong());
     ui.add_space(10.0);
@@ -1248,74 +1325,49 @@ fn render_settings(
             ui.add(egui::TextEdit::singleline(&mut draft.device_name).desired_width(f32::INFINITY));
             ui.add_space(8.0);
 
-            ui.label(RichText::new("Sidebar Toggle Hotkey").size(12.5).color(theme::TEXT_MUTED));
-            ui.add(
-                egui::TextEdit::singleline(&mut draft.sidebar_hotkey).desired_width(f32::INFINITY),
-            );
-            ui.add_space(8.0);
-
-            ui.label(
-                RichText::new("Direct Address Timeout (ms)")
-                    .size(12.5)
-                    .color(theme::TEXT_MUTED),
-            );
-            let mut direct_ms = draft.direct_timeout_ms as u32;
-            if ui
-                .add(egui::Slider::new(&mut direct_ms, 500..=10_000).suffix(" ms"))
-                .changed()
-            {
-                draft.direct_timeout_ms = u64::from(direct_ms);
+            if state.platform == PlatformKind::Desktop {
+                ui.label(
+                    RichText::new("Sidebar Toggle Hotkey")
+                        .size(12.5)
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.sidebar_hotkey)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(8.0);
             }
-            ui.add_space(8.0);
 
-            ui.label(
-                RichText::new("EasyTier Cold-Start Timeout (ms)")
-                    .size(12.5)
-                    .color(theme::TEXT_MUTED),
+            render_numeric_setting(
+                ui,
+                "Direct Address Timeout",
+                &mut draft.direct_timeout_ms,
+                "ms (500–10000)",
             );
-            let mut et_cold = draft.easytier_cold_timeout_ms as u32;
-            if ui
-                .add(egui::Slider::new(&mut et_cold, 4_000..=15_000).suffix(" ms"))
-                .changed()
-            {
-                draft.easytier_cold_timeout_ms = u64::from(et_cold);
-            }
-            ui.add_space(8.0);
-
-            ui.label(
-                RichText::new("EasyTier Warm Timeout (ms)")
-                    .size(12.5)
-                    .color(theme::TEXT_MUTED),
+            render_numeric_setting(
+                ui,
+                "EasyTier Cold-Start Timeout",
+                &mut draft.easytier_cold_timeout_ms,
+                "ms (4000–15000)",
             );
-            let mut et_warm = draft.easytier_warm_timeout_ms as u32;
-            if ui
-                .add(egui::Slider::new(&mut et_warm, 1_000..=8_000).suffix(" ms"))
-                .changed()
-            {
-                draft.easytier_warm_timeout_ms = u64::from(et_warm);
-            }
-            ui.add_space(8.0);
-
-            ui.label(
-                RichText::new("EasyTier Warm Keepalive (sec)")
-                    .size(12.5)
-                    .color(theme::TEXT_MUTED),
+            render_numeric_setting(
+                ui,
+                "EasyTier Warm Timeout",
+                &mut draft.easytier_warm_timeout_ms,
+                "ms (1000–8000)",
             );
-            let mut keepalive = draft.easytier_keepalive_secs as u32;
-            if ui
-                .add(egui::Slider::new(&mut keepalive, 60..=600).suffix(" s"))
-                .changed()
-            {
-                draft.easytier_keepalive_secs = u64::from(keepalive);
-            }
-            ui.add_space(8.0);
-
-            ui.label(
-                RichText::new("EasyTier Tunnel Wire MTU Cap")
-                    .size(12.5)
-                    .color(theme::TEXT_MUTED),
+            render_numeric_setting(
+                ui,
+                "EasyTier Warm Keepalive",
+                &mut draft.easytier_keepalive_secs,
+                "sec (60–600)",
             );
-            ui.add(egui::Slider::new(&mut draft.easytier_wire_mtu, 1200..=1280).suffix(" B"));
+            render_numeric_setting(
+                ui,
+                "EasyTier Tunnel Wire MTU Cap",
+                &mut draft.easytier_wire_mtu,
+                "bytes (1200–1280)",
+            );
         } else {
             egui::Grid::new("settings_grid")
                 .num_columns(2)
@@ -1325,63 +1377,92 @@ fn render_settings(
                     ui.add(egui::TextEdit::singleline(&mut draft.device_name).desired_width(240.0));
                     ui.end_row();
 
-                    ui.label("Sidebar Toggle Hotkey:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.sidebar_hotkey).desired_width(240.0),
-                    );
+                    if state.platform == PlatformKind::Desktop {
+                        ui.label("Sidebar Toggle Hotkey:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.sidebar_hotkey)
+                                .desired_width(240.0),
+                        );
+                        ui.end_row();
+                    }
+
+                    ui.label("Direct Address Timeout:");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.direct_timeout_ms)
+                                .desired_width(110.0),
+                        );
+                        ui.label(
+                            RichText::new("ms (500–10000)")
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
                     ui.end_row();
 
-                    ui.label("Direct Address Timeout (ms):");
-                    let mut direct_ms = draft.direct_timeout_ms as u32;
-                    if ui
-                        .add(egui::Slider::new(&mut direct_ms, 500..=10_000).suffix(" ms"))
-                        .changed()
-                    {
-                        draft.direct_timeout_ms = u64::from(direct_ms);
-                    }
+                    ui.label("EasyTier Cold-Start Timeout:");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.easytier_cold_timeout_ms)
+                                .desired_width(110.0),
+                        );
+                        ui.label(
+                            RichText::new("ms (4000–15000)")
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
                     ui.end_row();
 
-                    ui.label("EasyTier Cold-Start Timeout (ms):");
-                    let mut et_cold = draft.easytier_cold_timeout_ms as u32;
-                    if ui
-                        .add(egui::Slider::new(&mut et_cold, 4_000..=15_000).suffix(" ms"))
-                        .changed()
-                    {
-                        draft.easytier_cold_timeout_ms = u64::from(et_cold);
-                    }
+                    ui.label("EasyTier Warm Timeout:");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.easytier_warm_timeout_ms)
+                                .desired_width(110.0),
+                        );
+                        ui.label(
+                            RichText::new("ms (1000–8000)")
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
                     ui.end_row();
 
-                    ui.label("EasyTier Warm Timeout (ms):");
-                    let mut et_warm = draft.easytier_warm_timeout_ms as u32;
-                    if ui
-                        .add(egui::Slider::new(&mut et_warm, 1_000..=8_000).suffix(" ms"))
-                        .changed()
-                    {
-                        draft.easytier_warm_timeout_ms = u64::from(et_warm);
-                    }
-                    ui.end_row();
-
-                    ui.label("EasyTier Warm Keepalive (sec):");
-                    let mut keepalive = draft.easytier_keepalive_secs as u32;
-                    if ui
-                        .add(egui::Slider::new(&mut keepalive, 60..=600).suffix(" s"))
-                        .changed()
-                    {
-                        draft.easytier_keepalive_secs = u64::from(keepalive);
-                    }
+                    ui.label("EasyTier Warm Keepalive:");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.easytier_keepalive_secs)
+                                .desired_width(110.0),
+                        );
+                        ui.label(
+                            RichText::new("sec (60–600)")
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
                     ui.end_row();
 
                     ui.label("EasyTier Tunnel Wire MTU Cap:");
-                    ui.add(
-                        egui::Slider::new(&mut draft.easytier_wire_mtu, 1200..=1280).suffix(" B"),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.easytier_wire_mtu)
+                                .desired_width(110.0),
+                        );
+                        ui.label(
+                            RichText::new("bytes (1200–1280)")
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
                     ui.end_row();
                 });
         }
 
-        ui.add_space(10.0);
+        ui.add_space(6.0);
         if icon_text_button(ui, "💾", "Save Settings", ButtonTone::Primary).clicked() {
-            actions.push(UiAction::SaveSettings(draft.clone()));
+            let saved = draft.to_settings(&data.settings);
+            *draft = SettingsFormDraft::from_settings(&saved);
+            actions.push(UiAction::SaveSettings(saved));
         }
     });
 
@@ -1389,24 +1470,23 @@ fn render_settings(
         ui.add_space(12.0);
         card_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("⌨  Android External Keyboard (AccessibilityService)")
-                        .size(15.0)
-                        .strong(),
+            ui.label(
+                RichText::new("⌨  Android External Keyboard (AccessibilityService)")
+                    .size(15.0)
+                    .strong(),
+            );
+            ui.add_space(6.0);
+            if state.android_accessibility_active {
+                status_badge(ui, "✓", "Active", theme::SUCCESS_BG, theme::SUCCESS_FG);
+            } else {
+                status_badge(
+                    ui,
+                    "⚠",
+                    "Not Enabled",
+                    theme::WARNING_BG,
+                    theme::WARNING_FG,
                 );
-                if state.android_accessibility_active {
-                    status_badge(ui, "✓", "Active", theme::SUCCESS_BG, theme::SUCCESS_FG);
-                } else {
-                    status_badge(
-                        ui,
-                        "⚠",
-                        "Not Enabled",
-                        theme::WARNING_BG,
-                        theme::WARNING_FG,
-                    );
-                }
-            });
+            }
             ui.add_space(6.0);
             ui.label(
                 RichText::new(

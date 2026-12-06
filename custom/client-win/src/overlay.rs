@@ -10,8 +10,8 @@ use pf_custom_client_core::{
     StatsHudMode, StreamPrefs,
 };
 use pf_custom_client_ui::{
-    apply_ptfenhanced_theme, fonts, render_ui, AppUiState, ConnectingModalState, PairingModalState,
-    PlatformKind, UiAction,
+    apply_ptfenhanced_theme, fonts, render_ui, AppUiState, ConnectingModalState, PairingMethod,
+    PairingModalState, PlatformKind, UiAction,
 };
 use pf_presenter::overlay::{
     CustomStreamCommand, FrameCtx, Overlay, OverlayAction, OverlayFrame, PointerButton,
@@ -46,6 +46,7 @@ enum BgEvent {
         host_name: String,
         address: HostAddress,
         kind: AuthErrorKind,
+        prefer_pin: bool,
         message: String,
         pinned_fp: Option<String>,
         easytier_lease: Option<PortForwardLease>,
@@ -170,6 +171,7 @@ impl PtfEnhancedOverlay {
                     host_name,
                     address,
                     kind,
+                    prefer_pin,
                     message,
                     pinned_fp,
                     easytier_lease,
@@ -188,8 +190,14 @@ impl PtfEnhancedOverlay {
                         host_name,
                         address,
                         reason: kind,
+                        method: if prefer_pin {
+                            PairingMethod::HostPin
+                        } else {
+                            PairingMethod::MasterPassword
+                        },
                         verified_fingerprint: pinned_fp,
                         password_input: String::new(),
+                        pin_input: String::new(),
                         reveal_password: false,
                         ttl_choice: prev_ttl,
                         submitting: false,
@@ -321,6 +329,7 @@ impl PtfEnhancedOverlay {
                     ConnectOutcome::NeedsAuth {
                         address,
                         kind,
+                        prefer_pin,
                         message,
                         easytier_lease,
                     } => {
@@ -329,6 +338,7 @@ impl PtfEnhancedOverlay {
                             host_name: host.name,
                             address,
                             kind,
+                            prefer_pin,
                             message,
                             pinned_fp: host.pinned_fingerprint,
                             easytier_lease,
@@ -376,6 +386,33 @@ impl PtfEnhancedOverlay {
                 } => {
                     self.start_connect(host_id, ConnectTarget::SpecificAddress(address_id));
                 }
+                UiAction::OpenPairModal {
+                    host_id,
+                    address,
+                    prefer_pin,
+                } => {
+                    let Some(host) = self.store.host(&host_id).cloned() else {
+                        continue;
+                    };
+                    self.ui_state.pairing_modal = Some(PairingModalState {
+                        host_id: host.id,
+                        host_name: host.name,
+                        address,
+                        reason: AuthErrorKind::Unpaired,
+                        method: if prefer_pin {
+                            PairingMethod::HostPin
+                        } else {
+                            PairingMethod::MasterPassword
+                        },
+                        verified_fingerprint: host.pinned_fingerprint,
+                        password_input: String::new(),
+                        pin_input: String::new(),
+                        reveal_password: false,
+                        ttl_choice: host.last_ttl_choice,
+                        submitting: false,
+                        error_message: None,
+                    });
+                }
                 UiAction::CancelConnect => {
                     if let Some(flag) = self.connect_cancel.take() {
                         flag.store(true, Ordering::SeqCst);
@@ -416,6 +453,48 @@ impl PtfEnhancedOverlay {
                                         fp_hex: info.host_fingerprint_hex,
                                         expires_unix: info.expires_unix,
                                         ttl: ttl_choice,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(BgEvent::PairFailed(format!("{e:#}")));
+                                }
+                            }
+                        })
+                        .ok();
+                }
+                UiAction::SubmitPinPair {
+                    host_id,
+                    address,
+                    pin,
+                } => {
+                    let Some(mut host) = self.store.host(&host_id).cloned() else {
+                        continue;
+                    };
+                    let prev_ttl = host.last_ttl_choice;
+                    let profiles = self.store.data().easytier_profiles.clone();
+                    let identity = self.store.identity_owned();
+                    let device_name = self.store.data().settings.device_name.clone();
+                    let orch = self.orchestrator.clone();
+                    let tx = self.bg_tx.clone();
+                    std::thread::Builder::new()
+                        .name("ptfenhanced-pin-pair".into())
+                        .spawn(move || {
+                            match orch.pair_with_pin(
+                                &mut host,
+                                &address,
+                                &profiles,
+                                (&identity.0, &identity.1),
+                                &pin,
+                                &device_name,
+                                Duration::from_secs(15),
+                            ) {
+                                Ok(info) => {
+                                    let _ = tx.send(BgEvent::PairSucceeded {
+                                        host_id,
+                                        address,
+                                        fp_hex: info.host_fingerprint_hex,
+                                        expires_unix: None,
+                                        ttl: prev_ttl,
                                     });
                                 }
                                 Err(e) => {

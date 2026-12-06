@@ -159,10 +159,15 @@ impl MasterAuthLimiter {
     }
 }
 
+struct StoreInner {
+    cfg: MasterPasswordFile,
+    mtime: Option<std::time::SystemTime>,
+}
+
 /// Thread-safe master password store persisted under `<config-dir>/master-password.json`.
 pub struct MasterPasswordStore {
     path: PathBuf,
-    state: Mutex<MasterPasswordFile>,
+    state: Mutex<StoreInner>,
     limiter: MasterAuthLimiter,
 }
 
@@ -178,9 +183,10 @@ impl MasterPasswordStore {
     pub fn open(path: PathBuf) -> Self {
         let mut cfg = load_file(&path).unwrap_or_default();
         apply_env_overrides(&mut cfg, &path);
+        let mtime = file_mtime(&path);
         Self {
             path,
-            state: Mutex::new(cfg),
+            state: Mutex::new(StoreInner { cfg, mtime }),
             limiter: MasterAuthLimiter::default(),
         }
     }
@@ -189,8 +195,21 @@ impl MasterPasswordStore {
         &self.limiter
     }
 
+    fn locked_fresh(&self) -> std::sync::MutexGuard<'_, StoreInner> {
+        let mut inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let disk_mtime = file_mtime(&self.path);
+        if disk_mtime != inner.mtime {
+            if let Some(fresh) = load_file(&self.path) {
+                inner.cfg = fresh;
+                inner.mtime = disk_mtime;
+            }
+        }
+        inner
+    }
+
     pub fn status(&self) -> MasterPasswordStatus {
-        let cfg = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.locked_fresh();
+        let cfg = &inner.cfg;
         MasterPasswordStatus {
             enabled: cfg.enabled,
             configured: cfg.salt_hex.is_some() && cfg.verifier_hex.is_some(),
@@ -200,20 +219,19 @@ impl MasterPasswordStore {
     }
 
     pub fn web_pin_pairing_enabled(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .web_pin_pairing_enabled
+        self.locked_fresh().cfg.web_pin_pairing_enabled
     }
 
     pub fn master_password_enabled(&self) -> bool {
-        let cfg = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.locked_fresh();
+        let cfg = &inner.cfg;
         cfg.enabled && cfg.salt_hex.is_some() && cfg.verifier_hex.is_some()
     }
 
     /// Return the active Argon2id-derived verifier if master-password pairing is enabled and configured.
     pub fn active_verifier(&self) -> Option<ActiveVerifier> {
-        let cfg = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.locked_fresh();
+        let cfg = &inner.cfg;
         if !cfg.enabled {
             return None;
         }
@@ -253,8 +271,8 @@ impl MasterPasswordStore {
         )
         .map_err(|e| anyhow::anyhow!("derive master password verifier: {e}"))?;
 
-        let mut cfg = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut next = cfg.clone();
+        let mut inner = self.locked_fresh();
+        let mut next = inner.cfg.clone();
         next.enabled = enabled;
         next.max_credential_ttl_secs = max_credential_ttl_secs;
         if let Some(pin) = web_pin_pairing_enabled {
@@ -266,12 +284,13 @@ impl MasterPasswordStore {
         next.p_cost = MASTER_KDF_P_COST;
         next.verifier_hex = Some(hex::encode(key));
         save_file(&self.path, &next)?;
-        *cfg = next;
+        inner.cfg = next;
+        inner.mtime = file_mtime(&self.path);
         Ok(MasterPasswordStatus {
-            enabled: cfg.enabled,
+            enabled: inner.cfg.enabled,
             configured: true,
-            max_credential_ttl_secs: cfg.max_credential_ttl_secs,
-            web_pin_pairing_enabled: cfg.web_pin_pairing_enabled,
+            max_credential_ttl_secs: inner.cfg.max_credential_ttl_secs,
+            web_pin_pairing_enabled: inner.cfg.web_pin_pairing_enabled,
         })
     }
 
@@ -282,8 +301,8 @@ impl MasterPasswordStore {
         max_credential_ttl_secs: Option<Option<u64>>,
         web_pin_pairing_enabled: Option<bool>,
     ) -> Result<MasterPasswordStatus> {
-        let mut cfg = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut next = cfg.clone();
+        let mut inner = self.locked_fresh();
+        let mut next = inner.cfg.clone();
         if let Some(on) = enabled {
             if on && (next.salt_hex.is_none() || next.verifier_hex.is_none()) {
                 anyhow::bail!("set a master password before enabling it");
@@ -297,31 +316,37 @@ impl MasterPasswordStore {
             next.web_pin_pairing_enabled = pin;
         }
         save_file(&self.path, &next)?;
-        *cfg = next;
+        inner.cfg = next;
+        inner.mtime = file_mtime(&self.path);
         Ok(MasterPasswordStatus {
-            enabled: cfg.enabled,
-            configured: cfg.salt_hex.is_some() && cfg.verifier_hex.is_some(),
-            max_credential_ttl_secs: cfg.max_credential_ttl_secs,
-            web_pin_pairing_enabled: cfg.web_pin_pairing_enabled,
+            enabled: inner.cfg.enabled,
+            configured: inner.cfg.salt_hex.is_some() && inner.cfg.verifier_hex.is_some(),
+            max_credential_ttl_secs: inner.cfg.max_credential_ttl_secs,
+            web_pin_pairing_enabled: inner.cfg.web_pin_pairing_enabled,
         })
     }
 
     /// Disable master-password pairing and wipe the stored verifier.
     pub fn clear(&self) -> Result<MasterPasswordStatus> {
-        let mut cfg = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut next = cfg.clone();
+        let mut inner = self.locked_fresh();
+        let mut next = inner.cfg.clone();
         next.enabled = false;
         next.salt_hex = None;
         next.verifier_hex = None;
         save_file(&self.path, &next)?;
-        *cfg = next;
+        inner.cfg = next;
+        inner.mtime = file_mtime(&self.path);
         Ok(MasterPasswordStatus {
             enabled: false,
             configured: false,
-            max_credential_ttl_secs: cfg.max_credential_ttl_secs,
-            web_pin_pairing_enabled: cfg.web_pin_pairing_enabled,
+            max_credential_ttl_secs: inner.cfg.max_credential_ttl_secs,
+            web_pin_pairing_enabled: inner.cfg.web_pin_pairing_enabled,
         })
     }
+}
+
+fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
 }
 
 fn load_file(path: &Path) -> Option<MasterPasswordFile> {

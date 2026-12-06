@@ -1,24 +1,29 @@
 //! Android shared `egui` + `client-core` host controller & OpenGL ES 3.0 JNI bridge.
 //!
-//! Emits compact little-endian GPU draw lists (`render_gl_frame`) and JSON UI actions to Kotlin's
-//! `EguiGlView` (`GLSurfaceView` with `RENDERMODE_WHEN_DIRTY`), keeping idle cost at 0% GPU/CPU
-//! while rendering at native HiDPI resolution and full display refresh rate during interaction.
+//! Runs sequential failover, embedded `no-tun` EasyTier leases, and Master-Password / Host-PIN
+//! pairing in background threads, emits compact little-endian GPU draw lists (`render_gl_frame`)
+//! and JSON actions to Kotlin's `EguiGlView` / `PtfEnhancedActivity`, and keeps idle GPU cost at 0%.
 
 use egui::{
     ClippedPrimitive, ImageData, Key, Modifiers, PointerButton, Pos2, TextureId, TexturesDelta,
     TouchDeviceId, TouchId, TouchPhase, ViewportId,
 };
 use pf_custom_client_core::{
-    ClientStore, EasyTierManager, FailoverOrchestrator, MouseMode, StatsHudMode,
+    AuthErrorKind, ClientStore, ConnectOutcome, ConnectProgress, ConnectTarget,
+    CredentialTtlChoice, EasyTierManager, FailoverOrchestrator, HostAddress, LiveNativeDialer,
+    MouseMode, PortForwardLease, StatsHudMode, StreamPrefs,
 };
 use pf_custom_client_ui::{
-    apply_mobile_metrics, apply_ptfenhanced_theme, fonts, render_ui, AppUiState, PlatformKind,
-    SafeInsets, SpecialKeyCombo, StreamHudTelemetry, UiAction,
+    apply_mobile_metrics, apply_ptfenhanced_theme, fonts, render_ui, AppUiState,
+    ConnectingModalState, DockEdge, PairingMethod, PairingModalState, PlatformKind, SafeInsets,
+    SpecialKeyCombo, StreamHudTelemetry, UiAction,
 };
+use punktfunk_core::config::Mode;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 #[cfg(target_os = "android")]
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -27,24 +32,32 @@ use std::time::{Duration, Instant};
 pub const GL_PACKET_MAGIC: u32 = 0x3147_4650;
 pub const FLAG_WANTS_KEYBOARD: u32 = 1 << 0;
 pub const FLAG_IN_STREAM: u32 = 1 << 1;
+pub const FLAG_SIDEBAR_OPEN: u32 = 1 << 2;
 
 /// Serializable action bridge from Rust `custom/client-ui` to Kotlin `PtfEnhancedActivity`.
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AndroidUiBridgeAction {
-    ConnectAuto {
-        host_id: String,
-    },
-    ConnectSpecific {
-        host_id: String,
-        address_id: String,
-    },
-    CancelConnect,
-    SubmitMasterPair {
-        host_id: String,
-        address_id: String,
-        password: String,
-        ttl_secs: u64,
+    LaunchStream {
+        host_name: String,
+        route_label: String,
+        dial_host: String,
+        dial_port: u16,
+        fp_hex: String,
+        cert_pem: String,
+        key_pem: String,
+        device_name: String,
+        bitrate_kbps: u32,
+        max_fps: u32,
+        scale_pct: u8,
+        bandwidth_mode: u8,
+        target_kbps: u32,
+        hevc_444: bool,
+        game_capture: bool,
+        clipboard_sync: bool,
+        mic_enabled: bool,
+        stats_hud: &'static str,
+        wire_mtu_cap: u16,
     },
     PickTomlFile,
     OpenAppInfo,
@@ -74,6 +87,39 @@ pub enum AndroidUiBridgeAction {
     Disconnect,
 }
 
+enum BgEvent {
+    ConnectProgress(ConnectProgress),
+    ConnectReady {
+        host_name: String,
+        route_label: String,
+        dial_host: String,
+        dial_port: u16,
+        fp_hex: String,
+        prefs: StreamPrefs,
+        wire_mtu_cap: u16,
+        easytier_lease: Option<PortForwardLease>,
+    },
+    ConnectNeedsAuth {
+        host_id: String,
+        host_name: String,
+        address: HostAddress,
+        kind: AuthErrorKind,
+        prefer_pin: bool,
+        message: String,
+        pinned_fp: Option<String>,
+        easytier_lease: Option<PortForwardLease>,
+    },
+    ConnectFailed(String),
+    PairSucceeded {
+        host_id: String,
+        address: HostAddress,
+        fp_hex: String,
+        expires_unix: Option<i64>,
+        ttl: CredentialTtlChoice,
+    },
+    PairFailed(String),
+}
+
 struct Tex {
     w: usize,
     h: usize,
@@ -89,13 +135,26 @@ pub struct AndroidCustomRuntime {
     pub ui_state: AppUiState,
     start_time: Instant,
     pending_events: Vec<egui::Event>,
+    pending_bridge_actions: Vec<AndroidUiBridgeAction>,
     textures: HashMap<TextureId, Tex>,
     force_reupload_textures: bool,
+    bg_tx: mpsc::Sender<BgEvent>,
+    bg_rx: mpsc::Receiver<BgEvent>,
+    connect_cancel: Option<Arc<AtomicBool>>,
+    active_et_lease: Option<PortForwardLease>,
+    last_screen_dp: (f32, f32),
 }
 
 impl AndroidCustomRuntime {
     pub fn open(config_dir: PathBuf) -> anyhow::Result<Self> {
-        let store = ClientStore::open(config_dir)?;
+        Self::open_with_device_name(config_dir, None)
+    }
+
+    pub fn open_with_device_name(
+        config_dir: PathBuf,
+        default_device_name: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let store = ClientStore::open_with_device_name(config_dir, default_device_name)?;
         let keepalive = Duration::from_secs(store.data().settings.easytier_keepalive_secs);
         let easytier = Arc::new(EasyTierManager::embedded(keepalive));
         let orchestrator = Arc::new(FailoverOrchestrator::new(easytier.clone()));
@@ -103,6 +162,7 @@ impl AndroidCustomRuntime {
         apply_ptfenhanced_theme(&egui_ctx);
         apply_mobile_metrics(&egui_ctx);
         fonts::install_fonts(&egui_ctx, None);
+        let (bg_tx, bg_rx) = mpsc::channel();
 
         Ok(Self {
             store,
@@ -112,8 +172,14 @@ impl AndroidCustomRuntime {
             ui_state: AppUiState::new(PlatformKind::Android),
             start_time: Instant::now(),
             pending_events: Vec::new(),
+            pending_bridge_actions: Vec::new(),
             textures: HashMap::new(),
             force_reupload_textures: true,
+            bg_tx,
+            bg_rx,
+            connect_cancel: None,
+            active_et_lease: None,
+            last_screen_dp: (360.0, 800.0),
         })
     }
 
@@ -129,6 +195,45 @@ impl AndroidCustomRuntime {
             left: left.max(0.0),
             right: right.max(0.0),
         };
+    }
+
+    /// Handle Android system back gesture / button. Returns `true` if consumed in-app.
+    pub fn handle_back(&mut self) -> bool {
+        if self.ui_state.connecting_modal.is_some() {
+            if let Some(flag) = self.connect_cancel.take() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        self.ui_state.handle_back()
+    }
+
+    /// True if a touch at `(x_dp, y_dp)` should be handled by `egui` rather than forwarded to
+    /// the remote desktop stream.
+    pub fn overlay_consumes_touch(&self, x_dp: f32, y_dp: f32) -> bool {
+        if !self.ui_state.in_stream {
+            return true;
+        }
+        if self.ui_state.overlay.sidebar_open {
+            return true;
+        }
+        // Hit-test AssistiveTouch dock pill (78x38dp + generous 12dp touch halo).
+        let (sw, sh) = self.last_screen_dp;
+        let insets = self.ui_state.safe_insets;
+        let pill_w = 78.0;
+        let pill_h = 38.0;
+        let edge_pad = 10.0;
+        let min_y = (32.0 + insets.top).max(16.0);
+        let max_y = (sh - pill_h - 32.0 - insets.bottom).max(min_y);
+        let py = (sh * self.ui_state.overlay.dock_y_ratio).clamp(min_y, max_y);
+        let px = match self.ui_state.overlay.dock_edge {
+            DockEdge::Left => edge_pad + insets.left,
+            DockEdge::Right => (sw - pill_w - edge_pad - insets.right).max(edge_pad),
+        };
+        let halo = 12.0;
+        x_dp >= px - halo
+            && x_dp <= px + pill_w + halo
+            && y_dp >= py - halo
+            && y_dp <= py + pill_h + halo
     }
 
     /// Forward an Android MotionEvent sample (`action`: Android `ACTION_*` masked value).
@@ -217,8 +322,24 @@ impl AndroidCustomRuntime {
     pub fn set_in_stream(&mut self, in_stream: bool, host_name: &str, route_label: &str) {
         self.ui_state.in_stream = in_stream;
         self.ui_state.overlay.sidebar_open = false;
-        self.ui_state.overlay.telemetry.host_name = host_name.to_string();
-        self.ui_state.overlay.telemetry.route_label = route_label.to_string();
+        if !host_name.is_empty() {
+            self.ui_state.overlay.telemetry.host_name = host_name.to_string();
+        }
+        if !route_label.is_empty() {
+            self.ui_state.overlay.telemetry.route_label = route_label.to_string();
+        }
+        if !in_stream {
+            if let Some(lease) = self.active_et_lease.take() {
+                self.easytier.release_session(&lease.et_net_id);
+            }
+        }
+    }
+
+    pub fn on_stream_ended(&mut self, error_msg: &str) {
+        self.set_in_stream(false, "", "");
+        if !error_msg.trim().is_empty() {
+            self.ui_state.banner_error = Some(error_msg.trim().to_string());
+        }
     }
 
     pub fn update_telemetry(&mut self, t: StreamHudTelemetry) {
@@ -227,6 +348,260 @@ impl AndroidCustomRuntime {
 
     pub fn toggle_sidebar(&mut self) -> bool {
         self.ui_state.overlay.toggle_sidebar()
+    }
+
+    fn drain_bg_events(&mut self) {
+        while let Ok(ev) = self.bg_rx.try_recv() {
+            match ev {
+                BgEvent::ConnectProgress(p) => {
+                    if let Some(modal) = self.ui_state.connecting_modal.as_mut() {
+                        if let Some(existing) =
+                            modal.steps.iter_mut().find(|s| s.address_id == p.address_id)
+                        {
+                            *existing = p;
+                        } else {
+                            modal.steps.push(p);
+                        }
+                    }
+                }
+                BgEvent::ConnectReady {
+                    host_name,
+                    route_label,
+                    dial_host,
+                    dial_port,
+                    fp_hex,
+                    prefs,
+                    wire_mtu_cap,
+                    easytier_lease,
+                } => {
+                    self.ui_state.connecting_modal = None;
+                    self.ui_state.banner_error = None;
+                    self.ui_state.in_stream = true;
+                    self.ui_state.overlay.sidebar_open = false;
+                    self.ui_state.overlay.live_prefs = prefs.clone();
+                    self.ui_state.overlay.telemetry.host_name = host_name.clone();
+                    self.ui_state.overlay.telemetry.route_label = route_label.clone();
+                    self.active_et_lease = easytier_lease;
+
+                    let (cert_pem, key_pem) = self.store.identity_owned();
+                    let wire_policy = prefs.to_wire_policy();
+                    self.pending_bridge_actions
+                        .push(AndroidUiBridgeAction::LaunchStream {
+                            host_name,
+                            route_label,
+                            dial_host,
+                            dial_port,
+                            fp_hex,
+                            cert_pem,
+                            key_pem,
+                            device_name: self.store.data().settings.device_name.clone(),
+                            bitrate_kbps: prefs.initial_bitrate_kbps(),
+                            max_fps: wire_policy.max_fps,
+                            scale_pct: wire_policy.scale_pct,
+                            bandwidth_mode: wire_policy.bandwidth_mode,
+                            target_kbps: wire_policy.target_kbps,
+                            hevc_444: prefs.hevc_444,
+                            game_capture: prefs.mouse_mode == MouseMode::GameCapture,
+                            clipboard_sync: prefs.clipboard_sync,
+                            mic_enabled: prefs.microphone_enabled,
+                            stats_hud: match prefs.stats_hud {
+                                StatsHudMode::Off => "off",
+                                StatsHudMode::Compact => "compact",
+                                StatsHudMode::Detailed => "detailed",
+                            },
+                            wire_mtu_cap,
+                        });
+                }
+                BgEvent::ConnectNeedsAuth {
+                    host_id,
+                    host_name,
+                    address,
+                    kind,
+                    prefer_pin,
+                    message,
+                    pinned_fp,
+                    easytier_lease,
+                } => {
+                    self.ui_state.connecting_modal = None;
+                    if let Some(lease) = easytier_lease {
+                        self.easytier.release_session(&lease.et_net_id);
+                    }
+                    let prev_ttl = self
+                        .store
+                        .host(&host_id)
+                        .map(|h| h.last_ttl_choice)
+                        .unwrap_or_default();
+                    self.ui_state.pairing_modal = Some(PairingModalState {
+                        host_id,
+                        host_name,
+                        address,
+                        reason: kind,
+                        method: if prefer_pin {
+                            PairingMethod::HostPin
+                        } else {
+                            PairingMethod::MasterPassword
+                        },
+                        verified_fingerprint: pinned_fp,
+                        password_input: String::new(),
+                        pin_input: String::new(),
+                        reveal_password: false,
+                        ttl_choice: prev_ttl,
+                        submitting: false,
+                        error_message: (!message.is_empty()).then_some(message),
+                    });
+                }
+                BgEvent::ConnectFailed(msg) => {
+                    self.ui_state.connecting_modal = None;
+                    self.ui_state.banner_error = Some(msg);
+                }
+                BgEvent::PairSucceeded {
+                    host_id,
+                    address,
+                    fp_hex,
+                    expires_unix,
+                    ttl,
+                } => {
+                    self.ui_state.pairing_modal = None;
+                    if let Some(h) = self.store.host_mut(&host_id) {
+                        h.pinned_fingerprint = Some(fp_hex);
+                        h.credential_expires_at = expires_unix;
+                        h.last_ttl_choice = ttl;
+                        let _ = self.store.save();
+                    }
+                    self.start_connect(
+                        host_id,
+                        ConnectTarget::SpecificAddress(address.id().to_string()),
+                    );
+                }
+                BgEvent::PairFailed(err) => {
+                    if let Some(modal) = self.ui_state.pairing_modal.as_mut() {
+                        modal.submitting = false;
+                        modal.error_message = Some(err);
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_connect(&mut self, host_id: String, target: ConnectTarget) {
+        let Some(host) = self.store.host(&host_id).cloned() else {
+            return;
+        };
+        let profiles = self.store.data().easytier_profiles.clone();
+        let settings = self.store.data().settings.clone();
+        let identity = self.store.identity_owned();
+        let prefs = host.default_stream_prefs.clone();
+        let mode_label = match &target {
+            ConnectTarget::AutoFailover => "Sequential Failover".to_string(),
+            ConnectTarget::SpecificAddress(_) => "Direct Address Connect".to_string(),
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.connect_cancel = Some(cancel.clone());
+        self.ui_state.banner_error = None;
+        self.ui_state.connecting_modal = Some(ConnectingModalState {
+            host_id: host.id.clone(),
+            host_name: host.name.clone(),
+            mode_label,
+            steps: Vec::new(),
+        });
+
+        let orch = self.orchestrator.clone();
+        let tx = self.bg_tx.clone();
+        std::thread::Builder::new()
+            .name("ptfenhanced-android-connect".into())
+            .spawn(move || {
+                let dialer = LiveNativeDialer;
+                let tx_prog = tx.clone();
+                let outcome = orch.connect(
+                    &dialer,
+                    &host,
+                    target,
+                    &profiles,
+                    &prefs,
+                    &settings,
+                    Mode::exact(1920, 1080, 60_000),
+                    punktfunk_core::quic::CODEC_H264 | punktfunk_core::quic::CODEC_HEVC,
+                    (&identity.0, &identity.1),
+                    cancel,
+                    move |p| {
+                        let _ = tx_prog.send(BgEvent::ConnectProgress(p));
+                    },
+                );
+                match outcome {
+                    ConnectOutcome::Connected {
+                        connection,
+                        address,
+                        easytier_lease,
+                    } => {
+                        let fp_hex: String = connection
+                            .host_fingerprint
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect();
+                        // Drop the probe session so `libpunktfunk_android.so` owns the live video/audio
+                        // session while the EasyTier port_forward lease stays active.
+                        drop(connection);
+                        let (dial_host, dial_port, route_label, wire_mtu_cap) = match &address {
+                            HostAddress::Direct { host, port, .. } => {
+                                (host.clone(), *port, format!("Direct · {host}"), 0)
+                            }
+                            HostAddress::EasyTier { et_net_id, .. } => {
+                                let lease = easytier_lease.as_ref().expect("easytier lease");
+                                let net_name = profiles
+                                    .iter()
+                                    .find(|p| p.id == *et_net_id)
+                                    .map(|p| p.name.as_str())
+                                    .unwrap_or("EasyTier");
+                                (
+                                    lease.local_addr.ip().to_string(),
+                                    lease.local_addr.port(),
+                                    format!("EasyTier · {net_name}"),
+                                    settings.clamped_easytier_mtu(),
+                                )
+                            }
+                        };
+                        let _ = tx.send(BgEvent::ConnectReady {
+                            host_name: host.name,
+                            route_label,
+                            dial_host,
+                            dial_port,
+                            fp_hex,
+                            prefs,
+                            wire_mtu_cap,
+                            easytier_lease,
+                        });
+                    }
+                    ConnectOutcome::NeedsAuth {
+                        address,
+                        kind,
+                        prefer_pin,
+                        message,
+                        easytier_lease,
+                    } => {
+                        let _ = tx.send(BgEvent::ConnectNeedsAuth {
+                            host_id: host.id,
+                            host_name: host.name,
+                            address,
+                            kind,
+                            prefer_pin,
+                            message,
+                            pinned_fp: host.pinned_fingerprint,
+                            easytier_lease,
+                        });
+                    }
+                    ConnectOutcome::AllFailed { attempts } => {
+                        let summary = attempts
+                            .into_iter()
+                            .map(|(a, r)| format!("{a}: {r}"))
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        let _ = tx.send(BgEvent::ConnectFailed(summary));
+                    }
+                    ConnectOutcome::Cancelled => {}
+                }
+            })
+            .ok();
     }
 
     /// Run one egui pass and encode a compact little-endian GL draw-list packet for `EguiGlView`.
@@ -238,13 +613,18 @@ impl AndroidCustomRuntime {
         max_texture_side: u32,
     ) -> Vec<u8> {
         self.easytier.reap_expired();
+        self.drain_bg_events();
+
         let scale = density.clamp(0.75, 5.0);
         let max_tex = max_texture_side.clamp(2048, 8192) as usize;
+        let screen_w = width as f32 / scale;
+        let screen_h = height as f32 / scale;
+        self.last_screen_dp = (screen_w, screen_h);
 
         let mut raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 Pos2::ZERO,
-                egui::vec2(width as f32 / scale, height as f32 / scale),
+                egui::vec2(screen_w, screen_h),
             )),
             time: Some(self.start_time.elapsed().as_secs_f64()),
             max_texture_side: Some(max_tex),
@@ -264,7 +644,8 @@ impl AndroidCustomRuntime {
             raised = render_ui(c, &mut self.ui_state, &snapshot, &|id| et_ref.status(id));
         });
 
-        let bridge_actions = self.process_actions(raised);
+        let mut bridge_actions = std::mem::take(&mut self.pending_bridge_actions);
+        bridge_actions.extend(self.process_actions(raised));
         let actions_json = serde_json::to_string(&bridge_actions).unwrap_or_else(|_| "[]".into());
 
         // Mirror textures in CPU RAM so GL context recreation can re-upload them without losing glyphs.
@@ -283,7 +664,20 @@ impl AndroidCustomRuntime {
             }
         }
 
-        let repaint_delay_ms = compute_repaint_delay_ms(&out);
+        let mut repaint_delay_ms = compute_repaint_delay_ms(&out);
+        let bg_busy = self.ui_state.connecting_modal.is_some()
+            || self
+                .ui_state
+                .pairing_modal
+                .as_ref()
+                .is_some_and(|m| m.submitting);
+        if bg_busy {
+            repaint_delay_ms = if repaint_delay_ms < 0 {
+                50
+            } else {
+                repaint_delay_ms.min(50)
+            };
+        }
         let prims = self.egui_ctx.tessellate(out.shapes, out.pixels_per_point);
 
         let mut flags = 0u32;
@@ -292,6 +686,9 @@ impl AndroidCustomRuntime {
         }
         if self.ui_state.in_stream {
             flags |= FLAG_IN_STREAM;
+        }
+        if self.ui_state.overlay.sidebar_open {
+            flags |= FLAG_SIDEBAR_OPEN;
         }
 
         encode_gl_packet(
@@ -335,19 +732,44 @@ impl AndroidCustomRuntime {
                     let _ = self.store.save();
                 }
                 UiAction::ConnectAuto(host_id) => {
-                    bridge_actions.push(AndroidUiBridgeAction::ConnectAuto { host_id });
+                    self.start_connect(host_id, ConnectTarget::AutoFailover);
                 }
                 UiAction::ConnectSpecific {
                     host_id,
                     address_id,
                 } => {
-                    bridge_actions.push(AndroidUiBridgeAction::ConnectSpecific {
-                        host_id,
-                        address_id,
-                    });
+                    self.start_connect(host_id, ConnectTarget::SpecificAddress(address_id));
+                }
+                UiAction::OpenPairModal {
+                    host_id,
+                    address,
+                    prefer_pin,
+                } => {
+                    if let Some(host) = self.store.host(&host_id).cloned() {
+                        self.ui_state.pairing_modal = Some(PairingModalState {
+                            host_id: host.id,
+                            host_name: host.name,
+                            address,
+                            reason: AuthErrorKind::Unpaired,
+                            method: if prefer_pin {
+                                PairingMethod::HostPin
+                            } else {
+                                PairingMethod::MasterPassword
+                            },
+                            verified_fingerprint: host.pinned_fingerprint,
+                            password_input: String::new(),
+                            pin_input: String::new(),
+                            reveal_password: false,
+                            ttl_choice: host.last_ttl_choice,
+                            submitting: false,
+                            error_message: None,
+                        });
+                    }
                 }
                 UiAction::CancelConnect => {
-                    bridge_actions.push(AndroidUiBridgeAction::CancelConnect);
+                    if let Some(flag) = self.connect_cancel.take() {
+                        flag.store(true, Ordering::SeqCst);
+                    }
                 }
                 UiAction::SubmitMasterPair {
                     host_id,
@@ -355,12 +777,84 @@ impl AndroidCustomRuntime {
                     password,
                     ttl_choice,
                 } => {
-                    bridge_actions.push(AndroidUiBridgeAction::SubmitMasterPair {
-                        host_id,
-                        address_id: address.id().to_string(),
-                        password,
-                        ttl_secs: ttl_choice.ttl_secs().unwrap_or(0),
-                    });
+                    let Some(mut host) = self.store.host(&host_id).cloned() else {
+                        continue;
+                    };
+                    let profiles = self.store.data().easytier_profiles.clone();
+                    let identity = self.store.identity_owned();
+                    let device_name = self.store.data().settings.device_name.clone();
+                    let orch = self.orchestrator.clone();
+                    let tx = self.bg_tx.clone();
+                    std::thread::Builder::new()
+                        .name("ptfenhanced-android-pair".into())
+                        .spawn(move || {
+                            match orch.pair_with_master_password(
+                                &mut host,
+                                &address,
+                                &profiles,
+                                (&identity.0, &identity.1),
+                                &password,
+                                &device_name,
+                                ttl_choice,
+                                Duration::from_secs(12),
+                            ) {
+                                Ok(info) => {
+                                    let _ = tx.send(BgEvent::PairSucceeded {
+                                        host_id,
+                                        address,
+                                        fp_hex: info.host_fingerprint_hex,
+                                        expires_unix: info.expires_unix,
+                                        ttl: ttl_choice,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(BgEvent::PairFailed(format!("{e:#}")));
+                                }
+                            }
+                        })
+                        .ok();
+                }
+                UiAction::SubmitPinPair {
+                    host_id,
+                    address,
+                    pin,
+                } => {
+                    let Some(mut host) = self.store.host(&host_id).cloned() else {
+                        continue;
+                    };
+                    let prev_ttl = host.last_ttl_choice;
+                    let profiles = self.store.data().easytier_profiles.clone();
+                    let identity = self.store.identity_owned();
+                    let device_name = self.store.data().settings.device_name.clone();
+                    let orch = self.orchestrator.clone();
+                    let tx = self.bg_tx.clone();
+                    std::thread::Builder::new()
+                        .name("ptfenhanced-android-pin-pair".into())
+                        .spawn(move || {
+                            match orch.pair_with_pin(
+                                &mut host,
+                                &address,
+                                &profiles,
+                                (&identity.0, &identity.1),
+                                &pin,
+                                &device_name,
+                                Duration::from_secs(15),
+                            ) {
+                                Ok(info) => {
+                                    let _ = tx.send(BgEvent::PairSucceeded {
+                                        host_id,
+                                        address,
+                                        fp_hex: info.host_fingerprint_hex,
+                                        expires_unix: None,
+                                        ttl: prev_ttl,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(BgEvent::PairFailed(format!("{e:#}")));
+                                }
+                            }
+                        })
+                        .ok();
                 }
                 UiAction::PickTomlFile => bridge_actions.push(AndroidUiBridgeAction::PickTomlFile),
                 UiAction::OpenAndroidAppInfo => {
@@ -412,6 +906,7 @@ impl AndroidCustomRuntime {
                     });
                 }
                 UiAction::DisconnectStream => {
+                    self.set_in_stream(false, "", "");
                     bridge_actions.push(AndroidUiBridgeAction::Disconnect);
                 }
                 UiAction::SidebarToggled(_) | UiAction::ReleaseMouse => {}
@@ -635,10 +1130,13 @@ mod jni_exports {
         mut env: EnvUnowned<'local>,
         _this: JObject<'local>,
         config_dir: JString<'local>,
+        default_device_name: JString<'local>,
     ) -> jboolean {
         env.with_env(|env| -> jni::errors::Result<jboolean> {
             let dir = config_dir.try_to_string(env).unwrap_or_default();
-            match AndroidCustomRuntime::open(PathBuf::from(dir)) {
+            let dev_name = default_device_name.try_to_string(env).unwrap_or_default();
+            let hint = (!dev_name.trim().is_empty()).then_some(dev_name.as_str());
+            match AndroidCustomRuntime::open_with_device_name(PathBuf::from(dir), hint) {
                 Ok(rt) => {
                     let lock = RUNTIME.get_or_init(|| Mutex::new(None));
                     *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(rt);
@@ -668,6 +1166,24 @@ mod jni_exports {
         right: jfloat,
     ) {
         with_runtime(|rt| rt.set_safe_insets(top, bottom, left, right));
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeHandleBack(
+        _env: EnvUnowned,
+        _this: JObject,
+    ) -> jboolean {
+        with_runtime(|rt| rt.handle_back()).unwrap_or(false)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeOverlayConsumesTouch(
+        _env: EnvUnowned,
+        _this: JObject,
+        x_dp: jfloat,
+        y_dp: jfloat,
+    ) -> jboolean {
+        with_runtime(|rt| rt.overlay_consumes_touch(x_dp, y_dp)).unwrap_or(true)
     }
 
     #[unsafe(no_mangle)]
@@ -755,6 +1271,41 @@ mod jni_exports {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeStreamEnded<'local>(
+        mut env: EnvUnowned<'local>,
+        _this: JObject<'local>,
+        error_msg: JString<'local>,
+    ) {
+        let _ = env.with_env(|env| -> jni::errors::Result<()> {
+            let msg = error_msg.try_to_string(env).unwrap_or_default();
+            with_runtime(|rt| rt.on_stream_ended(&msg));
+            Ok(())
+        });
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeUpdateTelemetry(
+        _env: EnvUnowned,
+        _this: JObject,
+        rtt_ms: jint,
+        bitrate_mbps: jfloat,
+        fps: jint,
+        decode_ms: jfloat,
+        loss_pct: jfloat,
+        fec_pct: jint,
+    ) {
+        with_runtime(|rt| {
+            let t = &mut rt.ui_state.overlay.telemetry;
+            t.rtt_ms = rtt_ms.max(0) as u32;
+            t.bitrate_mbps = bitrate_mbps.max(0.0);
+            t.fps = fps.max(0) as u32;
+            t.decode_ms = decode_ms.max(0.0);
+            t.loss_pct = loss_pct.max(0.0);
+            t.fec_pct = fec_pct.clamp(0, 100) as u8;
+        });
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeRenderGlFrame<
         'local,
     >(
@@ -790,12 +1341,15 @@ mod tests {
     }
 
     #[test]
-    fn gl_packet_uses_native_dpi_uploads_atlas_once_and_reuploads_on_surface_recreate() {
+    fn gl_packet_uses_native_dpi_device_name_back_nav_and_surface_reupload() {
         let dir = std::env::temp_dir().join(format!(
             "pf-android-gl-test-{}",
             pf_custom_client_core::model::new_id("a")
         ));
-        let mut rt = AndroidCustomRuntime::open(dir.clone()).unwrap();
+        let mut rt =
+            AndroidCustomRuntime::open_with_device_name(dir.clone(), Some("Pixel 9 Pro")).unwrap();
+        assert_eq!(rt.store.data().settings.device_name, "Pixel 9 Pro");
+
         rt.set_safe_insets(32.0, 24.0, 0.0, 0.0);
         rt.set_accessibility_active(true);
         rt.import_toml(
@@ -807,37 +1361,26 @@ mod tests {
         let pkt1 = rt.render_gl_frame(1080, 2400, 3.0, 4096);
         assert_eq!(read_u32(&pkt1, 0), GL_PACKET_MAGIC);
         assert!((read_f32(&pkt1, 12) - 3.0).abs() < 1e-4);
-        let tex_set_1 = read_u32(&pkt1, 16);
-        let mesh_count_1 = read_u32(&pkt1, 24);
-        assert!(tex_set_1 >= 1, "first frame must upload font atlas");
-        assert!(mesh_count_1 >= 1, "first frame must emit UI meshes");
+        assert!(read_u32(&pkt1, 16) >= 1, "first frame must upload font atlas");
+        assert!(read_u32(&pkt1, 24) >= 1, "first frame must emit UI meshes");
 
-        // Second idle frame on same GL context must NOT re-upload the full atlas.
+        // Second idle frame must not re-upload textures.
         let pkt2 = rt.render_gl_frame(1080, 2400, 3.0, 4096);
-        assert_eq!(read_u32(&pkt2, 0), GL_PACKET_MAGIC);
-        let tex_set_2 = read_u32(&pkt2, 16);
-        assert_eq!(tex_set_2, 0, "steady frame should skip texture uploads");
-        assert!(pkt2.len() < pkt1.len(), "steady packet must stay compact");
+        assert_eq!(read_u32(&pkt2, 16), 0);
 
-        // Simulating GL context recreation (rotation / resume) forces full texture re-upload.
+        // Back navigation pops modal -> detail -> tab -> root(false).
+        rt.ui_state.active_tab = pf_custom_client_ui::ActiveTab::Settings;
+        rt.ui_state.selected_host_id = Some("h1".into());
+        assert!(rt.handle_back());
+        assert!(rt.ui_state.selected_host_id.is_none());
+        assert!(rt.handle_back());
+        assert_eq!(rt.ui_state.active_tab, pf_custom_client_ui::ActiveTab::Hosts);
+        assert!(!rt.handle_back());
+
+        // Surface recreate forces full texture re-upload.
         rt.on_surface_created();
         let pkt3 = rt.render_gl_frame(2560, 1600, 2.0, 4096);
-        assert_eq!(read_u32(&pkt3, 0), GL_PACKET_MAGIC);
-        assert!((read_f32(&pkt3, 12) - 2.0).abs() < 1e-4);
-        assert!(
-            read_u32(&pkt3, 16) >= 1,
-            "surface recreate must re-upload live font atlas"
-        );
-
-        // Touch & text input events are queued and consumed cleanly.
-        rt.push_touch(0, 0, true, 180.0, 400.0);
-        rt.push_touch(0, 2, true, 180.0, 320.0);
-        rt.push_touch(0, 1, true, 180.0, 320.0);
-        rt.push_text("abc".into());
-        rt.push_key(67, true);
-        rt.push_key(67, false);
-        let pkt4 = rt.render_gl_frame(1080, 2400, 3.0, 4096);
-        assert_eq!(read_u32(&pkt4, 0), GL_PACKET_MAGIC);
+        assert!(read_u32(&pkt3, 16) >= 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

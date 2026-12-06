@@ -29,13 +29,15 @@ import kotlin.math.roundToInt
  */
 class EguiGlView(
     context: Context,
-    private val onActions: (String) -> Unit
+    private val onActions: (String) -> Unit,
+    private val onStreamTouch: (MotionEvent) -> Unit = {}
 ) : GLSurfaceView(context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val vsyncPending = AtomicBoolean(false)
     private var primaryPointerId = -1
     private var lastWantsKeyboard = false
+    private var overlayOwnsGesture = true
 
     private val vsyncCallback = Choreographer.FrameCallback {
         vsyncPending.set(false)
@@ -167,6 +169,22 @@ class EguiGlView(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
         val action = event.actionMasked
+
+        if (action == MotionEvent.ACTION_DOWN) {
+            overlayOwnsGesture = CustomUiBridge.nativeOverlayConsumesTouch(
+                event.x / density,
+                event.y / density
+            )
+        }
+
+        if (!overlayOwnsGesture) {
+            onStreamTouch(event)
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                overlayOwnsGesture = true
+            }
+            return true
+        }
+
         when (action) {
             MotionEvent.ACTION_DOWN -> {
                 val pid = event.getPointerId(0)

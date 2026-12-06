@@ -5,38 +5,108 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import io.unom.punktfunk.kit.NativeBridge
 import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.Executors
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Thin Android Activity hosting:
- * 1. Native zero-copy `SurfaceView` driven by `AMediaCodec` + `AAudio` (upstream `clients/android/native`).
+ * 1. Native zero-copy `SurfaceView` driven by `AMediaCodec` + `AAudio` (`NativeBridge` / `libpunktfunk_android.so`).
  * 2. Hardware-accelerated OpenGL ES 3.0 `EguiGlView` running shared Rust `custom/client-ui`
  *    (0% GPU cost when idle, full 60-120 FPS during UI interaction).
  * 3. Adaptive orientation: portrait on phones in launcher, free sensor on tablets in launcher,
  *    and sensor-landscape on both phones and tablets while streaming.
- * 4. Native `ACTION_OPEN_DOCUMENT` `.toml` picker + IME bridge + Android 13+ AccessibilityService.
+ * 4. System back gesture navigation, native `.toml` picker, IME bridge, and AccessibilityService.
  */
 class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     private lateinit var rootLayout: FrameLayout
     private lateinit var videoSurface: SurfaceView
     private lateinit var overlayView: EguiGlView
+
+    private val streamExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     @Volatile
     private var streamingForeground = false
+    @Volatile
+    private var sessionHandle: Long = 0L
+    @Volatile
+    private var videoStarted = false
+    @Volatile
+    private var activeSurface: Surface? = null
+    @Volatile
+    private var surfaceWidth = 0
+    @Volatile
+    private var surfaceHeight = 0
+    @Volatile
+    private var hostSupportsTouch = false
+    @Volatile
+    private var gameCaptureMode = false
+    @Volatile
+    private var statsHudTier = 0
+
+    private var lastTouchX = 0f
+    private var lastTouchY = 0f
+
+    private val watchdogRunnable = object : Runnable {
+        override fun run() {
+            val h = sessionHandle
+            if (!streamingForeground || h == 0L) return
+            if (NativeBridge.nativeSessionEnded(h)) {
+                teardownStream(deliberate = false, errorMsg = "Stream disconnected.")
+                return
+            }
+            if (statsHudTier > 0) {
+                val panelHz = panelRefreshRateHz()
+                NativeBridge.nativeVideoStatsLines(h, statsHudTier, false, panelHz, panelHz, null)
+                val sample = NativeBridge.nativeVideoStatsSample(h)
+                if (sample != null && sample.size > NativeBridge.STAT_RTT_MS) {
+                    val fps = sample[NativeBridge.STAT_PRESENTED_FPS].coerceAtLeast(0f).roundToInt()
+                    val mbps = sample[NativeBridge.STAT_MBPS].coerceAtLeast(0f)
+                    val decodeMs = sample[NativeBridge.STAT_DECODE_MS].coerceAtLeast(0f)
+                    val lost = sample[NativeBridge.STAT_LOST].coerceAtLeast(0f)
+                    val fec = sample[NativeBridge.STAT_FEC].coerceAtLeast(0f)
+                    val rtt = sample[NativeBridge.STAT_RTT_MS].coerceAtLeast(0f).roundToInt()
+                    CustomUiBridge.nativeUpdateTelemetry(
+                        rtt,
+                        mbps,
+                        fps,
+                        decodeMs,
+                        lost,
+                        fec.roundToInt().coerceIn(0, 100)
+                    )
+                    overlayView.requestRedraw()
+                }
+            }
+            mainHandler.postDelayed(this, 1000L)
+        }
+    }
 
     private val tomlPicker = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -55,7 +125,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         @Suppress("DEPRECATION")
         window.navigationBarColor = Color.TRANSPARENT
 
-        CustomUiBridge.nativeInit(filesDir.absolutePath)
+        CustomUiBridge.nativeInit(filesDir.absolutePath, resolveDefaultDeviceName())
 
         rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0F1115"))
@@ -64,9 +134,11 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             holder.addCallback(this@PtfEnhancedActivity)
             visibility = View.GONE
         }
-        overlayView = EguiGlView(this) { actionsJson ->
-            handleUiActions(actionsJson)
-        }
+        overlayView = EguiGlView(
+            context = this,
+            onActions = { actionsJson -> handleUiActions(actionsJson) },
+            onStreamTouch = { ev -> forwardStreamTouch(ev) }
+        )
 
         rootLayout.addView(
             videoSurface,
@@ -83,6 +155,21 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             )
         )
         setContentView(rootLayout)
+
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (CustomUiBridge.nativeHandleBack()) {
+                        overlayView.requestRedraw()
+                    } else {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                        isEnabled = true
+                    }
+                }
+            }
+        )
 
         ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { _, windowInsets ->
             val mask = WindowInsetsCompat.Type.systemBars() or
@@ -120,6 +207,12 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         super.onPause()
     }
 
+    override fun onDestroy() {
+        teardownStream(deliberate = false, errorMsg = "")
+        streamExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applyOrientationAndSystemBars()
@@ -128,29 +221,72 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        // Bound to upstream `NativeBridge.nativeStartVideo(handle, holder.surface, ...)` once stream starts.
+        activeSurface = holder.surface
+        surfaceWidth = videoSurface.width
+        surfaceHeight = videoSurface.height
+        tryStartVideoOnSurface()
     }
 
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        activeSurface = holder.surface
+        surfaceWidth = width
+        surfaceHeight = height
+        val h = sessionHandle
+        if (h != 0L && videoStarted && width > 0 && height > 0) {
+            NativeBridge.nativeVideoSurfaceSize(h, width, height)
+        } else {
+            tryStartVideoOnSurface()
+        }
+    }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        if (streamingForeground) {
-            setStreamingMode(false)
+        activeSurface = null
+        val h = sessionHandle
+        if (h != 0L && videoStarted) {
+            videoStarted = false
+            streamExecutor.execute {
+                NativeBridge.nativeStopVideo(h)
+            }
+        }
+    }
+
+    private fun resolveDefaultDeviceName(): String {
+        val sysName = runCatching {
+            Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME)
+        }.getOrNull()?.trim().orEmpty()
+        if (sysName.isNotEmpty() && !sysName.equals("unknown", ignoreCase = true)) {
+            return sysName
+        }
+        val mfg = Build.MANUFACTURER.orEmpty().trim()
+        val model = Build.MODEL.orEmpty().trim()
+        return when {
+            model.isEmpty() -> "Android Device"
+            mfg.isEmpty() || model.startsWith(mfg, ignoreCase = true) -> model
+            else -> "$mfg $model"
         }
     }
 
     private fun isTablet(): Boolean = resources.configuration.smallestScreenWidthDp >= 600
 
-    /**
-     * Switch between launcher and active stream modes:
-     * - Launcher: portrait on phones, portrait/landscape sensor on tablets, visible dark system bars.
-     * - Streaming: sensor-landscape on both phones and tablets, immersive hidden system bars.
-     */
-    fun setStreamingMode(active: Boolean, hostName: String = "", routeLabel: String = "") {
+    private fun panelRefreshRateHz(): Float {
+        val hz = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display?.refreshRate
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay?.refreshRate
+        }
+        return (hz ?: 60f).coerceIn(30f, 240f)
+    }
+
+    private fun setStreamingUiState(active: Boolean) {
         streamingForeground = active
         KeyCaptureService.setStreamingFocus(active)
-        CustomUiBridge.nativeSetInStream(active, hostName, routeLabel)
         videoSurface.visibility = if (active) View.VISIBLE else View.GONE
+        if (active) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
         applyOrientationAndSystemBars()
         overlayView.requestRedraw()
     }
@@ -179,9 +315,246 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun launchNativeStream(obj: JSONObject) {
+        val dialHost = obj.optString("dial_host")
+        val dialPort = obj.optInt("dial_port", 9777)
+        val fpHex = obj.optString("fp_hex")
+        val certPem = obj.optString("cert_pem")
+        val keyPem = obj.optString("key_pem")
+        val deviceName = obj.optString("device_name", resolveDefaultDeviceName())
+        val bitrateKbps = obj.optInt("bitrate_kbps", 0)
+        val maxFps = obj.optInt("max_fps", 60)
+        val scalePct = obj.optInt("scale_pct", 0)
+        val bandwidthMode = obj.optInt("bandwidth_mode", 0)
+        val targetKbps = obj.optInt("target_kbps", 0)
+        val gameCapture = obj.optBoolean("game_capture", false)
+        val micEnabled = obj.optBoolean("mic_enabled", false)
+        val statsHud = obj.optString("stats_hud", "off")
+
+        gameCaptureMode = gameCapture
+        statsHudTier = when (statsHud) {
+            "compact" -> 1
+            "detailed" -> 3
+            else -> 0
+        }
+
+        val dm = resources.displayMetrics
+        val longEdge = max(dm.widthPixels, dm.heightPixels).coerceAtLeast(1280)
+        val shortEdge = min(dm.widthPixels, dm.heightPixels).coerceAtLeast(720)
+        // Request standard landscape resolution aligned to even dimensions.
+        val reqW = (longEdge and 1.inv()).coerceAtMost(2560)
+        val reqH = (shortEdge and 1.inv()).coerceAtMost(1440)
+        val panelHz = panelRefreshRateHz().roundToInt().coerceIn(30, 120)
+        val reqFps = if (maxFps > 0) min(maxFps, panelHz) else panelHz
+
+        setStreamingUiState(true)
+
+        val reqJson = JSONObject().apply {
+            put("host", dialHost)
+            put("port", dialPort)
+            put("width", reqW)
+            put("height", reqH)
+            put("refresh_hz", reqFps)
+            put("cert_pem", certPem)
+            put("key_pem", keyPem)
+            put("pin_hex", fpHex)
+            put("bitrate_kbps", bitrateKbps)
+            put("video_codecs", 0x03) // H.264 | HEVC
+            put("timeout_ms", 8000L)
+            put("device_name", deviceName)
+            put("client_cursor", false)
+            put("video_fit", "fit")
+            put("dialer", "PTFEnhanced-Android")
+        }.toString()
+
+        streamExecutor.execute {
+            // Clean up any stale session handle before opening a new one.
+            val prev = sessionHandle
+            if (prev != 0L) {
+                sessionHandle = 0L
+                videoStarted = false
+                NativeBridge.nativeStopVideo(prev)
+                NativeBridge.nativeStopAudio(prev)
+                NativeBridge.nativeStopMic(prev)
+                NativeBridge.nativeClose(prev)
+            }
+
+            val handle = NativeBridge.nativeConnect(reqJson)
+            if (handle == 0L) {
+                val token = NativeBridge.nativeTakeLastError()
+                val said = NativeBridge.nativeTakeLastSaid()
+                val detail = listOf(token, said).filter { it.isNotBlank() }.joinToString(": ")
+                    .ifBlank { "Couldn't open video stream" }
+                mainHandler.post {
+                    teardownStream(deliberate = false, errorMsg = "Stream connect failed ($detail)")
+                }
+                return@execute
+            }
+
+            sessionHandle = handle
+            hostSupportsTouch = NativeBridge.nativeHostSupportsTouch(handle)
+            NativeBridge.nativeSetStreamPolicy(handle, maxFps, scalePct, bandwidthMode, targetKbps)
+            NativeBridge.nativeSetVideoStatsEnabled(handle, statsHudTier > 0)
+            NativeBridge.nativeStartAudio(handle, true, false)
+            if (micEnabled) {
+                NativeBridge.nativeStartMic(handle, true)
+            }
+            mainHandler.post {
+                tryStartVideoOnSurface()
+                mainHandler.removeCallbacks(watchdogRunnable)
+                mainHandler.postDelayed(watchdogRunnable, 1000L)
+            }
+        }
+    }
+
+    private fun tryStartVideoOnSurface() {
+        val h = sessionHandle
+        val surf = activeSurface
+        if (!streamingForeground || h == 0L || surf == null || !surf.isValid || videoStarted) return
+        val w = surfaceWidth.coerceAtLeast(videoSurface.width)
+        val hPx = surfaceHeight.coerceAtLeast(videoSurface.height)
+        val panelFps = panelRefreshRateHz().roundToInt().coerceIn(30, 120)
+        videoStarted = true
+        streamExecutor.execute {
+            if (sessionHandle != h || !surf.isValid) {
+                videoStarted = false
+                return@execute
+            }
+            NativeBridge.nativeStartVideo(
+                handle = h,
+                surface = surf,
+                decoderName = "",
+                lowLatencyMode = true,
+                lowLatencyFeature = false,
+                decoderPixelRate = 0L,
+                isTv = false,
+                chromeOs = false,
+                presentPriority = 0,
+                smoothBuffer = 0,
+                panelFps = panelFps,
+                appVsyncOffsetNs = 0L,
+                presentationDeadlineNs = 0L,
+                surfaceW = w,
+                surfaceH = hPx
+            )
+        }
+    }
+
+    private fun teardownStream(deliberate: Boolean, errorMsg: String) {
+        mainHandler.removeCallbacks(watchdogRunnable)
+        val h = sessionHandle
+        sessionHandle = 0L
+        videoStarted = false
+        if (h != 0L) {
+            streamExecutor.execute {
+                if (deliberate) {
+                    NativeBridge.nativeDisconnectQuit(h)
+                }
+                NativeBridge.nativeStopVideo(h)
+                NativeBridge.nativeStopAudio(h)
+                NativeBridge.nativeStopMic(h)
+                NativeBridge.nativeClose(h)
+            }
+        }
+        CustomUiBridge.nativeStreamEnded(errorMsg)
+        setStreamingUiState(false)
+    }
+
+    private fun forwardStreamTouch(event: MotionEvent) {
+        val h = sessionHandle
+        if (h == 0L) return
+        val sw = videoSurface.width.coerceAtLeast(1)
+        val sh = videoSurface.height.coerceAtLeast(1)
+        val action = event.actionMasked
+
+        if (hostSupportsTouch && !gameCaptureMode) {
+            when (action) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                    val idx = event.actionIndex
+                    NativeBridge.nativeSendTouch(
+                        h,
+                        event.getPointerId(idx),
+                        0,
+                        event.getX(idx).roundToInt(),
+                        event.getY(idx).roundToInt(),
+                        sw,
+                        sh
+                    )
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    for (i in 0 until event.pointerCount) {
+                        NativeBridge.nativeSendTouch(
+                            h,
+                            event.getPointerId(i),
+                            1,
+                            event.getX(i).roundToInt(),
+                            event.getY(i).roundToInt(),
+                            sw,
+                            sh
+                        )
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
+                    val idx = event.actionIndex
+                    NativeBridge.nativeSendTouch(
+                        h,
+                        event.getPointerId(idx),
+                        2,
+                        event.getX(idx).roundToInt(),
+                        event.getY(idx).roundToInt(),
+                        sw,
+                        sh
+                    )
+                }
+            }
+            return
+        }
+
+        // Trackpad / absolute mouse fallback when host doesn't advertise touch injection or GameCapture is on.
+        when (action) {
+            MotionEvent.ACTION_DOWN -> {
+                lastTouchX = event.x
+                lastTouchY = event.y
+                if (!gameCaptureMode) {
+                    NativeBridge.nativeSendPointerAbs(
+                        h,
+                        event.x.roundToInt(),
+                        event.y.roundToInt(),
+                        sw,
+                        sh
+                    )
+                    NativeBridge.nativeSendPointerButton(h, 1, true)
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (gameCaptureMode) {
+                    val dx = (event.x - lastTouchX).roundToInt()
+                    val dy = (event.y - lastTouchY).roundToInt()
+                    lastTouchX = event.x
+                    lastTouchY = event.y
+                    if (dx != 0 || dy != 0) {
+                        NativeBridge.nativeSendPointerMove(h, dx, dy)
+                    }
+                } else {
+                    NativeBridge.nativeSendPointerAbs(
+                        h,
+                        event.x.roundToInt(),
+                        event.y.roundToInt(),
+                        sw,
+                        sh
+                    )
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (!gameCaptureMode) {
+                    NativeBridge.nativeSendPointerButton(h, 1, false)
+                }
+            }
+        }
+    }
+
     private fun forwardHardwareKey(event: KeyEvent): Boolean {
         if (!streamingForeground) return false
-        // Ctrl+Alt+Shift+O toggles the in-stream slide-over sidebar cleanly.
         if (event.action == KeyEvent.ACTION_DOWN &&
             event.keyCode == KeyEvent.KEYCODE_O &&
             event.isCtrlPressed && event.isAltPressed && event.isShiftPressed
@@ -190,8 +563,44 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             overlayView.requestRedraw()
             return true
         }
-        // Forward raw hardware scancodes / VK codes to host via upstream `NativeBridge.nativeSendKey`.
-        return true
+        val h = sessionHandle
+        if (h == 0L) return false
+        val vk = androidKeyCodeToWindowsVk(event.keyCode)
+        if (vk != 0) {
+            val down = event.action == KeyEvent.ACTION_DOWN
+            NativeBridge.nativeSendKey(h, vk, down, 0)
+            return true
+        }
+        return false
+    }
+
+    private fun sendSpecialCombo(combo: String) {
+        val h = sessionHandle
+        if (h == 0L) return
+        when (combo) {
+            "esc" -> {
+                NativeBridge.nativeSendKey(h, 0x1B, true, 0)
+                NativeBridge.nativeSendKey(h, 0x1B, false, 0)
+            }
+            "win" -> {
+                NativeBridge.nativeSendKey(h, 0x5B, true, 0)
+                NativeBridge.nativeSendKey(h, 0x5B, false, 0)
+            }
+            "alt_tab" -> {
+                NativeBridge.nativeSendKey(h, 0x12, true, 0)
+                NativeBridge.nativeSendKey(h, 0x09, true, 0)
+                NativeBridge.nativeSendKey(h, 0x09, false, 0)
+                NativeBridge.nativeSendKey(h, 0x12, false, 0)
+            }
+            "ctrl_alt_del" -> {
+                NativeBridge.nativeSendKey(h, 0x11, true, 0)
+                NativeBridge.nativeSendKey(h, 0x12, true, 0)
+                NativeBridge.nativeSendKey(h, 0x2E, true, 0)
+                NativeBridge.nativeSendKey(h, 0x2E, false, 0)
+                NativeBridge.nativeSendKey(h, 0x12, false, 0)
+                NativeBridge.nativeSendKey(h, 0x11, false, 0)
+            }
+        }
     }
 
     private fun handleUiActions(actionsJson: String) {
@@ -199,11 +608,9 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         for (i in 0 until arr.length()) {
             val obj = arr.getJSONObject(i)
             when (obj.optString("type")) {
-                "pick_toml_file" -> {
-                    tomlPicker.launch(arrayOf("*/*"))
-                }
+                "launch_stream" -> launchNativeStream(obj)
+                "pick_toml_file" -> tomlPicker.launch(arrayOf("*/*"))
                 "open_app_info" -> {
-                    // Android 13+ sideload step 1: App Info -> ⋮ -> Allow restricted settings.
                     val intent = Intent(
                         Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                         Uri.fromParts("package", packageName, null)
@@ -213,12 +620,49 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 "open_accessibility_settings" -> {
                     startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 }
-                "toggle_soft_keyboard" -> {
-                    overlayView.showSoftKeyboard()
+                "toggle_soft_keyboard" -> overlayView.showSoftKeyboard()
+                "send_special_key" -> sendSpecialCombo(obj.optString("combo"))
+                "update_stream_policy" -> {
+                    val h = sessionHandle
+                    if (h != 0L) {
+                        NativeBridge.nativeSetStreamPolicy(
+                            h,
+                            obj.optInt("max_fps", 0),
+                            obj.optInt("scale_pct", 0),
+                            obj.optInt("bandwidth_mode", 0),
+                            obj.optInt("target_kbps", 0)
+                        )
+                    }
                 }
-                "disconnect" -> {
-                    setStreamingMode(false)
+                "set_mouse_mode" -> {
+                    gameCaptureMode = obj.optBoolean("game_capture", false)
                 }
+                "set_mic" -> {
+                    val h = sessionHandle
+                    val enabled = obj.optBoolean("enabled", false)
+                    if (h != 0L) {
+                        streamExecutor.execute {
+                            if (enabled) {
+                                NativeBridge.nativeStartMic(h, true)
+                            } else {
+                                NativeBridge.nativeStopMic(h)
+                            }
+                        }
+                    }
+                }
+                "set_stats_hud" -> {
+                    val tier = when (obj.optString("tier")) {
+                        "compact" -> 1
+                        "detailed" -> 3
+                        else -> 0
+                    }
+                    statsHudTier = tier
+                    val h = sessionHandle
+                    if (h != 0L) {
+                        NativeBridge.nativeSetVideoStatsEnabled(h, tier > 0)
+                    }
+                }
+                "disconnect" -> teardownStream(deliberate = true, errorMsg = "")
             }
         }
     }
@@ -235,5 +679,30 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
         CustomUiBridge.nativeImportToml(stem, content)
         overlayView.requestRedraw()
+    }
+
+    private fun androidKeyCodeToWindowsVk(keyCode: Int): Int = when (keyCode) {
+        KeyEvent.KEYCODE_ESCAPE -> 0x1B
+        KeyEvent.KEYCODE_TAB -> 0x09
+        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> 0x0D
+        KeyEvent.KEYCODE_DEL -> 0x08
+        KeyEvent.KEYCODE_FORWARD_DEL -> 0x2E
+        KeyEvent.KEYCODE_SPACE -> 0x20
+        KeyEvent.KEYCODE_DPAD_LEFT -> 0x25
+        KeyEvent.KEYCODE_DPAD_UP -> 0x26
+        KeyEvent.KEYCODE_DPAD_RIGHT -> 0x27
+        KeyEvent.KEYCODE_DPAD_DOWN -> 0x28
+        KeyEvent.KEYCODE_META_LEFT -> 0x5B
+        KeyEvent.KEYCODE_META_RIGHT -> 0x5C
+        KeyEvent.KEYCODE_ALT_LEFT -> 0xA4
+        KeyEvent.KEYCODE_ALT_RIGHT -> 0xA5
+        KeyEvent.KEYCODE_CTRL_LEFT -> 0xA2
+        KeyEvent.KEYCODE_CTRL_RIGHT -> 0xA3
+        KeyEvent.KEYCODE_SHIFT_LEFT -> 0xA0
+        KeyEvent.KEYCODE_SHIFT_RIGHT -> 0xA1
+        in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> 0x30 + (keyCode - KeyEvent.KEYCODE_0)
+        in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> 0x41 + (keyCode - KeyEvent.KEYCODE_A)
+        in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 -> 0x70 + (keyCode - KeyEvent.KEYCODE_F1)
+        else -> 0
     }
 }

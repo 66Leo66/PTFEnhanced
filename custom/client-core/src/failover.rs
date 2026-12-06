@@ -51,6 +51,7 @@ pub enum DialAttemptResult<C> {
     Connected(C),
     AuthRequired {
         kind: AuthErrorKind,
+        prefer_pin: bool,
         message: String,
     },
     Unreachable(String),
@@ -88,6 +89,7 @@ pub enum ConnectOutcome<C> {
     NeedsAuth {
         address: HostAddress,
         kind: AuthErrorKind,
+        prefer_pin: bool,
         message: String,
         easytier_lease: Option<PortForwardLease>,
     },
@@ -97,7 +99,7 @@ pub enum ConnectOutcome<C> {
     Cancelled,
 }
 
-/// Result of pairing a host over one reachable address via master password.
+/// Result of pairing a host over one reachable address via master password or host PIN.
 #[derive(Clone, Debug)]
 pub struct PairResultInfo {
     pub host_fingerprint_hex: String,
@@ -131,7 +133,31 @@ impl HostDialer for LiveNativeDialer {
         params.name = Some(settings.device_name.clone());
         params.bitrate_kbps = prefs.initial_bitrate_kbps();
         params.fail_fast_unpaired = true;
-        params.cancel = Some(cancel.clone());
+
+        // Official Punktfunk hosts ignore `fail_fast_unpaired` and reply with `MSG_PENDING`.
+        // Cancel this dial immediately on `MSG_PENDING` so the UI opens Host PIN pairing right away.
+        let saw_pending = Arc::new(AtomicBool::new(false));
+        let dial_cancel = Arc::new(AtomicBool::new(cancel.load(Ordering::SeqCst)));
+        let saw_pending_cb = saw_pending.clone();
+        let dial_cancel_cb = dial_cancel.clone();
+        params.on_pending = Some(Arc::new(move || {
+            saw_pending_cb.store(true, Ordering::SeqCst);
+            dial_cancel_cb.store(true, Ordering::SeqCst);
+        }));
+        let user_cancel = cancel.clone();
+        let mirror_cancel = dial_cancel.clone();
+        let mirror_stop = Arc::new(AtomicBool::new(false));
+        let mirror_stop_bg = mirror_stop.clone();
+        let _mirror = std::thread::spawn(move || {
+            while !mirror_stop_bg.load(Ordering::Relaxed) {
+                if user_cancel.load(Ordering::SeqCst) {
+                    mirror_cancel.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        params.cancel = Some(dial_cancel);
 
         let (codecs, preferred) = filter_codecs_for_policy(
             available_codecs,
@@ -147,7 +173,18 @@ impl HostDialer for LiveNativeDialer {
             params.max_wire_mtu = Some(settings.clamped_easytier_mtu());
         }
 
-        match NativeClient::connect(params) {
+        let res = NativeClient::connect(params);
+        mirror_stop.store(true, Ordering::Relaxed);
+
+        if saw_pending.load(Ordering::SeqCst) {
+            return DialAttemptResult::AuthRequired {
+                kind: AuthErrorKind::Unpaired,
+                prefer_pin: true,
+                message: "Host requires pairing (enter Host PIN from web console, or Master Password on PTFEnhanced host).".into(),
+            };
+        }
+
+        match res {
             Ok(client) => {
                 // Immediately push the host's live StreamPolicy (FPS cap / DRS scale / BW mode).
                 let _ = client.set_stream_policy(prefs.to_wire_policy());
@@ -156,6 +193,7 @@ impl HostDialer for LiveNativeDialer {
             Err(PunktfunkError::Rejected(RejectReason::AccessExpired, msg)) => {
                 DialAttemptResult::AuthRequired {
                     kind: AuthErrorKind::CredentialExpired,
+                    prefer_pin: false,
                     message: msg,
                 }
             }
@@ -163,6 +201,7 @@ impl HostDialer for LiveNativeDialer {
             | Err(PunktfunkError::Rejected(RejectReason::Denied, msg)) => {
                 DialAttemptResult::AuthRequired {
                     kind: AuthErrorKind::Unpaired,
+                    prefer_pin: false,
                     message: msg,
                 }
             }
@@ -342,11 +381,16 @@ impl FailoverOrchestrator {
                         easytier_lease: lease,
                     };
                 }
-                DialAttemptResult::AuthRequired { kind, message } => {
-                    // Host IS reachable — stop failover immediately and prompt for Master Password.
+                DialAttemptResult::AuthRequired {
+                    kind,
+                    prefer_pin,
+                    message,
+                } => {
+                    // Host IS reachable — stop failover immediately and prompt for pairing.
                     return ConnectOutcome::NeedsAuth {
                         address: addr,
                         kind,
+                        prefer_pin,
                         message,
                         easytier_lease: lease,
                     };
@@ -392,28 +436,7 @@ impl FailoverOrchestrator {
         ttl_choice: CredentialTtlChoice,
         timeout: Duration,
     ) -> Result<PairResultInfo> {
-        let (dial_host, dial_port, lease) = match address {
-            HostAddress::Direct {
-                host: h, port, ..
-            } => (h.clone(), *port, None),
-            HostAddress::EasyTier {
-                et_net_id,
-                et_ip,
-                port,
-                ..
-            } => {
-                let profile = profiles
-                    .iter()
-                    .find(|p| p.id == *et_net_id)
-                    .ok_or_else(|| anyhow!("EasyTier profile '{et_net_id}' not found"))?;
-                let lease = self.easytier.acquire_forward(profile, et_ip, *port)?;
-                (
-                    lease.local_addr.ip().to_string(),
-                    lease.local_addr.port(),
-                    Some(lease),
-                )
-            }
-        };
+        let (dial_host, dial_port, lease) = self.resolve_pair_endpoint(address, profiles)?;
 
         let outcome: Result<MasterPairOutcome, PunktfunkError> =
             NativeClient::pair_with_master_password(
@@ -440,6 +463,67 @@ impl FailoverOrchestrator {
             host_fingerprint_hex: fp_hex,
             expires_unix: ok.expires_unix,
         })
+    }
+
+    /// Pair over a specific reachable address (Direct or EasyTier) using the standard Punktfunk
+    /// Web Console PIN ceremony (works on both Official Punktfunk and PTFEnhanced hosts).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pair_with_pin(
+        &self,
+        host: &mut HostEntry,
+        address: &HostAddress,
+        profiles: &[EasyTierNetworkProfile],
+        identity: (&str, &str),
+        pin: &str,
+        device_name: &str,
+        timeout: Duration,
+    ) -> Result<PairResultInfo> {
+        let (dial_host, dial_port, lease) = self.resolve_pair_endpoint(address, profiles)?;
+
+        let outcome =
+            NativeClient::pair(&dial_host, dial_port, identity, pin, device_name, timeout);
+        if let Some(l) = lease {
+            self.easytier.release_session(&l.et_net_id);
+        }
+
+        let host_fp = outcome.map_err(|e| anyhow!("{e}"))?;
+        let fp_hex = hex::encode(host_fp);
+        host.pinned_fingerprint = Some(fp_hex.clone());
+        host.credential_expires_at = None;
+
+        Ok(PairResultInfo {
+            host_fingerprint_hex: fp_hex,
+            expires_unix: None,
+        })
+    }
+
+    fn resolve_pair_endpoint(
+        &self,
+        address: &HostAddress,
+        profiles: &[EasyTierNetworkProfile],
+    ) -> Result<(String, u16, Option<PortForwardLease>)> {
+        match address {
+            HostAddress::Direct {
+                host: h, port, ..
+            } => Ok((h.clone(), *port, None)),
+            HostAddress::EasyTier {
+                et_net_id,
+                et_ip,
+                port,
+                ..
+            } => {
+                let profile = profiles
+                    .iter()
+                    .find(|p| p.id == *et_net_id)
+                    .ok_or_else(|| anyhow!("EasyTier profile '{et_net_id}' not found"))?;
+                let lease = self.easytier.acquire_forward(profile, et_ip, *port)?;
+                Ok((
+                    lease.local_addr.ip().to_string(),
+                    lease.local_addr.port(),
+                    Some(lease),
+                ))
+            }
+        }
     }
 }
 
@@ -588,6 +672,7 @@ mod tests {
             seen: Mutex::new(Vec::new()),
             behavior: Box::new(|_| DialAttemptResult::AuthRequired {
                 kind: AuthErrorKind::CredentialExpired,
+                prefer_pin: false,
                 message: "expired".into(),
             }),
         };

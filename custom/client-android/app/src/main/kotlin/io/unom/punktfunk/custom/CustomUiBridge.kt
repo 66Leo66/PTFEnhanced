@@ -6,9 +6,11 @@ object CustomUiBridge {
         System.loadLibrary("pf_custom_android_ui")
     }
 
-    external fun nativeInit(configDir: String): Boolean
+    external fun nativeInit(configDir: String, defaultDeviceName: String): Boolean
     external fun nativeOnSurfaceCreated()
     external fun nativeSetSafeInsets(topDp: Float, bottomDp: Float, leftDp: Float, rightDp: Float)
+    external fun nativeHandleBack(): Boolean
+    external fun nativeOverlayConsumesTouch(xDp: Float, yDp: Float): Boolean
     external fun nativeTouch(
         pointerId: Int,
         action: Int,
@@ -22,6 +24,15 @@ object CustomUiBridge {
     external fun nativeSetAccessibilityActive(active: Boolean)
     external fun nativeToggleSidebar(): Boolean
     external fun nativeSetInStream(inStream: Boolean, hostName: String, routeLabel: String)
+    external fun nativeStreamEnded(errorMsg: String)
+    external fun nativeUpdateTelemetry(
+        rttMs: Int,
+        bitrateMbps: Float,
+        fps: Int,
+        decodeMs: Float,
+        lossPct: Float,
+        fecPct: Int
+    )
     external fun nativeRenderGlFrame(
         width: Int,
         height: Int,

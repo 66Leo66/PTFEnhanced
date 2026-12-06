@@ -14,8 +14,8 @@ pub mod widgets;
 
 pub use overlay::{DockEdge, StreamHudTelemetry, StreamOverlayState};
 pub use state::{
-    ActiveTab, AppUiState, ConnectingModalState, PairingModalState, PlatformKind, SafeInsets,
-    SpecialKeyCombo, UiAction,
+    ActiveTab, AppUiState, ConnectingModalState, PairingMethod, PairingModalState, PlatformKind,
+    SafeInsets, SettingsFormDraft, SpecialKeyCombo, UiAction,
 };
 pub use theme::{apply_mobile_metrics, apply_ptfenhanced_theme};
 

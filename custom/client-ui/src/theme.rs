@@ -86,7 +86,7 @@ pub fn apply_mobile_metrics(ctx: &egui::Context) {
     ctx.style_mut(|style| {
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(12.0, 8.0);
-        style.spacing.interact_size = egui::vec2(44.0, 36.0);
+        style.spacing.interact_size = egui::vec2(40.0, 24.0);
         style.spacing.slider_width = 160.0;
         style.spacing.scroll = egui::style::ScrollStyle::floating();
         style.interaction.selectable_labels = false;
