@@ -593,9 +593,9 @@ impl AndroidCustomRuntime {
                     ConnectOutcome::AllFailed { attempts } => {
                         let summary = attempts
                             .into_iter()
-                            .map(|(a, r)| format!("{a}: {r}"))
+                            .map(|(a, r)| format!("• {a}: {r}"))
                             .collect::<Vec<_>>()
-                            .join(" | ");
+                            .join("\n");
                         let _ = tx.send(BgEvent::ConnectFailed(summary));
                     }
                     ConnectOutcome::Cancelled => {}
@@ -720,9 +720,11 @@ impl AndroidCustomRuntime {
                     }
                 }
                 UiAction::SaveEasyTierProfile(p) => {
+                    self.easytier.stop_profile(&p.id);
                     let _ = self.store.upsert_easytier_profile(p);
                 }
                 UiAction::DeleteEasyTierProfile(id) => {
+                    self.easytier.stop_profile(&id);
                     let _ = self.store.remove_easytier_profile(&id);
                 }
                 UiAction::SaveSettings(s) => {
@@ -808,7 +810,9 @@ impl AndroidCustomRuntime {
                                     });
                                 }
                                 Err(e) => {
-                                    let _ = tx.send(BgEvent::PairFailed(format!("{e:#}")));
+                                    let _ = tx.send(BgEvent::PairFailed(
+                                        pf_custom_client_core::format_concise_error(&e),
+                                    ));
                                 }
                             }
                         })
@@ -850,7 +854,9 @@ impl AndroidCustomRuntime {
                                     });
                                 }
                                 Err(e) => {
-                                    let _ = tx.send(BgEvent::PairFailed(format!("{e:#}")));
+                                    let _ = tx.send(BgEvent::PairFailed(
+                                        pf_custom_client_core::format_concise_error(&e),
+                                    ));
                                 }
                             }
                         })

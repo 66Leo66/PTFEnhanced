@@ -347,9 +347,9 @@ impl PtfEnhancedOverlay {
                     ConnectOutcome::AllFailed { attempts } => {
                         let summary = attempts
                             .into_iter()
-                            .map(|(a, r)| format!("{a}: {r}"))
+                            .map(|(a, r)| format!("• {a}: {r}"))
                             .collect::<Vec<_>>()
-                            .join(" | ");
+                            .join("\n");
                         let _ = tx.send(BgEvent::ConnectFailed(summary));
                     }
                     ConnectOutcome::Cancelled => {}
@@ -364,7 +364,8 @@ impl PtfEnhancedOverlay {
             match action {
                 UiAction::AddHost(host) | UiAction::SaveHost(host) => {
                     if let Err(e) = self.store.upsert_host(host) {
-                        self.ui_state.banner_error = Some(format!("{e:#}"));
+                        self.ui_state.banner_error =
+                            Some(pf_custom_client_core::format_concise_error(&e));
                     }
                 }
                 UiAction::DeleteHost(id) => {
@@ -456,7 +457,9 @@ impl PtfEnhancedOverlay {
                                     });
                                 }
                                 Err(e) => {
-                                    let _ = tx.send(BgEvent::PairFailed(format!("{e:#}")));
+                                    let _ = tx.send(BgEvent::PairFailed(
+                                        pf_custom_client_core::format_concise_error(&e),
+                                    ));
                                 }
                             }
                         })
@@ -498,18 +501,23 @@ impl PtfEnhancedOverlay {
                                     });
                                 }
                                 Err(e) => {
-                                    let _ = tx.send(BgEvent::PairFailed(format!("{e:#}")));
+                                    let _ = tx.send(BgEvent::PairFailed(
+                                        pf_custom_client_core::format_concise_error(&e),
+                                    ));
                                 }
                             }
                         })
                         .ok();
                 }
                 UiAction::SaveEasyTierProfile(profile) => {
+                    self.easytier.stop_profile(&profile.id);
                     if let Err(e) = self.store.upsert_easytier_profile(profile) {
-                        self.ui_state.banner_error = Some(format!("{e:#}"));
+                        self.ui_state.banner_error =
+                            Some(pf_custom_client_core::format_concise_error(&e));
                     }
                 }
                 UiAction::DeleteEasyTierProfile(id) => {
+                    self.easytier.stop_profile(&id);
                     let _ = self.store.remove_easytier_profile(&id);
                 }
                 UiAction::PickTomlFile => {

@@ -5,8 +5,8 @@ use crate::state::{
 };
 use crate::theme;
 use crate::widgets::{
-    bottom_nav_button, card_frame, icon_text_button, icon_toggle_row, mono_pill, status_badge,
-    ButtonTone,
+    bottom_nav_button, card_frame, error_box, icon_text_button, icon_toggle_row, mono_pill,
+    status_badge, ButtonTone, NavIcon,
 };
 use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui};
 use pf_custom_client_core::easytier::preview_toml_metadata;
@@ -32,9 +32,10 @@ pub fn render_launcher(
 ) {
     let screen_w = ctx.screen_rect().width();
     let compact = screen_w < COMPACT_WIDTH_BP;
+    let ime_open = state.safe_insets.bottom > 100.0;
 
     render_top_bar(ctx, state, data, et_status, compact);
-    if compact {
+    if compact && !ime_open {
         render_bottom_nav(ctx, state);
     }
 
@@ -45,7 +46,11 @@ pub fn render_launcher(
         left: clamp_i8(pad_x + insets.left),
         right: clamp_i8(pad_x + insets.right),
         top: clamp_i8(pad_y),
-        bottom: clamp_i8(if compact { pad_y } else { pad_y + insets.bottom }),
+        bottom: clamp_i8(if compact {
+            pad_y
+        } else {
+            pad_y + insets.bottom
+        }),
     };
 
     egui::CentralPanel::default()
@@ -67,30 +72,18 @@ pub fn render_launcher(
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 ui.set_width(max_content_w);
+                                ui.set_max_width(max_content_w);
                                 if let Some(err) = state.banner_error.clone() {
-                                    Frame::new()
-                                        .fill(theme::DANGER_BG)
-                                        .stroke(Stroke::new(1.0, theme::DANGER))
-                                        .corner_radius(CornerRadius::same(6))
-                                        .inner_margin(Margin::symmetric(12, 8))
-                                        .show(ui, |ui| {
-                                            ui.set_min_width(ui.available_width());
-                                            ui.label(
-                                                RichText::new(format!("⚠  {err}"))
-                                                    .color(theme::DANGER_FG),
-                                            );
-                                            ui.add_space(6.0);
-                                            if icon_text_button(
-                                                ui,
-                                                "✕",
-                                                "Dismiss",
-                                                ButtonTone::Secondary,
-                                            )
-                                            .clicked()
-                                            {
-                                                state.banner_error = None;
-                                            }
-                                        });
+                                    if error_box(
+                                        ui,
+                                        "launcher_banner_err",
+                                        "Connection Error",
+                                        &err,
+                                        128.0,
+                                        true,
+                                    ) {
+                                        state.banner_error = None;
+                                    }
                                     ui.add_space(10.0);
                                 }
 
@@ -107,6 +100,9 @@ pub fn render_launcher(
                                                     &data.easytier_profiles,
                                                     actions,
                                                 );
+                                                if ime_open {
+                                                    ui.add_space(insets.bottom);
+                                                }
                                                 return;
                                             }
                                             state.selected_host_id = None;
@@ -121,6 +117,9 @@ pub fn render_launcher(
                                     ActiveTab::Settings => {
                                         render_settings(ui, state, data, actions);
                                     }
+                                }
+                                if ime_open {
+                                    ui.add_space(insets.bottom);
                                 }
                             },
                         );
@@ -164,7 +163,7 @@ fn render_top_bar(
                     ui.add_space(12.0);
                     for (tab, icon, label) in [
                         (ActiveTab::Hosts, "🖥", "Hosts"),
-                        (ActiveTab::EasyTierNetworks, "⬡", "EasyTier Networks"),
+                        (ActiveTab::EasyTierNetworks, "◈", "EasyTier Networks"),
                         (ActiveTab::Settings, "⚙", "Settings"),
                     ] {
                         let tone = if state.active_tab == tab {
@@ -199,7 +198,7 @@ fn render_top_bar(
                         let (txt, bg, fg) = match st {
                             EasyTierStatus::Active => (
                                 if compact {
-                                    format!("{name} · Active")
+                                    "ET Active".to_string()
                                 } else {
                                     format!("EasyTier no-tun · {name} Active")
                                 },
@@ -208,7 +207,7 @@ fn render_top_bar(
                             ),
                             EasyTierStatus::Warm { remaining_secs } => (
                                 if compact {
-                                    format!("Warm {remaining_secs}s")
+                                    format!("ET {remaining_secs}s")
                                 } else {
                                     format!("EasyTier no-tun · {name} Warm ({remaining_secs}s)")
                                 },
@@ -217,7 +216,7 @@ fn render_top_bar(
                             ),
                             EasyTierStatus::Starting => (
                                 if compact {
-                                    "ET Starting".to_string()
+                                    "ET...".to_string()
                                 } else {
                                     format!("EasyTier no-tun · {name} Starting")
                                 },
@@ -226,7 +225,7 @@ fn render_top_bar(
                             ),
                             EasyTierStatus::Idle => unreachable!(),
                         };
-                        status_badge(ui, "⬡", &txt, bg, fg);
+                        status_badge(ui, "◈", &txt, bg, fg);
                     }
                 });
             });
@@ -236,10 +235,10 @@ fn render_top_bar(
 fn render_bottom_nav(ctx: &egui::Context, state: &mut AppUiState) {
     let insets = state.safe_insets;
     let margin = Margin {
-        left: 8 + insets.left.round() as i8,
-        right: 8 + insets.right.round() as i8,
+        left: clamp_i8(8.0 + insets.left),
+        right: clamp_i8(8.0 + insets.right),
         top: 6,
-        bottom: 6 + insets.bottom.round() as i8,
+        bottom: clamp_i8(6.0 + insets.bottom),
     };
 
     egui::TopBottomPanel::bottom("ptfenhanced_bottom_nav")
@@ -255,9 +254,9 @@ fn render_bottom_nav(ctx: &egui::Context, state: &mut AppUiState) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for (tab, icon, label) in [
-                    (ActiveTab::Hosts, "🖥", "Hosts"),
-                    (ActiveTab::EasyTierNetworks, "⬡", "EasyTier"),
-                    (ActiveTab::Settings, "⚙", "Settings"),
+                    (ActiveTab::Hosts, NavIcon::Hosts, "Hosts"),
+                    (ActiveTab::EasyTierNetworks, NavIcon::EasyTier, "EasyTier"),
+                    (ActiveTab::Settings, NavIcon::Settings, "Settings"),
                 ] {
                     if bottom_nav_button(ui, icon, label, state.active_tab == tab, item_w).clicked()
                     {
@@ -280,27 +279,35 @@ fn render_hosts_home(
 ) {
     ui.vertical(|ui| {
         ui.label(RichText::new("Configured Hosts").size(20.0).strong());
-        ui.label(
-            RichText::new(
-                "Select a host to connect with automatic sequential address failover.",
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Select a host to connect with automatic sequential address failover.",
+                )
+                .size(13.0)
+                .color(theme::TEXT_MUTED),
             )
-            .size(13.0)
-            .color(theme::TEXT_MUTED),
+            .wrap(),
         );
     });
     ui.add_space(12.0);
 
     if data.hosts.is_empty() {
         card_frame().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            let w = ui.available_width();
+            ui.set_width(w);
+            ui.set_max_width(w);
             ui.vertical_centered(|ui| {
                 ui.add_space(20.0);
                 ui.label(RichText::new("No hosts configured yet").size(16.0).strong());
-                ui.label(
-                    RichText::new(
-                        "Add a Windows 11 host with Direct LAN and/or EasyTier addresses to begin.",
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Add a Windows 11 host with Direct LAN and/or EasyTier addresses to begin.",
+                        )
+                        .color(theme::TEXT_MUTED),
                     )
-                    .color(theme::TEXT_MUTED),
+                    .wrap(),
                 );
                 ui.add_space(10.0);
                 if icon_text_button(ui, "+", "Add First Host", ButtonTone::Primary).clicked() {
@@ -336,6 +343,8 @@ fn render_hosts_home(
                     egui::vec2(card_w, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
+                        ui.set_width(card_w);
+                        ui.set_max_width(card_w);
                         render_host_card(
                             ui,
                             state,
@@ -361,8 +370,10 @@ fn render_host_card(
     actions: &mut Vec<UiAction>,
 ) {
     card_frame().show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        let narrow = ui.available_width() < 420.0;
+        let inner_w = ui.available_width();
+        ui.set_width(inner_w);
+        ui.set_max_width(inner_w);
+        let narrow = inner_w < 420.0;
         if narrow {
             ui.label(RichText::new(format!("🖥  {}", host.name)).size(16.0).strong());
             let types: Vec<&str> = host
@@ -398,7 +409,7 @@ fn render_host_card(
             for (idx, addr) in host.addresses.iter().take(3).enumerate() {
                 let (icon, text) = match addr {
                     HostAddress::Direct { host, port, .. } => {
-                        ("⌁", format!("#{} {host}:{port}", idx + 1))
+                        ("⚡", format!("#{} {host}:{port}", idx + 1))
                     }
                     HostAddress::EasyTier {
                         et_net_id,
@@ -411,10 +422,13 @@ fn render_host_card(
                             .find(|p| p.id == *et_net_id)
                             .map(|p| p.name.as_str())
                             .unwrap_or("ETNet");
-                        ("⬡", format!("#{} {net} {et_ip}:{port}", idx + 1))
+                        ("◈", format!("#{} {net} {et_ip}:{port}", idx + 1))
                     }
                 };
                 mono_pill(ui, icon, &text);
+            }
+            if host.addresses.len() > 3 {
+                mono_pill(ui, "+", &format!("{} more", host.addresses.len() - 3));
             }
         });
 
@@ -434,7 +448,7 @@ fn render_host_card(
                     }
                 }
             }
-            if icon_text_button(ui, "☰", "Edit", ButtonTone::Secondary).clicked() {
+            if icon_text_button(ui, "✎", "Edit", ButtonTone::Secondary).clicked() {
                 state.selected_host_id = Some(host.id.clone());
                 state.host_name_draft = host.name.clone();
                 state.address_draft = None;
@@ -447,7 +461,7 @@ fn render_credential_badge(ui: &mut Ui, host: &HostEntry, now_unix: i64) {
     if !host.is_paired() {
         status_badge(
             ui,
-            "🔓",
+            "○",
             "Unpaired",
             theme::SURFACE_HIGH,
             theme::TEXT_MUTED,
@@ -512,7 +526,7 @@ fn render_host_detail(
                     });
                 }
             }
-        } else if icon_text_button(ui, "🔓", "Forget Trust", ButtonTone::Secondary).clicked() {
+        } else if icon_text_button(ui, "✕", "Forget Trust", ButtonTone::Secondary).clicked() {
             actions.push(UiAction::ForgetHostCredential(host.id.clone()));
         }
         if icon_text_button(ui, "🗑", "Delete Host", ButtonTone::Danger).clicked() {
@@ -523,7 +537,9 @@ fn render_host_detail(
 
     ui.add_space(12.0);
     card_frame().show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
+        let w = ui.available_width();
+        ui.set_width(w);
+        ui.set_max_width(w);
         ui.label(RichText::new("Host Display Name").strong());
         ui.add_space(4.0);
         if narrow {
@@ -559,14 +575,19 @@ fn render_host_detail(
     ui.add_space(12.0);
     // Ordered Multi-Address List
     card_frame().show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
+        let w = ui.available_width();
+        ui.set_width(w);
+        ui.set_max_width(w);
         ui.label(RichText::new("Connection Priority Order").size(16.0).strong());
-        ui.label(
-            RichText::new(
-                "Addresses are tried top-to-bottom during automatic failover. All addresses share one pinned credential.",
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Addresses are tried top-to-bottom during automatic failover. All addresses share one pinned credential.",
+                )
+                .size(12.0)
+                .color(theme::TEXT_MUTED),
             )
-            .size(12.0)
-            .color(theme::TEXT_MUTED),
+            .wrap(),
         );
         ui.add_space(8.0);
         if icon_text_button(ui, "+", "Add Address", ButtonTone::Primary).clicked() {
@@ -590,7 +611,9 @@ fn render_host_detail(
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
+                    let aw = ui.available_width();
+                    ui.set_width(aw);
+                    ui.set_max_width(aw);
                     // Row 1: Priority index + address type badge + endpoint pill + note
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
@@ -605,7 +628,7 @@ fn render_host_detail(
                             } => {
                                 status_badge(
                                     ui,
-                                    "⌁",
+                                    "⚡",
                                     "Direct",
                                     theme::PRIMARY_CONTAINER,
                                     theme::ON_PRIMARY_CONTAINER,
@@ -629,7 +652,7 @@ fn render_host_detail(
                                     .unwrap_or("Unknown ETNet");
                                 status_badge(
                                     ui,
-                                    "⬡",
+                                    "◈",
                                     &format!("EasyTier · {net_name}"),
                                     theme::SUCCESS_BG,
                                     theme::SUCCESS_FG,
@@ -735,6 +758,9 @@ fn render_host_detail(
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
+                    let fw = ui.available_width();
+                    ui.set_width(fw);
+                    ui.set_max_width(fw);
                     ui.label(
                         RichText::new(if draft.editing_id.is_some() {
                             "Edit Address"
@@ -743,10 +769,10 @@ fn render_host_detail(
                         })
                         .strong(),
                     );
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if icon_text_button(
                             ui,
-                            "⌁",
+                            "⚡",
                             "Direct",
                             if !draft.is_easytier {
                                 ButtonTone::ActiveSegment
@@ -760,7 +786,7 @@ fn render_host_detail(
                         }
                         if icon_text_button(
                             ui,
-                            "⬡",
+                            "◈",
                             "EasyTier (no-tun)",
                             if draft.is_easytier {
                                 ButtonTone::ActiveSegment
@@ -775,55 +801,89 @@ fn render_host_detail(
                     });
 
                     if draft.is_easytier {
-                        ui.horizontal(|ui| {
-                            ui.label("EasyTier Network:");
-                            let selected_name = profiles
-                                .iter()
-                                .find(|p| p.id == draft.et_net_id)
-                                .map(|p| p.name.as_str())
-                                .unwrap_or("Select ETNet Profile");
-                            egui::ComboBox::from_id_salt("addr_et_net_combo")
-                                .selected_text(selected_name)
-                                .show_ui(ui, |ui| {
-                                    for p in profiles {
-                                        ui.selectable_value(
-                                            &mut draft.et_net_id,
-                                            p.id.clone(),
-                                            &p.name,
-                                        );
-                                    }
-                                });
-                        });
+                        ui.add_space(6.0);
+                        ui.label("EasyTier Network:");
+                        let selected_name = profiles
+                            .iter()
+                            .find(|p| p.id == draft.et_net_id)
+                            .map(|p| p.name.as_str())
+                            .unwrap_or("Select ETNet Profile");
+                        egui::ComboBox::from_id_salt("addr_et_net_combo")
+                            .width(if narrow { ui.available_width() } else { 240.0 })
+                            .selected_text(selected_name)
+                            .show_ui(ui, |ui| {
+                                for p in profiles {
+                                    ui.selectable_value(
+                                        &mut draft.et_net_id,
+                                        p.id.clone(),
+                                        &p.name,
+                                    );
+                                }
+                            });
                     }
 
-                    ui.horizontal_wrapped(|ui| {
+                    ui.add_space(6.0);
+                    if narrow {
                         ui.label(if draft.is_easytier {
-                            "EasyTier IP:"
+                            "EasyTier IP & Port:"
                         } else {
-                            "Host / IP:"
+                            "Host / IP & Port:"
                         });
-                        ui.add(
-                            egui::TextEdit::singleline(&mut draft.host_or_ip)
-                                .desired_width(190.0)
-                                .hint_text(if draft.is_easytier {
-                                    "10.126.126.2"
-                                } else {
-                                    "192.168.1.50"
-                                }),
-                        );
-                        ui.label("Port:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut draft.port_text).desired_width(70.0),
-                        );
+                        let host_w = (ui.available_width() - 96.0).max(120.0);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.host_or_ip)
+                                    .desired_width(host_w)
+                                    .hint_text(if draft.is_easytier {
+                                        "10.126.126.2"
+                                    } else {
+                                        "192.168.1.50"
+                                    }),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.port_text)
+                                    .desired_width(72.0),
+                            );
+                        });
+                        ui.add_space(4.0);
                         ui.label("Note:");
                         ui.add(
                             egui::TextEdit::singleline(&mut draft.label)
-                                .desired_width(140.0)
+                                .desired_width(f32::INFINITY)
                                 .hint_text("Home LAN / Campus"),
                         );
-                    });
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(if draft.is_easytier {
+                                "EasyTier IP:"
+                            } else {
+                                "Host / IP:"
+                            });
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.host_or_ip)
+                                    .desired_width(190.0)
+                                    .hint_text(if draft.is_easytier {
+                                        "10.126.126.2"
+                                    } else {
+                                        "192.168.1.50"
+                                    }),
+                            );
+                            ui.label("Port:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.port_text)
+                                    .desired_width(70.0),
+                            );
+                            ui.label("Note:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.label)
+                                    .desired_width(140.0)
+                                    .hint_text("Home LAN / Campus"),
+                            );
+                        });
+                    }
 
-                    ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
                         if icon_text_button(ui, "💾", "Save Address", ButtonTone::Primary).clicked()
                         {
                             let port = draft
@@ -879,11 +939,19 @@ fn render_host_detail(
     ui.add_space(12.0);
     // Pre-Connect Stream Defaults
     card_frame().show(ui, |ui| {
-        ui.label(RichText::new("🎛  Stream Defaults").size(16.0).strong());
-        ui.label(
-            RichText::new("Applied before connect and hot-switchable mid-stream from the sidebar.")
+        let w = ui.available_width();
+        ui.set_width(w);
+        ui.set_max_width(w);
+        ui.label(RichText::new("⚙  Stream Defaults").size(16.0).strong());
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Applied before connect and hot-switchable mid-stream from the sidebar.",
+                )
                 .size(12.0)
                 .color(theme::TEXT_MUTED),
+            )
+            .wrap(),
         );
         ui.add_space(8.0);
         if render_stream_prefs_controls(ui, &mut updated.default_stream_prefs) {
@@ -1017,21 +1085,24 @@ pub fn render_stream_prefs_controls(ui: &mut Ui, prefs: &mut StreamPrefs) -> boo
     ui.add_space(6.0);
     if icon_toggle_row(
         ui,
-        "🔤",
+        "A",
         "HEVC 4:4:4 (Sharp Office Text)",
         &mut prefs.hevc_444,
     ) {
         changed = true;
     }
-    ui.label(
-        RichText::new("Codec Policy: Hardware HEVC / AV1 / H.264 (PyroWave never auto-selected on EasyTier or Auto bandwidth).")
-            .size(11.5)
-            .color(theme::TEXT_MUTED),
+    ui.add(
+        egui::Label::new(
+            RichText::new("Codec Policy: Hardware HEVC / AV1 / H.264 (PyroWave never auto-selected on EasyTier or Auto bandwidth).")
+                .size(11.5)
+                .color(theme::TEXT_MUTED),
+        )
+        .wrap(),
     );
 
     ui.add_space(6.0);
     ui.label(RichText::new("Default Mouse Mode").strong().size(13.0));
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for (mode, icon, label) in [
             (MouseMode::Desktop, "🖱", "Desktop"),
             (MouseMode::GameCapture, "🎮", "Game Capture"),
@@ -1059,18 +1130,22 @@ fn render_easytier_manager(
     actions: &mut Vec<UiAction>,
 ) {
     ui.label(RichText::new("EasyTier Network Profiles").size(20.0).strong());
-    ui.label(
-        RichText::new(
-            "Import or paste EasyTier TOML profiles. Client enforces no_tun = true automatically.",
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "Import or paste EasyTier TOML profiles. Client enforces no_tun = true automatically.",
+            )
+            .size(13.0)
+            .color(theme::TEXT_MUTED),
         )
-        .size(13.0)
-        .color(theme::TEXT_MUTED),
+        .wrap(),
     );
     ui.add_space(8.0);
     if icon_text_button(ui, "+", "New Profile", ButtonTone::Primary).clicked() {
         state.selected_et_id = Some(new_id("etnet"));
         state.et_name_draft = "OfficeMesh".to_string();
         state.et_toml_draft = concat!(
+            "dhcp = true\n",
             "listeners = []\n\n",
             "[network_identity]\n",
             "network_name = \"my-mesh\"\n",
@@ -1089,12 +1164,21 @@ fn render_easytier_manager(
             ui.allocate_ui_with_layout(
                 egui::vec2(260.0, 0.0),
                 egui::Layout::top_down(egui::Align::Min),
-                |ui| render_et_list(ui, state, data, et_status),
+                |ui| {
+                    ui.set_width(260.0);
+                    ui.set_max_width(260.0);
+                    render_et_list(ui, state, data, et_status);
+                },
             );
+            let right_w = (total - 272.0).max(320.0);
             ui.allocate_ui_with_layout(
-                egui::vec2((total - 272.0).max(320.0), 0.0),
+                egui::vec2(right_w, 0.0),
                 egui::Layout::top_down(egui::Align::Min),
-                |ui| render_et_editor(ui, state, data, actions),
+                |ui| {
+                    ui.set_width(right_w);
+                    ui.set_max_width(right_w);
+                    render_et_editor(ui, state, data, actions);
+                },
             );
         });
     } else {
@@ -1111,16 +1195,21 @@ fn render_et_list(
     et_status: &dyn Fn(&str) -> EasyTierStatus,
 ) {
     card_frame().show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
+        let w = ui.available_width();
+        ui.set_width(w);
+        ui.set_max_width(w);
         ui.label(RichText::new("Saved ETNet Profiles").strong());
         ui.add_space(6.0);
         if data.easytier_profiles.is_empty() {
-            ui.label(
-                RichText::new(
-                    "No EasyTier profiles yet. Tap 'New Profile' or import a .toml file.",
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "No EasyTier profiles yet. Tap 'New Profile' or import a .toml file.",
+                    )
+                    .color(theme::TEXT_MUTED)
+                    .size(12.5),
                 )
-                .color(theme::TEXT_MUTED)
-                .size(12.5),
+                .wrap(),
             );
         }
         for profile in &data.easytier_profiles {
@@ -1143,7 +1232,9 @@ fn render_et_list(
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
+                    let rw = ui.available_width();
+                    ui.set_width(rw);
+                    ui.set_max_width(rw);
                     ui.horizontal(|ui| {
                         if ui
                             .selectable_label(selected, RichText::new(&profile.name).strong())
@@ -1169,7 +1260,7 @@ fn render_et_list(
                                 ),
                                 EasyTierStatus::Starting => status_badge(
                                     ui,
-                                    "◌",
+                                    "●",
                                     "Starting",
                                     theme::PRIMARY_CONTAINER,
                                     theme::ON_PRIMARY_CONTAINER,
@@ -1198,7 +1289,9 @@ fn render_et_editor(
 ) {
     let narrow = ui.available_width() < 520.0;
     card_frame().show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
+        let w = ui.available_width();
+        ui.set_width(w);
+        ui.set_max_width(w);
         ui.label(RichText::new("Profile Name").strong());
         ui.add_space(4.0);
         ui.add(
@@ -1251,7 +1344,7 @@ fn render_et_editor(
             Ok(net_name) => {
                 let msg = match net_name {
                     Some(n) => format!(
-                        "ℹ  Valid TOML (network: {n}). Strictly enforced in no-tun mode (flags.no_tun = true, dynamic UDP port_forward)."
+                        "ℹ  Valid TOML (network: {n}). Strictly enforced in no-tun mode (flags.no_tun = true, userspace smoltcp UDP port_forward)."
                     ),
                     None => "ℹ  Valid TOML. Strictly enforced in no-tun mode (zero WinTun / VpnService).".to_string(),
                 };
@@ -1261,28 +1354,22 @@ fn render_et_editor(
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::symmetric(10, 6))
                     .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.label(
-                            RichText::new(msg)
-                                .size(12.0)
-                                .color(theme::ON_PRIMARY_CONTAINER),
+                        let iw = ui.available_width();
+                        ui.set_width(iw);
+                        ui.set_max_width(iw);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(msg)
+                                    .size(12.0)
+                                    .color(theme::ON_PRIMARY_CONTAINER),
+                            )
+                            .wrap(),
                         );
                     });
             }
             Err(e) => {
-                Frame::new()
-                    .fill(theme::DANGER_BG)
-                    .stroke(Stroke::new(1.0, theme::DANGER))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.label(
-                            RichText::new(format!("⚠  TOML syntax error: {e}"))
-                                .size(12.0)
-                                .color(theme::DANGER_FG),
-                        );
-                    });
+                let err_msg = pf_custom_client_core::format_concise_error(&e);
+                error_box(ui, "et_toml_err", "TOML Syntax Error", &err_msg, 96.0, false);
             }
         }
     });
@@ -1469,11 +1556,16 @@ fn render_settings(
     if state.platform == PlatformKind::Android {
         ui.add_space(12.0);
         card_frame().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new("⌨  Android External Keyboard (AccessibilityService)")
-                    .size(15.0)
-                    .strong(),
+            let w = ui.available_width();
+            ui.set_width(w);
+            ui.set_max_width(w);
+            ui.add(
+                egui::Label::new(
+                    RichText::new("⌨  Android External Keyboard (AccessibilityService)")
+                        .size(15.0)
+                        .strong(),
+                )
+                .wrap(),
             );
             ui.add_space(6.0);
             if state.android_accessibility_active {
@@ -1488,18 +1580,31 @@ fn render_settings(
                 );
             }
             ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "Intercepts Alt+Tab, Win/Meta, Esc, and language keys ONLY while streaming is in the foreground.",
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Intercepts Alt+Tab, Win/Meta, Esc, and language keys ONLY while streaming is in the foreground.",
+                    )
+                    .size(12.5)
+                    .color(theme::TEXT_MUTED),
                 )
-                .size(12.5)
-                .color(theme::TEXT_MUTED),
+                .wrap(),
             );
             ui.add_space(6.0);
             ui.label(RichText::new("Android 13+ Sideload Onboarding Steps:").strong());
-            ui.label("1. Tap 'Open App Info' below.");
-            ui.label("2. Tap the ⋮ menu in the top-right corner → 'Allow restricted settings'.");
-            ui.label("3. Return and tap 'Open Accessibility Settings' → enable Punktfunk Key Capture.");
+            ui.add(egui::Label::new("1. Tap 'Open App Info' below.").wrap());
+            ui.add(
+                egui::Label::new(
+                    "2. Tap the ⋮ menu in the top-right corner → 'Allow restricted settings'.",
+                )
+                .wrap(),
+            );
+            ui.add(
+                egui::Label::new(
+                    "3. Return and tap 'Open Accessibility Settings' → enable Punktfunk Key Capture.",
+                )
+                .wrap(),
+            );
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 if icon_text_button(ui, "ℹ", "Open App Info", ButtonTone::Secondary).clicked() {

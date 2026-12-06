@@ -330,6 +330,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         val gameCapture = obj.optBoolean("game_capture", false)
         val micEnabled = obj.optBoolean("mic_enabled", false)
         val statsHud = obj.optString("stats_hud", "off")
+        val wireMtuCap = obj.optInt("wire_mtu_cap", 0)
 
         gameCaptureMode = gameCapture
         statsHudTier = when (statsHud) {
@@ -365,6 +366,9 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             put("client_cursor", false)
             put("video_fit", "fit")
             put("dialer", "PTFEnhanced-Android")
+            if (wireMtuCap > 0) {
+                put("max_wire_mtu", wireMtuCap)
+            }
         }.toString()
 
         streamExecutor.execute {

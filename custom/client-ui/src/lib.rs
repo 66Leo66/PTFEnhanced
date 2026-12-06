@@ -205,4 +205,158 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn portrait_cards_modals_and_error_banner_never_overflow_viewport() {
+        let ctx = egui::Context::default();
+        theme::apply_ptfenhanced_theme(&ctx);
+        theme::apply_mobile_metrics(&ctx);
+        fonts::install_fonts(&ctx, None);
+
+        let mut data = sample_data();
+        data.hosts[0].name = "Laptop".into();
+        data.hosts[0].pinned_fingerprint = None;
+        data.hosts[0].addresses = vec![
+            HostAddress::Direct {
+                id: "d1".into(),
+                label: None,
+                host: "10.16.129.116".into(),
+                port: DEFAULT_PUNKTFUNK_PORT,
+            },
+            HostAddress::EasyTier {
+                id: "e1".into(),
+                label: None,
+                et_net_id: "et1".into(),
+                et_ip: "10.126.126.123".into(),
+                port: DEFAULT_PUNKTFUNK_PORT,
+            },
+        ];
+        data.easytier_profiles[0].name = "MyMesh".into();
+
+        let screen_w = 360.0_f32;
+        let screen_h = 800.0_f32;
+        let status_fn = |_: &str| EasyTierStatus::Active;
+
+        let check_no_overflow = |ctx: &egui::Context, state: &mut AppUiState, label: &str| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(screen_w, screen_h),
+                )),
+                ..Default::default()
+            };
+            raw.viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(3.0);
+            // Run two passes so egui settles layout sizes.
+            let _ = ctx.run(raw.clone(), |c| {
+                let _ = render_ui(c, state, &data, &status_fn);
+            });
+            let out = ctx.run(raw, |c| {
+                let _ = render_ui(c, state, &data, &status_fn);
+            });
+            let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let mut max_raw_x = 0.0_f32;
+            for prim in &prims {
+                if let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive {
+                    for v in &mesh.vertices {
+                        if v.pos.x > max_raw_x {
+                            max_raw_x = v.pos.x;
+                        }
+                    }
+                }
+            }
+            assert!(
+                max_raw_x <= screen_w + 1.5,
+                "{label}: rendered geometry overflowed viewport ({max_raw_x} > {screen_w})"
+            );
+        };
+
+        // 1. Hosts home with multi-address card + huge error banner
+        let mut state = AppUiState::new(PlatformKind::Android);
+        state.safe_insets = SafeInsets {
+            top: 36.0,
+            bottom: 24.0,
+            left: 0.0,
+            right: 0.0,
+        };
+        state.banner_error = Some(
+            (0..20)
+                .map(|i| format!("• Attempt {i}: failed to reach 10.126.126.123:9777 (timeout)"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        check_no_overflow(&ctx, &mut state, "hosts_home_with_banner");
+
+        // 2. Connecting modal with failed step + trying step
+        state.connecting_modal = Some(ConnectingModalState {
+            host_id: "h1".into(),
+            host_name: "Laptop".into(),
+            mode_label: "Sequential Failover".into(),
+            steps: vec![
+                pf_custom_client_core::ConnectProgress {
+                    attempt_index: 1,
+                    total_attempts: 2,
+                    address_id: "d1".into(),
+                    summary: "Direct 10.16.129.116:9777".into(),
+                    detail: "timed out".into(),
+                    failed_reason: Some("timed out after 2500ms connecting to 10.16.129.116:9777".into()),
+                    elapsed_ms: 2500,
+                },
+                pf_custom_client_core::ConnectProgress {
+                    attempt_index: 2,
+                    total_attempts: 2,
+                    address_id: "e1".into(),
+                    summary: "EasyTier (MyMesh) 10.126.126.123:9777".into(),
+                    detail: "Starting EasyTier (MyMesh) & trying [2/2] 10.126.126.123...".into(),
+                    failed_reason: None,
+                    elapsed_ms: 120,
+                },
+            ],
+        });
+        check_no_overflow(&ctx, &mut state, "connecting_modal");
+
+        // 3. Pairing modal (Master Password + error) and Add Host modal
+        state.connecting_modal = None;
+        state.pairing_modal = Some(PairingModalState {
+            host_id: "h1".into(),
+            host_name: "Laptop".into(),
+            address: data.hosts[0].addresses[1].clone(),
+            reason: pf_custom_client_core::AuthErrorKind::Unpaired,
+            method: PairingMethod::MasterPassword,
+            verified_fingerprint: Some("ab".repeat(32)),
+            password_input: "secret".into(),
+            pin_input: String::new(),
+            reveal_password: false,
+            ttl_choice: CredentialTtlChoice::Days7,
+            submitting: false,
+            error_message: Some("Incorrect password or host unreachable over 10.126.126.123:9777".into()),
+        });
+        check_no_overflow(&ctx, &mut state, "pairing_modal");
+
+        state.pairing_modal = None;
+        state.add_host_modal = Some(state::AddHostDraft {
+            first_is_easytier: true,
+            first_et_net_id: "et1".into(),
+            ..Default::default()
+        });
+        check_no_overflow(&ctx, &mut state, "add_host_modal");
+
+        // 4. EasyTier tab (with TOML error) & Settings tab
+        state.add_host_modal = None;
+        state.active_tab = ActiveTab::EasyTierNetworks;
+        state.et_name_draft = "MyMesh".into();
+        state.et_toml_draft = "invalid = [toml".into();
+        check_no_overflow(&ctx, &mut state, "easytier_tab_with_error");
+
+        state.active_tab = ActiveTab::Settings;
+        check_no_overflow(&ctx, &mut state, "settings_tab");
+
+        // 5. Large IME bottom inset (soft keyboard open) must never panic/overflow i8 margins
+        state.active_tab = ActiveTab::Hosts;
+        state.safe_insets.bottom = 310.0;
+        state.selected_host_id = Some("h1".into());
+        check_no_overflow(&ctx, &mut state, "ime_open_host_detail");
+    }
 }

@@ -334,7 +334,7 @@ impl FailoverOrchestrator {
                             )
                         }
                         Err(e) => {
-                            let reason = format!("{e:#}");
+                            let reason = crate::easytier::format_concise_error(&e);
                             attempts.push((summary.clone(), reason.clone()));
                             on_progress(ConnectProgress {
                                 attempt_index: idx + 1,

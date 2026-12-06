@@ -266,20 +266,28 @@ fn render_slide_over_sidebar(
             let t = state.overlay.telemetry.clone();
             ui.horizontal(|ui| {
                 let route_icon = if t.route_label.contains("EasyTier") {
-                    "⬡"
+                    "◈"
                 } else {
-                    "⌁"
+                    "⚡"
                 };
-                status_badge(
-                    ui,
-                    route_icon,
-                    if t.route_label.is_empty() {
-                        "Direct"
-                    } else {
-                        &t.route_label
+                let badge_max_w = (ui.available_width() - 80.0).max(80.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(badge_max_w, 26.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_max_width(badge_max_w);
+                        status_badge(
+                            ui,
+                            route_icon,
+                            if t.route_label.is_empty() {
+                                "Direct"
+                            } else {
+                                &t.route_label
+                            },
+                            theme::SUCCESS_BG,
+                            theme::SUCCESS_FG,
+                        );
                     },
-                    theme::SUCCESS_BG,
-                    theme::SUCCESS_FG,
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icon_text_button(ui, "✕", "Hide", ButtonTone::Secondary).clicked() {

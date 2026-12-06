@@ -10,8 +10,8 @@ pub mod model;
 pub mod store;
 
 pub use easytier::{
-    sanitize_easytier_toml, EasyTierBackend, EasyTierManager, EasyTierStatus, PortForwardLease,
-    SanitizedEasyTierConfig,
+    format_concise_error, sanitize_easytier_toml, EasyTierBackend, EasyTierManager, EasyTierStatus,
+    PortForwardLease, SanitizedEasyTierConfig,
 };
 pub use failover::{
     AuthErrorKind, ConnectOutcome, ConnectProgress, ConnectTarget, DialAttemptResult,
