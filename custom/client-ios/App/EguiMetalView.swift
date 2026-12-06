@@ -33,8 +33,8 @@ final class EguiMetalView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         layer as! CAMetalLayer
     }
 
-    init?() {
-        guard let dev = MTLCreateSystemDefaultDevice(),
+    init?(metalDevice: MTLDevice?) {
+        guard let dev = metalDevice,
               let queue = dev.makeCommandQueue(),
               let lib = dev.makeDefaultLibrary(),
               let vs = lib.makeFunction(name: "egui_vertex"),

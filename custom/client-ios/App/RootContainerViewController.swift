@@ -1,4 +1,5 @@
 import CoreText
+import Metal
 import PunktfunkKit
 import UIKit
 
@@ -22,7 +23,7 @@ final class RootContainerViewController: UIViewController {
 
         initializeRustRuntime()
 
-        guard let metalView = EguiMetalView() else {
+        guard let metalView = EguiMetalView(metalDevice: MTLCreateSystemDefaultDevice()) else {
             fatalError("Metal is unavailable on this device")
         }
         metalView.translatesAutoresizingMaskIntoConstraints = false
