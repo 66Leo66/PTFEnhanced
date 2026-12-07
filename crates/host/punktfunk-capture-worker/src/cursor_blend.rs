@@ -68,6 +68,82 @@ pub(crate) fn clip_cursor(
     })
 }
 
+/// Translucent neutral grey used for monochrome/masked invert pixels in straight-alpha GPU blend
+/// (matches `pf_driver_proto::cursor::INVERT_RGBA`).
+const INVERT_RGBA: [u8; 4] = [0x80, 0x80, 0x80, 0xAA];
+
+/// Convert a DXGI pointer shape into tightly packed straight-alpha RGBA (`width * height * 4`).
+/// Run once per cursor shape change so GPU `CursorBlendPass` draws each move with zero CPU stall.
+pub(crate) fn shape_to_rgba(shape: &CursorShape) -> Vec<u8> {
+    let w = shape.width as usize;
+    let h = shape.height as usize;
+    let pitch = shape.pitch as usize;
+    let mut out = vec![0u8; w.saturating_mul(h).saturating_mul(4)];
+    if w == 0 || h == 0 || pitch == 0 {
+        return out;
+    }
+    match shape.kind {
+        PointerKind::Monochrome => {
+            for y in 0..h {
+                let and_row = y * pitch;
+                let xor_row = (y + h) * pitch;
+                for x in 0..w {
+                    let byte_off = x >> 3;
+                    let mask = 0x80u8 >> (x & 7);
+                    let Some(&and_b) = shape.data.get(and_row + byte_off) else {
+                        continue;
+                    };
+                    let Some(&xor_b) = shape.data.get(xor_row + byte_off) else {
+                        continue;
+                    };
+                    let px = &mut out[(y * w + x) * 4..(y * w + x) * 4 + 4];
+                    match ((and_b & mask) != 0, (xor_b & mask) != 0) {
+                        (false, false) => px.copy_from_slice(&[0, 0, 0, 0xFF]),
+                        (false, true) => px.copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]),
+                        (true, false) => {}
+                        (true, true) => px.copy_from_slice(&INVERT_RGBA),
+                    }
+                }
+            }
+        }
+        PointerKind::Color => {
+            for y in 0..h {
+                let src_row = y * pitch;
+                for x in 0..w {
+                    let Some(s) = shape.data.get(src_row + x * 4..src_row + x * 4 + 4) else {
+                        continue;
+                    };
+                    let px = &mut out[(y * w + x) * 4..(y * w + x) * 4 + 4];
+                    px[0] = s[2];
+                    px[1] = s[1];
+                    px[2] = s[0];
+                    px[3] = s[3];
+                }
+            }
+        }
+        PointerKind::MaskedColor => {
+            for y in 0..h {
+                let src_row = y * pitch;
+                for x in 0..w {
+                    let Some(s) = shape.data.get(src_row + x * 4..src_row + x * 4 + 4) else {
+                        continue;
+                    };
+                    let px = &mut out[(y * w + x) * 4..(y * w + x) * 4 + 4];
+                    if s[3] == 0 {
+                        px[0] = s[2];
+                        px[1] = s[1];
+                        px[2] = s[0];
+                        px[3] = 0xFF;
+                    } else if s[0] != 0 || s[1] != 0 || s[2] != 0 {
+                        px.copy_from_slice(&INVERT_RGBA);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Blend `shape` onto a tightly clipped BGRA8 patch (`row_pitch` bytes per row).
 pub(crate) fn blend_bgra8(
     dst: &mut [u8],
@@ -477,5 +553,50 @@ mod tests {
         assert!((r - 1.0).abs() < 0.01);
         assert!(g.abs() < 0.01);
         assert!(b.abs() < 0.01);
+    }
+
+    #[test]
+    fn shape_to_rgba_converts_all_dxgi_pointer_kinds() {
+        let color = CursorShape {
+            kind: PointerKind::Color,
+            width: 2,
+            height: 1,
+            pitch: 8,
+            data: vec![10, 20, 30, 255, 1, 2, 3, 0],
+        };
+        assert_eq!(shape_to_rgba(&color), vec![30, 20, 10, 255, 3, 2, 1, 0]);
+
+        let mono = CursorShape {
+            kind: PointerKind::Monochrome,
+            width: 4,
+            height: 1,
+            pitch: 1,
+            data: vec![0b0011_0000, 0b0101_0000],
+        };
+        assert_eq!(
+            shape_to_rgba(&mono),
+            vec![
+                0, 0, 0, 255,
+                255, 255, 255, 255,
+                0, 0, 0, 0,
+                INVERT_RGBA[0], INVERT_RGBA[1], INVERT_RGBA[2], INVERT_RGBA[3],
+            ]
+        );
+
+        let masked = CursorShape {
+            kind: PointerKind::MaskedColor,
+            width: 3,
+            height: 1,
+            pitch: 12,
+            data: vec![12, 34, 56, 0x00, 0, 0, 0, 0xFF, 255, 255, 255, 0xFF],
+        };
+        assert_eq!(
+            shape_to_rgba(&masked),
+            vec![
+                56, 34, 12, 255,
+                0, 0, 0, 0,
+                INVERT_RGBA[0], INVERT_RGBA[1], INVERT_RGBA[2], INVERT_RGBA[3],
+            ]
+        );
     }
 }

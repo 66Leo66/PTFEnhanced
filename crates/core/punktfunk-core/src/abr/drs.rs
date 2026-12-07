@@ -9,8 +9,12 @@ use crate::quic::{CODEC_AV1, CODEC_H264, CODEC_HEVC, CODEC_PYROWAVE};
 /// Consecutive congested 750 ms windows before stepping down (4 × 750 ms = 3.0 s).
 pub const STEP_DOWN_WINDOWS: u32 = 4;
 
-/// Consecutive clean windows with headroom before stepping back up (12 × 750 ms = 9.0 s).
-pub const STEP_UP_WINDOWS: u32 = 12;
+/// Consecutive clean windows with headroom before stepping back up (6 × 750 ms = 4.5 s).
+pub const STEP_UP_WINDOWS: u32 = 6;
+
+/// Consecutive clean windows with zero congestion/loss before stepping back up even when a
+/// stationary desktop leaves ABR under-utilized below the headroom threshold (8 × 750 ms = 6.0 s).
+pub const IDLE_STEP_UP_WINDOWS: u32 = 8;
 
 /// Elevated packet loss threshold (2.0% = 20_000 ppm) that counts toward sustained congestion.
 pub const ELEVATED_LOSS_PPM: u32 = 20_000;
@@ -152,6 +156,7 @@ pub struct DrsController {
     fps_cap: u32,
     bad_windows: u32,
     clean_windows: u32,
+    idle_clean_windows: u32,
 }
 
 impl DrsController {
@@ -168,6 +173,7 @@ impl DrsController {
             fps_cap: native_fps,
             bad_windows: 0,
             clean_windows: 0,
+            idle_clean_windows: 0,
         }
     }
 
@@ -206,6 +212,7 @@ impl DrsController {
                 self.fps_cap = ceiling;
                 self.bad_windows = 0;
                 self.clean_windows = 0;
+                self.idle_clean_windows = 0;
             }
             DrsMode::Auto => {
                 // Honour both tightening and lifting of the user's explicit FPS ceiling.
@@ -219,6 +226,7 @@ impl DrsController {
                     self.scale = DrsScale::Full;
                     self.bad_windows = 0;
                     self.clean_windows = 0;
+                    self.idle_clean_windows = 0;
                 }
             }
         }
@@ -237,6 +245,15 @@ impl DrsController {
         }
     }
 
+    fn step_up_once(&mut self) {
+        let ceiling = self.ceiling_fps();
+        if let Some(next_fps) = fps_step_up(self.fps_cap, ceiling) {
+            self.fps_cap = next_fps;
+        } else if let Some(next_scale) = self.scale.step_up() {
+            self.scale = next_scale;
+        }
+    }
+
     /// Consume one 750 ms ABR window output. Returns `Some(new_state)` when scale or FPS changes.
     pub fn on_abr_window(&mut self, sample: DrsSample) -> Option<DrsState> {
         // Automatic DRS runs only when both quality scale and bandwidth are in Auto mode.
@@ -249,15 +266,16 @@ impl DrsController {
         let floor = bitrate_floor_kbps(self.native_width, self.native_height);
         let below_floor = sample.target_kbps > 0 && sample.target_kbps < floor;
         let loss_high = sample.loss_ppm >= ELEVATED_LOSS_PPM;
-        let pressured = below_floor || loss_high || sample.congested;
+        let link_clean = !sample.congested && sample.loss_ppm <= CLEAN_LOSS_PPM;
+        let pressured = loss_high || sample.congested || (below_floor && !link_clean);
 
-        // Require ~35% headroom above the floor and low loss before stepping back up.
+        // Require ~35% headroom above the floor and low loss before fast step-up.
         let headroom_kbps = floor.saturating_mul(135) / 100;
-        let healthy =
-            !pressured && sample.loss_ppm <= CLEAN_LOSS_PPM && sample.target_kbps >= headroom_kbps;
+        let healthy = !pressured && link_clean && sample.target_kbps >= headroom_kbps;
 
         if pressured {
             self.clean_windows = 0;
+            self.idle_clean_windows = 0;
             self.bad_windows = self.bad_windows.saturating_add(1);
             if self.bad_windows >= STEP_DOWN_WINDOWS {
                 self.bad_windows = 0;
@@ -269,20 +287,31 @@ impl DrsController {
             }
         } else if healthy {
             self.bad_windows = 0;
+            self.idle_clean_windows = 0;
             self.clean_windows = self.clean_windows.saturating_add(1);
             if self.clean_windows >= STEP_UP_WINDOWS {
                 self.clean_windows = 0;
-                let ceiling = self.ceiling_fps();
-                if let Some(next_fps) = fps_step_up(self.fps_cap, ceiling) {
-                    self.fps_cap = next_fps;
-                } else if let Some(next_scale) = self.scale.step_up() {
-                    self.scale = next_scale;
-                }
+                self.step_up_once();
             }
-        } else {
-            // Neutral band: prevent rapid oscillation without immediately discarding progress.
+        } else if link_clean {
+            // Link is congestion- and loss-free, but target bitrate is still below headroom
+            // (typical when a stationary desktop stops utilizing the link after a scroll burst).
             self.bad_windows = 0;
             self.clean_windows = 0;
+            let degraded = self.scale != DrsScale::Full || self.fps_cap < self.ceiling_fps();
+            if degraded {
+                self.idle_clean_windows = self.idle_clean_windows.saturating_add(1);
+                if self.idle_clean_windows >= IDLE_STEP_UP_WINDOWS {
+                    self.idle_clean_windows = 0;
+                    self.step_up_once();
+                }
+            } else {
+                self.idle_clean_windows = 0;
+            }
+        } else {
+            self.bad_windows = 0;
+            self.clean_windows = 0;
+            self.idle_clean_windows = 0;
         }
 
         let next = self.current();
@@ -366,36 +395,65 @@ mod tests {
         let st = ctrl.on_abr_window(bad).expect("step down to 30 fps");
         assert_eq!(st.fps_cap, 30);
 
-        // Recovery requires 12 clean windows (9.0s) per step.
+        // Recovery requires 6 clean windows (4.5s) per step.
         let good = DrsSample {
             target_kbps: 30_000,
             loss_ppm: 0,
             rtt_ms: 12,
             congested: false,
         };
-        for _ in 0..11 {
+        for _ in 0..5 {
             assert!(ctrl.on_abr_window(good).is_none());
         }
         let st = ctrl.on_abr_window(good).expect("recover to 60 fps");
         assert_eq!(st.fps_cap, 60);
         assert_eq!(st.scale, DrsScale::Half);
 
-        for _ in 0..11 {
+        for _ in 0..5 {
             assert!(ctrl.on_abr_window(good).is_none());
         }
         let st = ctrl.on_abr_window(good).expect("recover to 120 fps");
         assert_eq!(st.fps_cap, 120);
 
-        for _ in 0..11 {
+        for _ in 0..5 {
             assert!(ctrl.on_abr_window(good).is_none());
         }
         let st = ctrl.on_abr_window(good).expect("recover to 75%");
         assert_eq!(st.scale, DrsScale::ThreeQuarter);
 
-        for _ in 0..11 {
+        for _ in 0..5 {
             assert!(ctrl.on_abr_window(good).is_none());
         }
         let st = ctrl.on_abr_window(good).expect("recover to 100%");
+        assert_eq!(st.scale, DrsScale::Full);
+    }
+
+    #[test]
+    fn drs_recovers_on_clean_stationary_desktop() {
+        let mut ctrl = DrsController::new(2560, 1440, 120);
+        let bad = DrsSample {
+            target_kbps: 3_000,
+            loss_ppm: 40_000,
+            rtt_ms: 50,
+            congested: true,
+        };
+        for _ in 0..3 {
+            assert!(ctrl.on_abr_window(bad).is_none());
+        }
+        let st = ctrl.on_abr_window(bad).expect("step down to 75%");
+        assert_eq!(st.scale, DrsScale::ThreeQuarter);
+
+        // Stationary clean link with target_kbps still below headroom recovers after 8 windows.
+        let clean_idle = DrsSample {
+            target_kbps: 3_500,
+            loss_ppm: 0,
+            rtt_ms: 15,
+            congested: false,
+        };
+        for _ in 0..7 {
+            assert!(ctrl.on_abr_window(clean_idle).is_none());
+        }
+        let st = ctrl.on_abr_window(clean_idle).expect("recover to 100%");
         assert_eq!(st.scale, DrsScale::Full);
     }
 

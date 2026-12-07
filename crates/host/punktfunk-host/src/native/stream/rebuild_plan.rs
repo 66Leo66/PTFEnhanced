@@ -34,6 +34,8 @@ pub(super) enum RebuildAsk {
     /// Whether the source shows HDR content now, where it says: only gamescope does.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Content(bool),
+    /// Change stream FPS pacing in the encoder without touching display topology.
+    Fps,
 }
 
 /// What the loop runs when it plans.
@@ -395,6 +397,21 @@ pub(super) fn plan(ask: &RebuildAsk, f: &RebuildFacts) -> Option<RebuildPlan> {
                 ..KEPT
             },
             ..at_live
+        },
+        RebuildAsk::Fps => RebuildPlan {
+            reason: SwapReason::ModeSwitch,
+            build: Build::Encoder,
+            in_place: false,
+            intent: live,
+            rate_kbps: f.rate_kbps,
+            display: None,
+            trace: None,
+            stops_joining: false,
+            epilogue: Epilogue {
+                tell: None,
+                ..PIPELINE
+            },
+            rollback: KEPT,
         },
     })
 }

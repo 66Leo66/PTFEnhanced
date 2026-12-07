@@ -181,9 +181,16 @@ impl ControlTask {
             resolved_kbps = want,
             "mid-stream bitrate change requested"
         );
+        let prev_live = self.task.shared.live_bitrate.load(Ordering::Relaxed);
         let ack = bitrate_ack(want, why, self.task.ack_reason);
         self.send(&ack).await?;
         self.task.ends.bitrate_tx.send(want)?;
+        if prev_live > 0 && want >= prev_live.saturating_add(prev_live / 5) {
+            self.crisp_refresh_clean = None;
+            let _ = self.task.ends.keyframe_tx.send(());
+        } else if prev_live > 0 && want < prev_live {
+            self.crisp_refresh_clean = Some(0);
+        }
         Ok(())
     }
 

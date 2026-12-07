@@ -416,24 +416,22 @@ fn render_assistive_dock(
     state: &mut AppUiState,
     actions: &mut Vec<UiAction>,
 ) {
-    let lang = state.active_lang;
     let screen = ctx.screen_rect();
     let insets = state.safe_insets;
-    let pill_size = Vec2::new(78.0, 38.0);
-    let edge_pad = 10.0;
+    let tab_size = Vec2::new(26.0, 48.0);
     let min_y = (32.0 + insets.top).max(16.0);
-    let max_y = (screen.height() - pill_size.y - 32.0 - insets.bottom).max(min_y);
+    let max_y = (screen.height() - tab_size.y - 32.0 - insets.bottom).max(min_y);
     let y = (screen.height() * state.overlay.dock_y_ratio).clamp(min_y, max_y);
     let x = match state.overlay.dock_edge {
-        DockEdge::Left => screen.left() + edge_pad + insets.left,
-        DockEdge::Right => (screen.right() - pill_size.x - edge_pad - insets.right).max(edge_pad),
+        DockEdge::Left => screen.left(),
+        DockEdge::Right => (screen.right() - tab_size.x).max(screen.left()),
     };
 
     let idle_secs = state.overlay.last_dock_interaction.elapsed().as_secs_f32();
     let alpha = if idle_secs >= DOCK_AUTO_DIM_SECS {
         DOCK_IDLE_ALPHA
     } else {
-        0.92
+        0.90
     };
     if idle_secs < DOCK_AUTO_DIM_SECS {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -442,9 +440,9 @@ fn render_assistive_dock(
     egui::Area::new("ptfenhanced_assistive_dock".into())
         .order(Order::Foreground)
         .fixed_pos(Pos2::new(x, y))
-        .default_size(pill_size)
+        .default_size(tab_size)
         .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(pill_size, Sense::click_and_drag());
+            let (rect, resp) = ui.allocate_exact_size(tab_size, Sense::click_and_drag());
             state.overlay.last_dock_rect = Some(rect);
             let effective_alpha = if resp.hovered() || resp.dragged() {
                 state.overlay.last_dock_interaction = Instant::now();
@@ -472,16 +470,16 @@ fn render_assistive_dock(
             }
 
             let fill = Color32::from_rgba_unmultiplied(
+                0x14,
                 0x18,
-                0x1B,
-                0x22,
-                (effective_alpha * 255.0) as u8,
+                0x20,
+                (effective_alpha * 235.0) as u8,
             );
             let stroke = Color32::from_rgba_unmultiplied(
                 0x3B,
                 0x82,
                 0xF6,
-                (effective_alpha * 230.0) as u8,
+                (effective_alpha * 220.0) as u8,
             );
             let fg = Color32::from_rgba_unmultiplied(
                 0xF1,
@@ -490,18 +488,42 @@ fn render_assistive_dock(
                 (effective_alpha * 255.0) as u8,
             );
 
+            // Half-in / half-out edge pill: flat against the screen edge, rounded on the inner face.
+            let (rounding, icon, icon_offset_x) = match state.overlay.dock_edge {
+                DockEdge::Left => (
+                    CornerRadius {
+                        nw: 0,
+                        sw: 0,
+                        ne: 20,
+                        se: 20,
+                    },
+                    "☰",
+                    -1.5,
+                ),
+                DockEdge::Right => (
+                    CornerRadius {
+                        nw: 20,
+                        sw: 20,
+                        ne: 0,
+                        se: 0,
+                    },
+                    "☰",
+                    1.5,
+                ),
+            };
+
             ui.painter().rect(
                 rect,
-                CornerRadius::same(19),
+                rounding,
                 fill,
-                Stroke::new(1.5, stroke),
+                Stroke::new(1.25, stroke),
                 egui::StrokeKind::Inside,
             );
             ui.painter().text(
-                rect.center(),
+                Pos2::new(rect.center().x + icon_offset_x, rect.center().y),
                 egui::Align2::CENTER_CENTER,
-                tr(lang, "☰ Menu", "☰ 菜单"),
-                egui::FontId::proportional(13.0),
+                icon,
+                egui::FontId::proportional(14.0),
                 fg,
             );
         });
@@ -555,7 +577,7 @@ fn render_slide_over_sidebar(
                 } else {
                     "⚡"
                 };
-                let badge_max_w = (ui.available_width() - 80.0).max(80.0);
+                let badge_max_w = (ui.available_width() - 152.0).max(60.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(badge_max_w, 26.0),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -580,6 +602,16 @@ fn render_slide_over_sidebar(
                     {
                         let open = state.overlay.toggle_sidebar();
                         actions.push(UiAction::SidebarToggled(open));
+                    }
+                    if icon_text_button(
+                        ui,
+                        "⏻",
+                        tr(lang, "Disconnect", "断开"),
+                        ButtonTone::Danger,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::DisconnectStream);
                     }
                 });
             });
@@ -805,18 +837,18 @@ fn render_slide_over_sidebar(
                     }
                 });
 
-                ui.add_space(10.0);
-                ui.separator();
-
-                // Session Controls
-                ui.label(
-                    RichText::new(tr(lang, "⏻  Session", "⏻  会话"))
-                        .size(14.0)
-                        .strong()
-                        .color(theme::ON_PRIMARY_CONTAINER),
-                );
-                ui.add_space(4.0);
                 if state.platform == PlatformKind::Desktop {
+                    ui.add_space(10.0);
+                    ui.separator();
+
+                    // Desktop-only window & mouse-capture controls (Disconnect lives at top-right).
+                    ui.label(
+                        RichText::new(tr(lang, "🖥  Window & Input", "🖥  窗口与控制"))
+                            .size(14.0)
+                            .strong()
+                            .color(theme::ON_PRIMARY_CONTAINER),
+                    );
+                    ui.add_space(4.0);
                     let fs_label = if state.overlay.is_fullscreen {
                         tr(lang, "Exit Fullscreen (Windowed)", "退出全屏（窗口模式）")
                     } else {
@@ -836,17 +868,6 @@ fn render_slide_over_sidebar(
                     {
                         actions.push(UiAction::ReleaseMouse);
                     }
-                    ui.add_space(6.0);
-                }
-                if sidebar_action_button(
-                    ui,
-                    "⏻",
-                    tr(lang, "Disconnect", "断开连接"),
-                    ButtonTone::Danger,
-                )
-                .clicked()
-                {
-                    actions.push(UiAction::DisconnectStream);
                 }
             });
         });

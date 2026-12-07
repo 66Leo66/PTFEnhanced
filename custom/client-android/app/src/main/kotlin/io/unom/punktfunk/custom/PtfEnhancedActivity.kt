@@ -110,6 +110,10 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     @Volatile
     private var currentStreamHz = 60
     @Volatile
+    private var displayMaxHz = 60
+    @Volatile
+    private var lastHardwareEscAt = 0L
+    @Volatile
     private var streamVideoWidth = 0
     @Volatile
     private var streamVideoHeight = 0
@@ -131,9 +135,12 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             if (modeNow != null && modeNow.size >= 3 && modeNow[0] > 0 && modeNow[1] > 0) {
                 streamModeWidth = modeNow[0]
                 streamModeHeight = modeNow[1]
-                if (modeNow[2] > 0 && modeNow[2] != currentStreamHz) {
-                    currentStreamHz = modeNow[2]
-                    pinStreamDisplayRate(currentStreamHz.toFloat())
+                if (modeNow[2] > 0) {
+                    displayMaxHz = modeNow[2]
+                    if (!hostSupportsStreamPolicy && modeNow[2] != currentStreamHz) {
+                        currentStreamHz = modeNow[2]
+                        pinStreamDisplayRate(currentStreamHz.toFloat())
+                    }
                 }
             }
             val decoded = NativeBridge.nativeVideoDecodedSize(h)
@@ -349,7 +356,10 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
-                    if (streamingForeground && mouseController.backIsMouseEcho()) {
+                    if (streamingForeground &&
+                        (mouseController.backIsMouseEcho() ||
+                            android.os.SystemClock.uptimeMillis() - lastHardwareEscAt < 300L)
+                    ) {
                         return
                     }
                     if (CustomUiBridge.nativeHandleBack()) {
@@ -855,10 +865,14 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         } else {
             nativeH
         }
-        val reqFps = if (maxFps > 0) min(maxFps, panelHz) else panelHz
+        // Open the session display at panelHz so mid-session FPS switches (e.g. 60 <-> 120)
+        // adjust encoder pacing via StreamPolicy without flashing or reinitializing the display.
+        val desiredFps = if (maxFps > 0) min(maxFps, panelHz) else panelHz
+        val reqFps = panelHz
         streamModeWidth = reqW
         streamModeHeight = reqH
-        currentStreamHz = reqFps
+        displayMaxHz = reqFps
+        currentStreamHz = desiredFps
         streamVideoWidth = reqW
         streamVideoHeight = reqH
 
@@ -942,9 +956,6 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             val supportsPolicy = NativeBridge.nativeHostSupportsStreamPolicy(handle)
             hostSupportsStreamPolicy = supportsPolicy
             CustomUiBridge.nativeSetHostCapabilities(supportsPolicy)
-            if (supportsPolicy) {
-                NativeBridge.nativeSetStreamPolicy(handle, maxFps, scalePct, bandwidthMode, targetKbps)
-            }
             val mode = NativeBridge.nativeVideoSize(handle)
             if (mode != null && mode.size >= 2 && mode[0] > 0 && mode[1] > 0) {
                 streamModeWidth = mode[0]
@@ -952,7 +963,25 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 streamVideoWidth = mode[0]
                 streamVideoHeight = mode[1]
                 if (mode.size >= 3 && mode[2] > 0) {
-                    currentStreamHz = mode[2]
+                    displayMaxHz = mode[2]
+                }
+            }
+            if (supportsPolicy) {
+                currentStreamHz = if (maxFps > 0) min(maxFps, displayMaxHz) else displayMaxHz
+                NativeBridge.nativeSetStreamPolicy(handle, maxFps, scalePct, bandwidthMode, targetKbps)
+            } else {
+                currentStreamHz = displayMaxHz
+                if (desiredFps < displayMaxHz && streamModeWidth > 0 && streamModeHeight > 0) {
+                    currentStreamHz = desiredFps
+                    NativeBridge.nativeRequestMode(
+                        handle,
+                        streamModeWidth,
+                        streamModeHeight,
+                        desiredFps,
+                        desiredFps * 1000,
+                        -1,
+                        -1
+                    )
                 }
             }
             NativeBridge.nativeSetVideoStatsEnabled(handle, true)
@@ -1104,10 +1133,15 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             KeyEvent.KEYCODE_POWER,
             KeyEvent.KEYCODE_HOME,
             KeyEvent.KEYCODE_APP_SWITCH -> return false
+            KeyEvent.KEYCODE_ESCAPE -> {
+                lastHardwareEscAt = android.os.SystemClock.uptimeMillis()
+            }
             KeyEvent.KEYCODE_BACK -> {
-                // Physical keyboards on some ROMs translate Linux KEY_ESC (scancode 1) to BACK;
-                // forward that as VK_ESCAPE, and leave virtual/gesture BACK for OnBackPressed.
-                if (event.scanCode != 1) {
+                // Physical keyboards often map Esc to KEYCODE_BACK (with scancode 1, 158, 0, etc.);
+                // forward that as VK_ESCAPE and stamp lastHardwareEscAt so OnBackPressed never pops.
+                if (AndroidKeymap.isHardwareKeyboardBackAsEsc(event)) {
+                    lastHardwareEscAt = android.os.SystemClock.uptimeMillis()
+                } else {
                     if (event.isFromSource(InputDevice.SOURCE_MOUSE) ||
                         event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) ||
                         (event.flags and KeyEvent.FLAG_FALLBACK) != 0
@@ -1236,9 +1270,19 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                         val targetKbps = obj.optInt("target_kbps", 0)
                         val panelHz = panelRefreshRateHz().roundToInt().coerceIn(30, 240)
                         val desiredHz = if (maxFps > 0) min(maxFps, panelHz) else panelHz
-                        if (desiredHz != currentStreamHz && streamModeWidth > 0 && streamModeHeight > 0) {
+                        if (desiredHz != currentStreamHz) {
                             currentStreamHz = desiredHz
                             pinStreamDisplayRate(desiredHz.toFloat())
+                        }
+                        // Only trigger a display mode switch on legacy hosts or when raising
+                        // above the display's current refresh rate; otherwise StreamPolicy
+                        // updates encoder FPS in place with zero screen flash.
+                        val needsModeSwitch = (!hostSupportsStreamPolicy || desiredHz > displayMaxHz) &&
+                            streamModeWidth > 0 &&
+                            streamModeHeight > 0 &&
+                            desiredHz != displayMaxHz
+                        if (needsModeSwitch) {
+                            displayMaxHz = desiredHz
                             NativeBridge.nativeRequestMode(
                                 h,
                                 streamModeWidth,

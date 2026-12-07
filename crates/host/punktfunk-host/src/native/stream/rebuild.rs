@@ -418,7 +418,10 @@ impl StreamState {
                 let feed = self.live.capturer.feed();
                 prep.keepalive = feed.and_then(|f| f.take_keepalive());
             }
-            RebuildAsk::Format(_) | RebuildAsk::SourceMode(_) | RebuildAsk::Bitrate(_) => {}
+            RebuildAsk::Format(_)
+            | RebuildAsk::SourceMode(_)
+            | RebuildAsk::Bitrate(_)
+            | RebuildAsk::Fps => {}
         }
 
         if plan.stops_joining {
@@ -641,13 +644,19 @@ impl StreamState {
         let ed = self.enc_now();
         let wire_seq_base = self.clock.next_au();
         let (intent, live, price) = (plan.intent, self.live.geometry, self.pricing(plan));
+        let fps_cap = self.shared.fps_cap.load(Ordering::Relaxed);
+        let enc_hz = if fps_cap > 0 {
+            fps_cap.min(live.hz()).max(15)
+        } else {
+            live.hz()
+        };
         let (enc, framing) = open_session_encoder_with(
             &self.facts.terms.encoder,
             &self.plan,
             &*self.live.capturer,
             &self.live.frame,
             intent.framing(),
-            live.hz(),
+            enc_hz,
             |f| ed.enc_kbps(price(&live.reframed(intent, *f))) as u64 * 1000,
             self.bit_depth,
             self.facts.terms.client_hdr(),
@@ -902,6 +911,21 @@ impl StreamState {
         if let Ok(Rebuilt::Kept(e)) | Err(e) = self.rebuild(RebuildAsk::Mode(asked)) {
             tracing::warn!(error = %format!("{e:#}"), ?new_mode,
                 "mode-switch rebuild failed — staying on the current mode");
+        }
+    }
+
+    /// Reopen a remote encoder in place when `StreamPolicy` or DRS moves `fps_cap` so FPS
+    /// switches take effect immediately without altering display topology.
+    pub(super) fn on_fps_cap_change(&mut self) {
+        let want = self.shared.fps_cap.load(Ordering::Relaxed);
+        if want == self.applied_fps_cap {
+            return;
+        }
+        self.applied_fps_cap = want;
+        if self.live.capturer.remote_encoder().is_some() {
+            if let Ok(Rebuilt::Kept(e)) | Err(e) = self.rebuild(RebuildAsk::Fps) {
+                tracing::warn!(fps_cap = want, error = %format!("{e:#}"), "in-place encoder fps switch failed");
+            }
         }
     }
 

@@ -1005,10 +1005,12 @@ impl Shell {
                         } else {
                             self.native.refresh_hz.max(60)
                         };
+                        // Only request a display mode switch if raising above the display's
+                        // current refresh rate; same-or-lower FPS changes apply in the encoder
+                        // via StreamPolicy without flashing the display.
                         if cur.width > 0
                             && cur.height > 0
-                            && desired_hz > 0
-                            && desired_hz != cur.refresh_hz
+                            && desired_hz > cur.refresh_hz
                         {
                             let next = punktfunk_core::config::Mode {
                                 width: cur.width,

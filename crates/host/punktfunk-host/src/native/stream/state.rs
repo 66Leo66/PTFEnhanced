@@ -317,6 +317,7 @@ pub(super) struct StreamState {
     /// plan's cursor fields, each before it builds.
     pub(super) plan: crate::session_plan::SessionPlan,
     pub(super) bit_depth: u8,
+    pub(super) applied_fps_cap: u32,
     pub(super) facts: SessionFacts,
     pub(super) shared: Shared,
     pub(super) ends: LoopEnds,
@@ -702,6 +703,7 @@ impl StreamState {
             following: None,
             #[cfg(target_os = "linux")]
             content: None,
+            applied_fps_cap: 0,
             game_life,
         };
         st.tell_connect(adopted);
@@ -780,6 +782,7 @@ impl StreamState {
         while !self.facts.life.stopping() && std::time::Instant::now() < self.facts.deadline {
             self.on_session_switch();
             self.on_mode_switch();
+            self.on_fps_cap_change();
             self.on_screens();
             self.on_format_change();
             self.on_content()?;

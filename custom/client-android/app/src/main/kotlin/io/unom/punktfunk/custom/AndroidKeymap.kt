@@ -1,5 +1,6 @@
 package io.unom.punktfunk.custom
 
+import android.view.InputDevice
 import android.view.KeyEvent
 
 /**
@@ -8,7 +9,27 @@ import android.view.KeyEvent
  * Android keycodes for soft keyboards and layout-invariant keys.
  */
 object AndroidKeymap {
+    /**
+     * Many Android OEM ROMs and Bluetooth/USB keyboards translate physical Esc into `KEYCODE_BACK`
+     * with varying scancodes (1, 158, 0, etc.). Detect real hardware keyboards here while leaving
+     * virtual nav-bar Back, edge swipe gestures, mice, and gamepads untouched.
+     */
+    fun isHardwareKeyboardBackAsEsc(event: KeyEvent): Boolean {
+        if (event.keyCode != KeyEvent.KEYCODE_BACK) return false
+        if (event.scanCode == 1) return true
+        val dev = event.device ?: return false
+        if (dev.isVirtual) return false
+        if (event.isFromSource(InputDevice.SOURCE_MOUSE) ||
+            event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) ||
+            event.isFromSource(InputDevice.SOURCE_GAMEPAD)
+        ) {
+            return false
+        }
+        return dev.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
+    }
+
     fun toVk(event: KeyEvent): Int {
+        if (isHardwareKeyboardBackAsEsc(event)) return 0x1B
         val positional = evdevToVk(event.scanCode)
         return if (positional != 0) positional else toVk(event.keyCode)
     }

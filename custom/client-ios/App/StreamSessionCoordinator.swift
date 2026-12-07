@@ -73,7 +73,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
                 currentDrsScalePct = scalePct == 0 ? 100 : scalePct
                 let panelMaxFps = UInt32(hostVC?.view.window?.screen.maximumFramesPerSecond ?? 60)
                 let desiredHz = maxFps > 0 ? min(maxFps, max(panelMaxFps, 60)) : max(panelMaxFps, 60)
-                if desiredHz != currentStreamHz && currentStreamWidth > 0 && currentStreamHeight > 0 {
+                if desiredHz > currentStreamHz && currentStreamWidth > 0 && currentStreamHeight > 0 {
                     currentStreamHz = desiredHz
                     connection?.requestMode(
                         width: currentStreamWidth,

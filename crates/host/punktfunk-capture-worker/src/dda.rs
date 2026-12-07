@@ -14,12 +14,14 @@ use pf_driver_proto::worker as proto;
 use pf_encode_session::lock;
 use pf_encode_session::open::AdapterId;
 use pf_encode_session::section::EncodeSession;
+use pf_encode_win::convert::CursorBlendPass;
+use pf_frame::CursorOverlay;
 use windows::core::Interface;
 use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
-    D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -39,7 +41,7 @@ use windows::Win32::System::StationsAndDesktops::{
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
 use crate::cursor_blend::{
-    blend_bgra8, blend_fp16, clip_cursor, ClippedCursor, CursorShape, PointerKind,
+    blend_bgra8, blend_fp16, clip_cursor, shape_to_rgba, ClippedCursor, CursorShape, PointerKind,
 };
 use crate::pool::Pool;
 use crate::source::{failed, find_output, make_device, offer_frame, refresh_hz, Refusal};
@@ -397,12 +399,12 @@ impl FrameSurfaces {
         h: u32,
         format: DXGI_FORMAT,
     ) -> windows::core::Result<Self> {
-        let srv_bind = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+        let out_bind = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
         Ok(Self {
             desktop: make_gpu_tex(device, w, h, format, 0)?,
             out: [
-                make_gpu_tex(device, w, h, format, srv_bind)?,
-                make_gpu_tex(device, w, h, format, srv_bind)?,
+                make_gpu_tex(device, w, h, format, out_bind)?,
+                make_gpu_tex(device, w, h, format, out_bind)?,
             ],
             w,
             h,
@@ -611,6 +613,16 @@ fn capture_thread(
     let mut cursor_visible = false;
     let mut cursor_pos = (0i32, 0i32);
     let mut cursor_shape: Option<CursorShape> = None;
+    let mut cursor_overlay: Option<CursorOverlay> = None;
+    let mut cursor_serial = 0u64;
+    let mut cursor_pass = want_cursor.then(|| match CursorBlendPass::new(&device) {
+        Ok(pass) => Some(pass),
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "DDA GPU cursor pass unavailable; using CPU patch fallback");
+            None
+        }
+    }).flatten();
+    let linear_scale = if fp16 { 1.0 } else { 0.0 };
     let mut shape_scratch: Vec<u8> = Vec::new();
     let mut staging: Option<(u32, u32, ID3D11Texture2D)> = None;
     let mut patch_buf: Vec<u8> = Vec::new();
@@ -665,6 +677,7 @@ fn capture_thread(
                 dupl = new_dupl;
                 have_desktop = false;
                 cursor_shape = None;
+                cursor_overlay = None;
                 cursor_visible = false;
                 if (new_w, new_h) != (surfaces.w, surfaces.h) {
                     match FrameSurfaces::new(&device, new_w, new_h, format) {
@@ -740,6 +753,19 @@ fn capture_thread(
                     if let Some(shape) =
                         read_pointer_shape(&dupl, info.PointerShapeBufferSize, &mut shape_scratch)
                     {
+                        cursor_serial = cursor_serial.wrapping_add(1).max(1);
+                        let rgba = Arc::new(shape_to_rgba(&shape));
+                        cursor_overlay = Some(CursorOverlay {
+                            x: cursor_pos.0,
+                            y: cursor_pos.1,
+                            w: shape.width,
+                            h: shape.height,
+                            rgba,
+                            serial: cursor_serial,
+                            hot_x: 0,
+                            hot_y: 0,
+                            visible: cursor_visible,
+                        });
                         cursor_shape = Some(shape);
                     }
                 }
@@ -761,29 +787,39 @@ fn capture_thread(
             out_idx ^= 1;
             // SAFETY: same device, size, and format by construction.
             unsafe { context.CopyResource(dst, &surfaces.desktop) };
-            if want_cursor
-                && cursor_visible
-                && let Some(shape) = cursor_shape.as_ref()
-                && let Some(clip) = clip_cursor(
-                    cursor_pos.0,
-                    cursor_pos.1,
-                    shape.width,
-                    shape.height,
-                    surfaces.w,
-                    surfaces.h,
-                )
-            {
-                composite_cursor(
-                    &device,
-                    &context,
-                    &surfaces.desktop,
-                    dst,
-                    format,
-                    &mut staging,
-                    &mut patch_buf,
-                    shape,
-                    clip,
-                );
+            if want_cursor && cursor_visible {
+                let mut blended_gpu = false;
+                if let (Some(pass), Some(ov)) = (cursor_pass.as_mut(), cursor_overlay.as_mut()) {
+                    ov.x = cursor_pos.0;
+                    ov.y = cursor_pos.1;
+                    ov.visible = true;
+                    if pass.blend(&device, &context, dst, ov, linear_scale).is_ok() {
+                        blended_gpu = true;
+                    }
+                }
+                if !blended_gpu
+                    && let Some(shape) = cursor_shape.as_ref()
+                    && let Some(clip) = clip_cursor(
+                        cursor_pos.0,
+                        cursor_pos.1,
+                        shape.width,
+                        shape.height,
+                        surfaces.w,
+                        surfaces.h,
+                    )
+                {
+                    composite_cursor(
+                        &device,
+                        &context,
+                        &surfaces.desktop,
+                        dst,
+                        format,
+                        &mut staging,
+                        &mut patch_buf,
+                        shape,
+                        clip,
+                    );
+                }
             }
             let qpc = if info.LastPresentTime > 0 {
                 info.LastPresentTime as u64

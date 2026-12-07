@@ -447,6 +447,8 @@ struct ControlTask {
     retired: punktfunk_core::quic::v2::dgram::RetiredFeedback,
     /// Downstream DRS + FPS step-down controller driven by existing ABR feedback.
     drs: punktfunk_core::abr::drs::DrsController,
+    /// Counts clean windows after a congestion burst before emitting one crisp IDR refresh.
+    crisp_refresh_clean: Option<u8>,
 }
 
 impl Task {
@@ -587,6 +589,7 @@ impl ControlTask {
             last_ask: 0,
             retired: Default::default(),
             drs,
+            crisp_refresh_clean: None,
             task,
         }
     }
@@ -715,15 +718,28 @@ impl ControlTask {
         // Drive downstream DRS + FPS step-down from existing ABR feedback without modifying
         // virtual display resolution/refresh.
         if self.task.codec != crate::encode::Codec::PyroWave {
+            let congested = unrecovered_run > 0
+                || self.task.shared.cadence_degraded.load(Ordering::Relaxed);
             let sample = punktfunk_core::abr::drs::DrsSample {
                 target_kbps: self.task.shared.live_bitrate.load(Ordering::Relaxed),
                 loss_ppm: lost_ppm,
                 rtt_ms: 0,
-                congested: unrecovered_run > 0
-                    || self.task.shared.cadence_degraded.load(Ordering::Relaxed),
+                congested,
             };
             if let Some(next_drs) = self.drs.on_abr_window(sample) {
                 self.apply_drs_state(next_drs);
+            }
+            if congested || lost_ppm >= punktfunk_core::abr::drs::ELEVATED_LOSS_PPM {
+                self.crisp_refresh_clean = Some(0);
+            } else if lost_ppm <= punktfunk_core::abr::drs::CLEAN_LOSS_PPM {
+                if let Some(clean) = self.crisp_refresh_clean {
+                    if clean + 1 >= 2 {
+                        self.crisp_refresh_clean = None;
+                        let _ = self.task.ends.keyframe_tx.send(());
+                    } else {
+                        self.crisp_refresh_clean = Some(clean + 1);
+                    }
+                }
             }
         }
         // Unconditional: stall diagnosis needs `loss_ppm = 0` even when FEC is pinned or

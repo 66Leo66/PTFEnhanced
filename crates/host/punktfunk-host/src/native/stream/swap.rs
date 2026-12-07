@@ -506,6 +506,7 @@ pub(super) mod tests {
             },
             capture_rebuilds: 0,
             seen_reassert_gen: 0,
+            applied_fps_cap: 0,
             last_hdr_meta: None,
             hdr_meta_owed: false,
             diag: Diag::new(now),
