@@ -1400,10 +1400,27 @@ mod tests {
         u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
     }
 
+    /// Walk the `PFG1` frame the way `EguiMetalView.swift` does, returning the actions JSON that
+    /// follows the meshes. The trailer is `[u32 len][json]`, so the length sits before the bytes,
+    /// not after them.
     fn packet_actions_json(pkt: &[u8]) -> String {
-        let len = read_u32(pkt, pkt.len() - 4) as usize;
-        let start = pkt.len() - 4 - len;
-        String::from_utf8_lossy(&pkt[start..start + len]).into_owned()
+        let mut off = 28; // magic, delay, flags, scale, uploads, frees, meshes
+        let uploads = read_u32(pkt, 16) as usize;
+        for _ in 0..uploads {
+            // texture id, sub/pos flag, pos, w, h, then the pixels.
+            let (w, h) = (read_u32(pkt, off + 20), read_u32(pkt, off + 24));
+            off += 28 + w as usize * h as usize * 4;
+        }
+        off += read_u32(pkt, 20) as usize * 8;
+        let meshes = read_u32(pkt, 24) as usize;
+        for _ in 0..meshes {
+            off += 24; // texture id, clip rect, vertex/index counts
+            let verts = read_u32(pkt, off) as usize;
+            let indices = read_u32(pkt, off + 4) as usize;
+            off += 8 + verts * 20 + indices * 4;
+        }
+        let len = read_u32(pkt, off) as usize;
+        String::from_utf8_lossy(&pkt[off + 4..off + 4 + len]).into_owned()
     }
 
     #[test]
