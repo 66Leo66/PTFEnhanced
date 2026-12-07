@@ -58,6 +58,7 @@ pub enum IosUiBridgeAction {
         target_kbps: u32,
         hevc_444: bool,
         game_capture: bool,
+        touch_mode: &'static str,
         view_only: bool,
         host_screen: String,
         req_width: u32,
@@ -83,6 +84,9 @@ pub enum IosUiBridgeAction {
     },
     SetMouseMode {
         game_capture: bool,
+    },
+    SetTouchMode {
+        touch_mode: &'static str,
     },
     SetViewOnly {
         enabled: bool,
@@ -462,6 +466,7 @@ impl IosCustomRuntime {
                             target_kbps: wire_policy.target_kbps,
                             hevc_444: prefs.hevc_444,
                             game_capture: prefs.mouse_mode == MouseMode::GameCapture,
+                            touch_mode: prefs.touch_mode.as_wire_str(),
                             view_only: prefs.view_only,
                             host_screen: prefs.display_mode.to_host_screen_wish(),
                             req_width,
@@ -1062,6 +1067,9 @@ impl IosCustomRuntime {
                 }
                 UiAction::SetTouchMode(tm) => {
                     self.ui_state.overlay.live_prefs.touch_mode = tm;
+                    bridge_actions.push(IosUiBridgeAction::SetTouchMode {
+                        touch_mode: tm.as_wire_str(),
+                    });
                 }
                 UiAction::SetViewOnly(enabled) => {
                     self.ui_state.overlay.live_prefs.view_only = enabled;
@@ -1392,6 +1400,12 @@ mod tests {
         u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
     }
 
+    fn packet_actions_json(pkt: &[u8]) -> String {
+        let len = read_u32(pkt, pkt.len() - 4) as usize;
+        let start = pkt.len() - 4 - len;
+        String::from_utf8_lossy(&pkt[start..start + len]).into_owned()
+    }
+
     #[test]
     fn ios_runtime_renders_pfg1_and_handles_stream_overlay_hit_testing() {
         let dir = std::env::temp_dir().join(format!(
@@ -1429,10 +1443,61 @@ mod tests {
         assert_ne!(read_u32(&pkt3, 8) & FLAG_SIDEBAR_OPEN, 0);
         assert!(rt.overlay_consumes_pointer(512.0, 384.0, false));
         // Emits sidebar_toggled JSON action so Swift yields prefersPointerLocked.
-        let json_len = read_u32(&pkt3, pkt3.len() - 4);
-        let _ = json_len;
-        let tail = String::from_utf8_lossy(&pkt3[pkt3.len().saturating_sub(128)..]);
-        assert!(tail.contains("sidebar_toggled"), "tail={tail}");
+        let json = packet_actions_json(&pkt3);
+        assert!(json.contains("sidebar_toggled"), "json={json}");
+
+        let sidebar = rt
+            .ui_state
+            .overlay
+            .last_sidebar_rect
+            .expect("sidebar rect recorded");
+        let outside_x = if sidebar.min.x > 100.0 { 40.0 } else { 1200.0 };
+        assert!(rt.overlay_consumes_pointer(outside_x, 400.0, false));
+        assert!(!rt.overlay_consumes_pointer(outside_x, 400.0, true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn touch_mode_reaches_swift_bridge_on_launch_and_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "ptfenhanced-ios-touch-mode-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rt = IosCustomRuntime::open(dir.clone(), Some("iPad Pro"), Some("en-US"), None)
+            .expect("open runtime");
+
+        let bridges = rt.process_actions(vec![UiAction::SetTouchMode(
+            pf_custom_client_core::TouchMode::DirectPointer,
+        )]);
+        let json = serde_json::to_string(&bridges).expect("serialize bridge actions");
+        assert!(json.contains("\"set_touch_mode\""), "json={json}");
+        assert!(json.contains("\"touch_mode\":\"direct_pointer\""), "json={json}");
+        assert_eq!(
+            rt.ui_state.overlay.live_prefs.touch_mode,
+            pf_custom_client_core::TouchMode::DirectPointer
+        );
+
+        rt.bg_tx
+            .send(BgEvent::ConnectReady {
+                host_name: "Desk".into(),
+                route_label: "Direct".into(),
+                dial_host: "127.0.0.1".into(),
+                dial_port: 9777,
+                fp_hex: "ab".repeat(32),
+                prefs: StreamPrefs {
+                    touch_mode: pf_custom_client_core::TouchMode::Trackpad,
+                    ..StreamPrefs::default()
+                },
+                wire_mtu_cap: 0,
+                easytier_lease: None,
+            })
+            .expect("queue connect ready");
+        let pkt = rt.render_frame(2048, 1536, 2.0, 4096);
+        let json = packet_actions_json(&pkt);
+        assert!(json.contains("launch_stream"), "json={json}");
+        assert!(json.contains("\"touch_mode\":\"trackpad\""), "json={json}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

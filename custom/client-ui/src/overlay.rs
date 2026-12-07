@@ -614,6 +614,7 @@ fn render_slide_over_sidebar(
                     {
                         let open = state.overlay.toggle_sidebar();
                         actions.push(UiAction::SidebarToggled(open));
+                        ctx.request_repaint();
                     }
                     if icon_text_button(
                         ui,
@@ -922,6 +923,7 @@ fn render_slide_over_sidebar(
                     state.overlay.sidebar_open = false;
                     state.overlay.last_dock_interaction = Instant::now();
                     actions.push(UiAction::SidebarToggled(false));
+                    ctx.request_repaint();
                 }
             });
     }

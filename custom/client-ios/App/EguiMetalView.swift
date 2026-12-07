@@ -181,10 +181,14 @@ final class EguiMetalView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
         guard bounds.contains(point) else { return false }
         let isMouse: Bool = {
-            guard let touches = event?.allTouches, !touches.isEmpty else {
-                // UIHoverGestureRecognizer / pointer hit tests arrive without direct touches.
+            guard let event else { return lastInStream }
+            guard event.type == .touches else {
+                // Hover and gesture hit tests carry no touches, but they come from a pointer.
                 return lastInStream
             }
+            // Hit-testing can run before UIKit attaches the active touches to the event.
+            // No touch list means a finger, not a pointer.
+            guard let touches = event.allTouches, !touches.isEmpty else { return false }
             return touches.contains { $0.type == .indirectPointer }
         }()
         return pf_custom_ios_overlay_consumes_pointer(Float(point.x), Float(point.y), isMouse)

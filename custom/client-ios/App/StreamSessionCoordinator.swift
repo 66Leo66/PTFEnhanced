@@ -90,6 +90,12 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
             case "set_mouse_mode":
                 let gameCapture = obj["game_capture"] as? Bool ?? false
                 streamVC?.pointerCaptureOverride = gameCapture
+            case "set_touch_mode":
+                if let wire = obj["touch_mode"] as? String,
+                   let mode = Self.touchInputMode(wire)
+                {
+                    TouchInputMode.sessionOverride = mode
+                }
             case "set_view_only":
                 let enabled = obj["enabled"] as? Bool ?? false
                 applyViewOnly(enabled)
@@ -110,6 +116,16 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
     }
 
     // MARK: - Stream Lifecycle
+
+    /// Maps the shared core's wire value onto the kit's touch model.
+    private static func touchInputMode(_ wire: String) -> TouchInputMode? {
+        switch wire {
+        case "touchscreen": .touch
+        case "direct_pointer": .pointer
+        case "trackpad": .trackpad
+        default: nil
+        }
+    }
 
     private func launchStream(_ obj: [String: Any]) {
         teardownStream(deliberate: true, errorMsg: "", notifyRust: false)
@@ -132,6 +148,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         let targetKbps = UInt32(obj["target_kbps"] as? Int ?? 0)
         let hevc444 = obj["hevc_444"] as? Bool ?? false
         let gameCapture = obj["game_capture"] as? Bool ?? false
+        let touchMode = obj["touch_mode"] as? String ?? "trackpad"
         let viewOnly = obj["view_only"] as? Bool ?? false
         let hostScreen = obj["host_screen"] as? String ?? ""
         let reqWidth = UInt32(obj["req_width"] as? Int ?? 0)
@@ -169,6 +186,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         effective.hostScreen = hostScreen
         effective.enable444 = hevc444
         effective.pointerCapture = gameCapture
+        effective.touchMode = (Self.touchInputMode(touchMode) ?? .trackpad).rawValue
         effective.micEnabled = micEnabled
         effective.echoCancel = true
         effective.gamepadForwarding = !viewOnly
