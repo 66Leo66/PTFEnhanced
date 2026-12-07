@@ -1825,6 +1825,16 @@ fn render_easytier_manager(
 ) {
     let lang = state.active_lang;
 
+    // Auto-select the first saved profile when entering the tab with an empty editor so
+    // existing profiles are immediately ready to inspect or edit.
+    if state.selected_et_id.is_none()
+        && state.et_name_draft.is_empty()
+        && state.et_toml_draft.is_empty()
+        && let Some(first) = data.easytier_profiles.first()
+    {
+        state.select_easytier_profile(first);
+    }
+
     // Refresh live telemetry every second while any EasyTier instance is running.
     let any_running = data
         .easytier_profiles
@@ -1873,6 +1883,8 @@ fn render_easytier_manager(
             "uri = \"tcp://public.easytier.top:11010\"\n"
         )
         .to_string();
+        state.et_saved_notice = None;
+        state.scroll_to_et_editor = true;
     }
 
     ui.add_space(12.0);
@@ -2006,6 +2018,7 @@ fn render_et_list(
                             .clicked()
                         {
                             state.select_easytier_profile(profile);
+                            state.scroll_to_et_editor = true;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             render_et_status_badge(ui, lang, st);
@@ -2014,18 +2027,36 @@ fn render_et_list(
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         let is_running = !matches!(st, EasyTierStatus::Idle);
-                        if !matches!(st, EasyTierStatus::ManualWarm | EasyTierStatus::Active) {
-                            if icon_text_button(
+                        if icon_text_button(
+                            ui,
+                            "✎",
+                            if selected {
+                                tr(lang, "Editing", "编辑中")
+                            } else {
+                                tr(lang, "Edit", "编辑")
+                            },
+                            if selected {
+                                ButtonTone::ActiveSegment
+                            } else {
+                                ButtonTone::Secondary
+                            },
+                        )
+                        .clicked()
+                        {
+                            state.select_easytier_profile(profile);
+                            state.scroll_to_et_editor = true;
+                        }
+                        if !matches!(st, EasyTierStatus::ManualWarm | EasyTierStatus::Active)
+                            && icon_text_button(
                                 ui,
                                 "⚡",
                                 tr(lang, "Warmup", "预热"),
                                 ButtonTone::Primary,
                             )
                             .clicked()
-                            {
-                                state.select_easytier_profile(profile);
-                                actions.push(UiAction::WarmupEasyTier(profile.id.clone()));
-                            }
+                        {
+                            state.select_easytier_profile(profile);
+                            actions.push(UiAction::WarmupEasyTier(profile.id.clone()));
                         }
                         if is_running
                             && icon_text_button(
@@ -2087,6 +2118,19 @@ fn render_et_telemetry_panel(
                 .strong(),
             );
             render_et_status_badge(ui, lang, st);
+            if icon_text_button(
+                ui,
+                "⚡",
+                tr(lang, "Trigger P2P", "触发 P2P"),
+                ButtonTone::Secondary,
+            )
+            .clicked()
+            {
+                actions.push(UiAction::TriggerEasyTierP2p {
+                    profile_id: profile.id.clone(),
+                    target_ip: None,
+                });
+            }
             if icon_text_button(
                 ui,
                 "⏹",
@@ -2305,6 +2349,20 @@ fn render_et_telemetry_panel(
                                     theme::WARNING_BG,
                                     theme::WARNING_FG,
                                 );
+                                if let Some(ref ip) = peer.mesh_ipv4
+                                    && icon_text_button(
+                                        ui,
+                                        "⚡",
+                                        tr(lang, "Punch P2P", "尝试 P2P"),
+                                        ButtonTone::Secondary,
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::TriggerEasyTierP2p {
+                                        profile_id: profile.id.clone(),
+                                        target_ip: Some(ip.clone()),
+                                    });
+                                }
                             }
                         });
                         ui.add_space(4.0);
@@ -2366,17 +2424,59 @@ fn render_et_editor(
 ) {
     let lang = state.active_lang;
     let narrow = ui.available_width() < 520.0;
+    let existing_saved = state
+        .selected_et_id
+        .as_deref()
+        .and_then(|id| data.easytier_profiles.iter().find(|p| p.id == id));
+    let is_dirty = existing_saved.is_some_and(|saved| {
+        saved.name != state.et_name_draft.trim() || saved.raw_toml != state.et_toml_draft
+    });
+
     card_frame().show(ui, |ui| {
+        if state.scroll_to_et_editor {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+            state.scroll_to_et_editor = false;
+        }
         let w = ui.available_width();
         ui.set_width(w);
         ui.set_max_width(w);
+
+        ui.horizontal_wrapped(|ui| {
+            let title = if let Some(saved) = existing_saved {
+                match lang {
+                    Lang::En => format!("✎  Edit Profile · {}", saved.name),
+                    Lang::ZhCn => format!("✎  编辑配置 · {}", saved.name),
+                }
+            } else {
+                tr(lang, "+  New EasyTier Profile", "+  新建 EasyTier 配置").to_string()
+            };
+            ui.label(RichText::new(title).size(15.0).strong());
+            if is_dirty {
+                status_badge(
+                    ui,
+                    "●",
+                    tr(lang, "Unsaved changes", "有未保存更改"),
+                    theme::WARNING_BG,
+                    theme::WARNING_FG,
+                );
+            } else if let Some(notice) = state.et_saved_notice.as_deref() {
+                status_badge(ui, "✓", notice, theme::SUCCESS_BG, theme::SUCCESS_FG);
+            }
+        });
+        ui.add_space(8.0);
+
         ui.label(RichText::new(tr(lang, "Profile Name", "配置名称")).strong());
         ui.add_space(4.0);
-        ui.add(
-            egui::TextEdit::singleline(&mut state.et_name_draft)
-                .desired_width(if narrow { f32::INFINITY } else { 240.0 })
-                .hint_text("OfficeMesh"),
-        );
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut state.et_name_draft)
+                    .desired_width(if narrow { f32::INFINITY } else { 240.0 })
+                    .hint_text("OfficeMesh"),
+            )
+            .changed()
+        {
+            state.et_saved_notice = None;
+        }
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             if icon_text_button(
@@ -2389,13 +2489,12 @@ fn render_et_editor(
             {
                 actions.push(UiAction::PickTomlFile);
             }
-            if icon_text_button(
-                ui,
-                "💾",
-                tr(lang, "Save Profile", "保存配置"),
-                ButtonTone::Primary,
-            )
-            .clicked()
+            let save_label = if existing_saved.is_some() {
+                tr(lang, "Save Changes", "保存修改")
+            } else {
+                tr(lang, "Save Profile", "保存配置")
+            };
+            if icon_text_button(ui, "💾", save_label, ButtonTone::Primary).clicked()
                 && !state.et_name_draft.trim().is_empty()
             {
                 let id = state
@@ -2403,49 +2502,80 @@ fn render_et_editor(
                     .clone()
                     .unwrap_or_else(|| new_id("etnet"));
                 state.selected_et_id = Some(id.clone());
+                state.et_saved_notice = Some(tr(lang, "Saved", "已保存").to_string());
                 actions.push(UiAction::SaveEasyTierProfile(EasyTierNetworkProfile {
                     id,
                     name: state.et_name_draft.trim().to_string(),
                     raw_toml: state.et_toml_draft.clone(),
                 }));
             }
-            if let Some(id) = state.selected_et_id.clone() {
-                if data.easytier_profiles.iter().any(|p| p.id == id) {
-                    let st = et_status(&id);
-                    if !matches!(st, EasyTierStatus::ManualWarm | EasyTierStatus::Active) {
-                        if icon_text_button(
-                            ui,
-                            "⚡",
-                            tr(lang, "Warmup", "预热"),
-                            ButtonTone::Secondary,
-                        )
-                        .clicked()
-                        {
-                            actions.push(UiAction::WarmupEasyTier(id.clone()));
-                        }
-                    }
-                    if !matches!(st, EasyTierStatus::Idle)
-                        && icon_text_button(
-                            ui,
-                            "⏹",
-                            tr(lang, "Teardown", "停止"),
-                            ButtonTone::Danger,
-                        )
-                        .clicked()
-                    {
-                        actions.push(UiAction::TeardownEasyTier(id.clone()));
-                    }
-                    if icon_text_button(ui, "🗑", tr(lang, "Delete", "删除"), ButtonTone::Danger)
-                        .clicked()
-                    {
-                        actions.push(UiAction::DeleteEasyTierProfile(id));
-                        state.selected_et_id = None;
-                        state.et_name_draft.clear();
-                        state.et_toml_draft.clear();
-                    }
+            if let Some(saved) = existing_saved
+                && is_dirty
+                && icon_text_button(
+                    ui,
+                    "↺",
+                    tr(lang, "Revert", "还原"),
+                    ButtonTone::Secondary,
+                )
+                .clicked()
+            {
+                state.select_easytier_profile(saved);
+            }
+            if let Some(saved) = existing_saved {
+                let id = saved.id.clone();
+                let st = et_status(&id);
+                if !matches!(st, EasyTierStatus::ManualWarm | EasyTierStatus::Active)
+                    && icon_text_button(
+                        ui,
+                        "⚡",
+                        tr(lang, "Warmup", "预热"),
+                        ButtonTone::Secondary,
+                    )
+                    .clicked()
+                {
+                    actions.push(UiAction::WarmupEasyTier(id.clone()));
+                }
+                if !matches!(st, EasyTierStatus::Idle)
+                    && icon_text_button(
+                        ui,
+                        "⏹",
+                        tr(lang, "Teardown", "停止"),
+                        ButtonTone::Danger,
+                    )
+                    .clicked()
+                {
+                    actions.push(UiAction::TeardownEasyTier(id.clone()));
+                }
+                if icon_text_button(ui, "🗑", tr(lang, "Delete", "删除"), ButtonTone::Danger)
+                    .clicked()
+                {
+                    actions.push(UiAction::DeleteEasyTierProfile(id));
+                    state.selected_et_id = None;
+                    state.et_name_draft.clear();
+                    state.et_toml_draft.clear();
+                    state.et_saved_notice = None;
                 }
             }
         });
+
+        if let Some(saved) = existing_saved
+            && is_dirty
+            && !matches!(et_status(&saved.id), EasyTierStatus::Idle)
+        {
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(tr(
+                        lang,
+                        "Saving changes will restart this running EasyTier instance with the updated TOML.",
+                        "保存修改将使用新的 TOML 重启当前运行中的 EasyTier 实例。",
+                    ))
+                    .size(12.0)
+                    .color(theme::WARNING_FG),
+                )
+                .wrap(),
+            );
+        }
 
         ui.add_space(8.0);
         ui.label(
@@ -2453,12 +2583,17 @@ fn render_et_editor(
                 .strong()
                 .size(13.0),
         );
-        ui.add(
-            egui::TextEdit::multiline(&mut state.et_toml_draft)
-                .font(egui::TextStyle::Monospace)
-                .desired_rows(if narrow { 10 } else { 14 })
-                .desired_width(f32::INFINITY),
-        );
+        if ui
+            .add(
+                egui::TextEdit::multiline(&mut state.et_toml_draft)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_rows(if narrow { 10 } else { 14 })
+                    .desired_width(f32::INFINITY),
+            )
+            .changed()
+        {
+            state.et_saved_notice = None;
+        }
 
         ui.add_space(8.0);
         match preview_toml_metadata(&state.et_toml_draft) {

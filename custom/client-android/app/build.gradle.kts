@@ -11,8 +11,8 @@ android {
         applicationId = "io.unom.punktfunk.custom"
         minSdk = 29 // Android 10+
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.48.0-ptfenhanced.6"
+        versionCode = 7
+        versionName = "0.48.0-ptfenhanced.7"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

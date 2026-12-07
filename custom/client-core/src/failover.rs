@@ -314,6 +314,29 @@ impl FailoverOrchestrator {
                     });
                     match self.easytier.acquire_forward(profile, et_ip, *port) {
                         Ok(lease) => {
+                            let stab = self.easytier.stabilize_target_peer(
+                                &profile.id,
+                                et_ip,
+                                &crate::easytier::P2pStabilizeConfig::default(),
+                                &cancel,
+                                |msg| {
+                                    on_progress(ConnectProgress {
+                                        attempt_index: idx + 1,
+                                        total_attempts: total,
+                                        address_id: addr.id().to_string(),
+                                        summary: summary.clone(),
+                                        detail: msg,
+                                        failed_reason: None,
+                                        elapsed_ms: started.elapsed().as_millis() as u64,
+                                    });
+                                },
+                            );
+                            if matches!(stab, crate::easytier::P2pStabilizeOutcome::Cancelled)
+                                || cancel.load(Ordering::SeqCst)
+                            {
+                                self.easytier.release_session(&lease.et_net_id);
+                                return ConnectOutcome::Cancelled;
+                            }
                             let to_ms = if lease.was_warm {
                                 settings.easytier_warm_timeout_ms
                             } else {

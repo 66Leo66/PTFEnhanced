@@ -7,7 +7,8 @@
 use crate::model::EasyTierNetworkProfile;
 use anyhow::{anyhow, Context, Result};
 use std::collections::HashMap;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -99,6 +100,192 @@ pub struct SanitizedEasyTierConfig {
     pub extracted_virtual_ip: Option<String>,
 }
 
+/// Bounded timing and stability thresholds for pre-stream EasyTier P2P warmup.
+#[derive(Clone, Debug)]
+pub struct P2pStabilizeConfig {
+    /// Absolute wall-clock ceiling for P2P trigger + settling before dialing anyway.
+    pub max_wait: Duration,
+    /// Maximum wait for the target IP to appear in OSPF routes after cold start.
+    pub route_wait_budget: Duration,
+    /// Maximum wait for a relayed peer to transition to direct P2P.
+    pub p2p_wait_budget: Duration,
+    /// Maximum wait after entering P2P for RTT/loss spikes to settle.
+    pub post_p2p_settle_budget: Duration,
+    pub poll_interval: Duration,
+    pub trigger_interval: Duration,
+    /// Minimum spacing between two consecutive healthy RTT samples.
+    pub min_sample_gap: Duration,
+    pub required_stable_samples: u8,
+    pub max_healthy_loss_rate: f32,
+}
+
+impl Default for P2pStabilizeConfig {
+    fn default() -> Self {
+        Self {
+            max_wait: Duration::from_millis(6_000),
+            route_wait_budget: Duration::from_millis(2_500),
+            p2p_wait_budget: Duration::from_millis(4_000),
+            post_p2p_settle_budget: Duration::from_millis(2_600),
+            poll_interval: Duration::from_millis(250),
+            trigger_interval: Duration::from_millis(1_100),
+            min_sample_gap: Duration::from_millis(350),
+            required_stable_samples: 2,
+            max_healthy_loss_rate: 0.05,
+        }
+    }
+}
+
+/// Outcome of [`EasyTierManager::stabilize_target_peer`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum P2pStabilizeOutcome {
+    TelemetryUnavailable,
+    AlreadyStableP2p { proto: String, rtt_ms: f32 },
+    StabilizedP2p { proto: String, rtt_ms: f32 },
+    P2pTimedOutSettling { proto: String, rtt_ms: Option<f32> },
+    RelayFallback,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum StabilityDecision {
+    WaitRoute,
+    WaitP2p {
+        relay_rtt_ms: Option<f32>,
+    },
+    StabilizingP2p {
+        proto: String,
+        rtt_ms: Option<f32>,
+        loss_rate: Option<f32>,
+        stable_streak: u8,
+    },
+    AlreadyStableP2p {
+        proto: String,
+        rtt_ms: f32,
+    },
+    StableP2p {
+        proto: String,
+        rtt_ms: f32,
+    },
+    ProceedRouteTimeout,
+    ProceedRelayUnlikely,
+    ProceedRelayTimeout,
+    ProceedP2pTimeout {
+        proto: String,
+        rtt_ms: Option<f32>,
+    },
+}
+
+fn nat_is_hard_symmetric(nat: &str) -> bool {
+    matches!(nat, "Symmetric" | "SymUdpFirewall")
+}
+
+/// Pure deterministic tracker that gates session start across a relay→P2P transition until
+/// EasyTier reports consecutive low-loss, bounded-jitter RTT samples on the direct tunnel.
+#[derive(Default)]
+pub(crate) struct LinkStabilityTracker {
+    saw_initial_peer: bool,
+    p2p_entered_at: Option<Instant>,
+    prev_healthy: Option<(Instant, f32)>,
+    stable_streak: u8,
+}
+
+impl LinkStabilityTracker {
+    pub(crate) fn observe(
+        &mut self,
+        now: Instant,
+        started: Instant,
+        local_nat: &str,
+        peer: Option<&EasyTierPeerInfo>,
+        cfg: &P2pStabilizeConfig,
+    ) -> StabilityDecision {
+        let Some(p) = peer else {
+            if now.saturating_duration_since(started) >= cfg.route_wait_budget {
+                return StabilityDecision::ProceedRouteTimeout;
+            }
+            return StabilityDecision::WaitRoute;
+        };
+
+        if !p.is_p2p {
+            self.saw_initial_peer = true;
+            self.p2p_entered_at = None;
+            self.prev_healthy = None;
+            self.stable_streak = 0;
+            if nat_is_hard_symmetric(local_nat) && nat_is_hard_symmetric(&p.nat_type) {
+                return StabilityDecision::ProceedRelayUnlikely;
+            }
+            if now.saturating_duration_since(started) >= cfg.p2p_wait_budget {
+                return StabilityDecision::ProceedRelayTimeout;
+            }
+            return StabilityDecision::WaitP2p {
+                relay_rtt_ms: p.latency_ms,
+            };
+        }
+
+        // Fast path: already warm, direct P2P with measured RTT and negligible loss.
+        if !self.saw_initial_peer
+            && let Some(rtt_ms) = p.latency_ms.filter(|&r| r > 0.0)
+            && p.loss_rate.unwrap_or(0.0) <= 0.02
+        {
+            self.saw_initial_peer = true;
+            return StabilityDecision::AlreadyStableP2p {
+                proto: p.tunnel_proto.clone(),
+                rtt_ms,
+            };
+        }
+        self.saw_initial_peer = true;
+
+        let p2p_since = *self.p2p_entered_at.get_or_insert(now);
+        let loss = p.loss_rate.unwrap_or(0.0);
+        if let Some(rtt_ms) = p.latency_ms.filter(|&r| r > 0.0)
+            && loss <= cfg.max_healthy_loss_rate
+        {
+            match self.prev_healthy {
+                None => {
+                    self.prev_healthy = Some((now, rtt_ms));
+                    self.stable_streak = 1;
+                }
+                Some((prev_at, prev_rtt)) => {
+                    if now.saturating_duration_since(prev_at) >= cfg.min_sample_gap {
+                        let allowed_delta = (prev_rtt * 0.40).max(25.0);
+                        if (rtt_ms - prev_rtt).abs() <= allowed_delta {
+                            self.stable_streak = self.stable_streak.saturating_add(1);
+                        } else {
+                            // Large RTT jump right after relay→P2P switch: re-anchor baseline.
+                            self.stable_streak = 1;
+                        }
+                        self.prev_healthy = Some((now, rtt_ms));
+                    }
+                }
+            }
+            if self.stable_streak >= cfg.required_stable_samples {
+                return StabilityDecision::StableP2p {
+                    proto: p.tunnel_proto.clone(),
+                    rtt_ms,
+                };
+            }
+        } else {
+            self.prev_healthy = None;
+            self.stable_streak = 0;
+        }
+
+        if now.saturating_duration_since(p2p_since) >= cfg.post_p2p_settle_budget
+            || now.saturating_duration_since(started) >= cfg.max_wait
+        {
+            return StabilityDecision::ProceedP2pTimeout {
+                proto: p.tunnel_proto.clone(),
+                rtt_ms: p.latency_ms,
+            };
+        }
+
+        StabilityDecision::StabilizingP2p {
+            proto: p.tunnel_proto.clone(),
+            rtt_ms: p.latency_ms,
+            loss_rate: p.loss_rate,
+            stable_streak: self.stable_streak,
+        }
+    }
+}
+
 /// Active localhost UDP port-forward lease pointing at `<et_ip>:<port>` through an `ETNet`.
 #[derive(Clone, Debug)]
 pub struct PortForwardLease {
@@ -173,6 +360,14 @@ fn sanitize_easytier_toml_inner(
     flags_tbl.insert("use_smoltcp".to_string(), toml::Value::Boolean(true));
     flags_tbl.insert("accept_dns".to_string(), toml::Value::Boolean(false));
     flags_tbl.insert("disable_upnp".to_string(), toml::Value::Boolean(true));
+    // Advertise `need_p2p` so remote hosts running `lazy_p2p = true` punch eagerly too.
+    let p2p_disabled = flags_tbl
+        .get("disable_p2p")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    if !p2p_disabled && !flags_tbl.contains_key("need_p2p") {
+        flags_tbl.insert("need_p2p".to_string(), toml::Value::Boolean(true));
+    }
 
     let (local_bind, remote_target) = if let Some((et_ip, remote_port, local_port)) = forward {
         let local_bind: SocketAddr = format!("127.0.0.1:{local_port}")
@@ -254,6 +449,14 @@ pub trait RunningInstance: Send + Sync {
     fn telemetry(&self) -> Option<EasyTierNetworkTelemetry> {
         None
     }
+    /// Collect an immediate fresh telemetry snapshot (bypassing the 1 s background tick).
+    fn refresh_telemetry(&self) -> Option<EasyTierNetworkTelemetry> {
+        self.telemetry()
+    }
+    /// Explicitly wake EasyTier's lazy P2P / hole-punching connectors for `target_ip` (or all peers).
+    fn trigger_p2p(&self, _target_ip: Option<Ipv4Addr>) -> Result<usize> {
+        Ok(0)
+    }
     /// Hot-apply localhost UDP port-forward rules without restarting the mesh.
     fn update_udp_forwards(&self, _forwards: &[(SocketAddr, SocketAddr)]) -> Result<()> {
         Err(anyhow!("runtime port-forward hot update unsupported"))
@@ -275,29 +478,64 @@ enum InstanceCommand {
         forwards: Vec<(SocketAddr, SocketAddr)>,
         reply: std::sync::mpsc::SyncSender<Result<()>>,
     },
+    TriggerP2p {
+        target_ip: Option<Ipv4Addr>,
+        reply: std::sync::mpsc::SyncSender<Result<usize>>,
+    },
+    RefreshTelemetry {
+        reply: std::sync::mpsc::SyncSender<EasyTierNetworkTelemetry>,
+    },
     Stop,
 }
 
 #[cfg(feature = "easytier-embed")]
 struct RealEasyTierInstance {
     cmd_tx: tokio::sync::mpsc::UnboundedSender<InstanceCommand>,
-    ready: Arc<std::sync::atomic::AtomicBool>,
+    ready: Arc<AtomicBool>,
     telemetry: Arc<Mutex<EasyTierNetworkTelemetry>>,
 }
 
 #[cfg(feature = "easytier-embed")]
 impl RunningInstance for RealEasyTierInstance {
     fn stop(&self) {
-        self.ready.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.ready.store(false, Ordering::SeqCst);
         let _ = self.cmd_tx.send(InstanceCommand::Stop);
     }
 
     fn peer_ready(&self) -> bool {
-        self.ready.load(std::sync::atomic::Ordering::Relaxed)
+        self.ready.load(Ordering::Relaxed)
     }
 
     fn telemetry(&self) -> Option<EasyTierNetworkTelemetry> {
         Some(self.telemetry.lock().unwrap().clone())
+    }
+
+    fn refresh_telemetry(&self) -> Option<EasyTierNetworkTelemetry> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if self
+            .cmd_tx
+            .send(InstanceCommand::RefreshTelemetry { reply: reply_tx })
+            .is_err()
+        {
+            return self.telemetry();
+        }
+        reply_rx
+            .recv_timeout(Duration::from_millis(800))
+            .ok()
+            .or_else(|| self.telemetry())
+    }
+
+    fn trigger_p2p(&self, target_ip: Option<Ipv4Addr>) -> Result<usize> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(InstanceCommand::TriggerP2p {
+                target_ip,
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow!("easytier worker stopped"))?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| anyhow!("timed out triggering easytier P2P"))?
     }
 
     fn update_udp_forwards(&self, forwards: &[(SocketAddr, SocketAddr)]) -> Result<()> {
@@ -598,11 +836,76 @@ pub fn format_concise_error(err: &anyhow::Error) -> String {
     }
     let joined = parts.join(": ");
     if joined.len() > 420 {
-        let cut = joined.floor_char_boundary(420);
+        let mut cut = 420;
+        while cut > 0 && !joined.is_char_boundary(cut) {
+            cut -= 1;
+        }
         format!("{}…", joined[..cut].trim_end())
     } else {
         joined
     }
+}
+
+#[cfg(feature = "easytier-embed")]
+async fn trigger_p2p_on_instance(
+    instance: &easytier::instance::factory::NativeCoreInstance,
+    target_ip: Option<Ipv4Addr>,
+) -> usize {
+    use std::collections::BTreeSet;
+
+    let pm = instance.peer_manager();
+    let local_peer_id = pm.my_peer_id();
+    let mut peer_ids: BTreeSet<u32> = BTreeSet::new();
+
+    if let Some(ip) = target_ip {
+        let (dst_peers, _) = pm.get_msg_dst_peer_ipv4(&ip).await;
+        for pid in dst_peers {
+            if pid != local_peer_id {
+                peer_ids.insert(pid);
+            }
+        }
+        if peer_ids.is_empty() {
+            for route in instance.route_snapshots().await {
+                if route.peer_id == local_peer_id {
+                    continue;
+                }
+                let route_ip = route
+                    .ipv4_addr
+                    .as_ref()
+                    .and_then(|inet| inet.address.as_ref())
+                    .map(|a| Ipv4Addr::from(a.addr));
+                if route_ip == Some(ip) {
+                    peer_ids.insert(route.peer_id);
+                }
+            }
+        }
+    } else {
+        for route in instance.route_snapshots().await {
+            if route.peer_id == local_peer_id {
+                continue;
+            }
+            let is_public = route
+                .feature_flag
+                .as_ref()
+                .is_some_and(|f| f.is_public_server);
+            if !is_public && !pm.has_directly_connected_conn(route.peer_id) {
+                peer_ids.insert(route.peer_id);
+            }
+        }
+    }
+
+    let mut triggered = 0usize;
+    for pid in peer_ids {
+        if !pm.has_directly_connected_conn(pid) {
+            pm.mark_recent_traffic(pid);
+            triggered += 1;
+        }
+    }
+    // Wake direct/hole-punch connectors immediately even when `lazy_p2p = false`.
+    if triggered > 0 || target_ip.is_none() {
+        pm.p2p_demand_notify().notify();
+    }
+    triggered
 }
 
 impl EasyTierBackend for EmbeddedEasyTierBackend {
@@ -621,7 +924,7 @@ impl EasyTierBackend for EmbeddedEasyTierBackend {
             let instance = create_native_instance(toml_cfg)
                 .context("construct EasyTier no-tun instance")?;
             let initial_forwards = usize::from(config.local_bind.is_some());
-            let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ready = Arc::new(AtomicBool::new(false));
             let ready_bg = ready.clone();
             let telemetry = Arc::new(Mutex::new(EasyTierNetworkTelemetry {
                 active_port_forwards: initial_forwards,
@@ -660,7 +963,7 @@ impl EasyTierBackend for EmbeddedEasyTierBackend {
                         .await;
                         *telemetry_bg.lock().unwrap() = snap;
 
-                        ready_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                        ready_bg.store(true, Ordering::SeqCst);
                         let _ = start_tx.send(Ok(()));
 
                         let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -698,6 +1001,20 @@ impl EasyTierBackend for EmbeddedEasyTierBackend {
                                             .await;
                                             let _ = reply.send(res);
                                         }
+                                        Some(InstanceCommand::TriggerP2p { target_ip, reply }) => {
+                                            let n = trigger_p2p_on_instance(&instance, target_ip).await;
+                                            let _ = reply.send(Ok(n));
+                                        }
+                                        Some(InstanceCommand::RefreshTelemetry { reply }) => {
+                                            let snap = collect_easytier_telemetry(
+                                                &instance,
+                                                active_forwards,
+                                                &mut prev_bytes,
+                                            )
+                                            .await;
+                                            *telemetry_bg.lock().unwrap() = snap.clone();
+                                            let _ = reply.send(snap);
+                                        }
                                         Some(InstanceCommand::Stop) | None => break,
                                     }
                                 }
@@ -713,7 +1030,7 @@ impl EasyTierBackend for EmbeddedEasyTierBackend {
                             }
                         }
 
-                        ready_bg.store(false, std::sync::atomic::Ordering::SeqCst);
+                        ready_bg.store(false, Ordering::SeqCst);
                         instance.stop().await;
                     });
                 })
@@ -837,6 +1154,7 @@ impl EasyTierManager {
 
         let sanitized = sanitize_easytier_toml_for_warmup(profile)?;
         let instance = self.backend.start(&sanitized)?;
+        let _ = instance.trigger_p2p(None);
         let mut slots = self.slots.lock().unwrap();
         slots.insert(
             profile.id.clone(),
@@ -850,6 +1168,124 @@ impl EasyTierManager {
             },
         );
         Ok(())
+    }
+
+    /// Explicitly trigger EasyTier lazy P2P / hole-punching for `target_ip` (or all mesh peers).
+    pub fn trigger_p2p(&self, et_net_id: &str, target_ip: Option<Ipv4Addr>) -> Result<usize> {
+        self.reap_expired_at(Instant::now());
+        let slots = self.slots.lock().unwrap();
+        let slot = slots
+            .get(et_net_id)
+            .ok_or_else(|| anyhow!("EasyTier profile '{et_net_id}' is not running"))?;
+        slot.instance.trigger_p2p(target_ip)
+    }
+
+    /// Trigger lazy P2P for `target_ip` and wait within bounded limits for a relay→P2P switch
+    /// and initial ping/loss spike to settle before opening the video stream.
+    pub fn stabilize_target_peer<F>(
+        &self,
+        et_net_id: &str,
+        target_ip: &str,
+        cfg: &P2pStabilizeConfig,
+        cancel: &AtomicBool,
+        mut on_status: F,
+    ) -> P2pStabilizeOutcome
+    where
+        F: FnMut(String),
+    {
+        let Ok(ipv4) = target_ip.trim().parse::<Ipv4Addr>() else {
+            return P2pStabilizeOutcome::TelemetryUnavailable;
+        };
+
+        let started = Instant::now();
+        let mut last_trigger: Option<Instant> = None;
+        let mut tracker = LinkStabilityTracker::default();
+
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return P2pStabilizeOutcome::Cancelled;
+            }
+
+            let now = Instant::now();
+            let snapshot = {
+                let slots = self.slots.lock().unwrap();
+                let Some(slot) = slots.get(et_net_id) else {
+                    return P2pStabilizeOutcome::TelemetryUnavailable;
+                };
+                if last_trigger.is_none_or(|t| now.saturating_duration_since(t) >= cfg.trigger_interval)
+                {
+                    let _ = slot.instance.trigger_p2p(Some(ipv4));
+                    last_trigger = Some(now);
+                }
+                slot.instance.refresh_telemetry()
+            };
+
+            let Some(tel) = snapshot else {
+                return P2pStabilizeOutcome::TelemetryUnavailable;
+            };
+
+            let peer = tel
+                .peers
+                .iter()
+                .find(|p| p.mesh_ipv4.as_deref() == Some(target_ip.trim()));
+
+            match tracker.observe(now, started, &tel.local_nat_type, peer, cfg) {
+                StabilityDecision::AlreadyStableP2p { proto, rtt_ms } => {
+                    return P2pStabilizeOutcome::AlreadyStableP2p { proto, rtt_ms };
+                }
+                StabilityDecision::StableP2p { proto, rtt_ms } => {
+                    on_status(format!(
+                        "EasyTier P2P direct link stable ({proto}, {rtt_ms:.0} ms)"
+                    ));
+                    return P2pStabilizeOutcome::StabilizedP2p { proto, rtt_ms };
+                }
+                StabilityDecision::ProceedRelayUnlikely => {
+                    on_status(format!(
+                        "Symmetric NAT on both ends; proceeding over relay for {target_ip}..."
+                    ));
+                    return P2pStabilizeOutcome::RelayFallback;
+                }
+                StabilityDecision::ProceedRouteTimeout | StabilityDecision::ProceedRelayTimeout => {
+                    return P2pStabilizeOutcome::RelayFallback;
+                }
+                StabilityDecision::ProceedP2pTimeout { proto, rtt_ms } => {
+                    return P2pStabilizeOutcome::P2pTimedOutSettling { proto, rtt_ms };
+                }
+                StabilityDecision::WaitRoute => {
+                    on_status(format!("Waiting for EasyTier route to {target_ip}..."));
+                }
+                StabilityDecision::WaitP2p { relay_rtt_ms } => {
+                    let rtt_txt = relay_rtt_ms
+                        .map(|r| format!(", relay {r:.0} ms"))
+                        .unwrap_or_default();
+                    on_status(format!(
+                        "Triggering EasyTier P2P direct tunnel to {target_ip}{rtt_txt}..."
+                    ));
+                }
+                StabilityDecision::StabilizingP2p {
+                    proto,
+                    rtt_ms,
+                    loss_rate,
+                    stable_streak,
+                } => {
+                    let rtt_txt = rtt_ms
+                        .map(|r| format!("{r:.0} ms"))
+                        .unwrap_or_else(|| "measuring RTT".into());
+                    let loss_txt = loss_rate
+                        .map(|l| format!(", loss {:.0}%", (l * 100.0).clamp(0.0, 100.0)))
+                        .unwrap_or_default();
+                    on_status(format!(
+                        "EasyTier P2P ({proto}) settling ({rtt_txt}{loss_txt}, {stable_streak}/{})...",
+                        cfg.required_stable_samples
+                    ));
+                }
+            }
+
+            if now.saturating_duration_since(started) >= cfg.max_wait {
+                return P2pStabilizeOutcome::RelayFallback;
+            }
+            std::thread::sleep(cfg.poll_interval);
+        }
     }
 
     /// Stop and tear down an `ETNet` instance immediately.
@@ -1295,5 +1731,301 @@ disable_rpc_portal = true
         mgr.teardown("et-1");
         assert_eq!(mgr.status("et-1"), EasyTierStatus::Idle);
         assert!(backend.stopped_flags.lock().unwrap()[0].load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn sanitizer_sets_need_p2p_by_default_and_respects_explicit_overrides() {
+        let base = EasyTierNetworkProfile {
+            id: "et-p2p".into(),
+            name: "Mesh".into(),
+            raw_toml: "[network_identity]\nnetwork_name = \"m\"\n[flags]\nlazy_p2p = true\n"
+                .into(),
+        };
+        let out = sanitize_easytier_toml_for_warmup(&base).unwrap();
+        let parsed: toml::Table = toml::from_str(&out.sanitized_toml).unwrap();
+        assert_eq!(parsed["flags"]["need_p2p"].as_bool(), Some(true));
+        assert_eq!(parsed["flags"]["lazy_p2p"].as_bool(), Some(true));
+
+        let disabled = EasyTierNetworkProfile {
+            raw_toml: "[network_identity]\nnetwork_name = \"m\"\n[flags]\ndisable_p2p = true\n"
+                .into(),
+            ..base.clone()
+        };
+        let out_dis = sanitize_easytier_toml_for_warmup(&disabled).unwrap();
+        let parsed_dis: toml::Table = toml::from_str(&out_dis.sanitized_toml).unwrap();
+        assert!(!parsed_dis["flags"]
+            .as_table()
+            .unwrap()
+            .contains_key("need_p2p"));
+
+        let explicit_false = EasyTierNetworkProfile {
+            raw_toml: "[network_identity]\nnetwork_name = \"m\"\n[flags]\nneed_p2p = false\n"
+                .into(),
+            ..base
+        };
+        let out_false = sanitize_easytier_toml_for_warmup(&explicit_false).unwrap();
+        let parsed_false: toml::Table = toml::from_str(&out_false.sanitized_toml).unwrap();
+        assert_eq!(parsed_false["flags"]["need_p2p"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn stability_tracker_fast_paths_warm_p2p_and_gates_relay_to_p2p_spike() {
+        let cfg = P2pStabilizeConfig::default();
+        let t0 = Instant::now();
+
+        // Already-warm stable P2P exits immediately on first observation.
+        let mut warm = LinkStabilityTracker::default();
+        let warm_peer = EasyTierPeerInfo {
+            mesh_ipv4: Some("10.126.126.2".into()),
+            is_p2p: true,
+            cost: 1,
+            tunnel_proto: "UDP".into(),
+            latency_ms: Some(18.0),
+            loss_rate: Some(0.0),
+            nat_type: "FullCone".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            warm.observe(t0, t0, "FullCone", Some(&warm_peer), &cfg),
+            StabilityDecision::AlreadyStableP2p {
+                proto: "UDP".into(),
+                rtt_ms: 18.0
+            }
+        );
+
+        // Symmetric + Symmetric NAT skips P2P wait immediately.
+        let mut sym = LinkStabilityTracker::default();
+        let sym_peer = EasyTierPeerInfo {
+            mesh_ipv4: Some("10.126.126.2".into()),
+            is_p2p: false,
+            cost: 2,
+            tunnel_proto: "RELAY".into(),
+            latency_ms: Some(55.0),
+            nat_type: "Symmetric".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            sym.observe(t0, t0, "Symmetric", Some(&sym_peer), &cfg),
+            StabilityDecision::ProceedRelayUnlikely
+        );
+
+        // Relay → fresh P2P (no RTT yet) → RTT spike (220ms) → loss spike (15%) → 2 stable samples.
+        let mut tr = LinkStabilityTracker::default();
+        let relay = EasyTierPeerInfo {
+            mesh_ipv4: Some("10.126.126.2".into()),
+            is_p2p: false,
+            cost: 2,
+            tunnel_proto: "RELAY".into(),
+            latency_ms: Some(60.0),
+            nat_type: "PortRestricted".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            tr.observe(t0, t0, "FullCone", Some(&relay), &cfg),
+            StabilityDecision::WaitP2p { .. }
+        ));
+
+        let fresh_p2p = EasyTierPeerInfo {
+            is_p2p: true,
+            cost: 1,
+            tunnel_proto: "UDP".into(),
+            latency_ms: None,
+            loss_rate: Some(0.0),
+            ..relay.clone()
+        };
+        assert!(matches!(
+            tr.observe(
+                t0 + Duration::from_millis(500),
+                t0,
+                "FullCone",
+                Some(&fresh_p2p),
+                &cfg
+            ),
+            StabilityDecision::StabilizingP2p {
+                stable_streak: 0,
+                ..
+            }
+        ));
+
+        let spike_p2p = EasyTierPeerInfo {
+            latency_ms: Some(220.0),
+            loss_rate: Some(0.0),
+            ..fresh_p2p.clone()
+        };
+        assert!(matches!(
+            tr.observe(
+                t0 + Duration::from_millis(900),
+                t0,
+                "FullCone",
+                Some(&spike_p2p),
+                &cfg
+            ),
+            StabilityDecision::StabilizingP2p {
+                stable_streak: 1,
+                ..
+            }
+        ));
+
+        // High loss resets streak.
+        let lossy_p2p = EasyTierPeerInfo {
+            latency_ms: Some(22.0),
+            loss_rate: Some(0.15),
+            ..fresh_p2p.clone()
+        };
+        assert!(matches!(
+            tr.observe(
+                t0 + Duration::from_millis(1_300),
+                t0,
+                "FullCone",
+                Some(&lossy_p2p),
+                &cfg
+            ),
+            StabilityDecision::StabilizingP2p {
+                stable_streak: 0,
+                ..
+            }
+        ));
+
+        // First healthy settled sample.
+        let good1 = EasyTierPeerInfo {
+            latency_ms: Some(22.0),
+            loss_rate: Some(0.0),
+            ..fresh_p2p.clone()
+        };
+        assert!(matches!(
+            tr.observe(
+                t0 + Duration::from_millis(1_700),
+                t0,
+                "FullCone",
+                Some(&good1),
+                &cfg
+            ),
+            StabilityDecision::StabilizingP2p {
+                stable_streak: 1,
+                ..
+            }
+        ));
+
+        // Second healthy settled sample (>=350ms later, bounded delta) completes stabilization.
+        let good2 = EasyTierPeerInfo {
+            latency_ms: Some(24.0),
+            loss_rate: Some(0.01),
+            ..fresh_p2p
+        };
+        assert_eq!(
+            tr.observe(
+                t0 + Duration::from_millis(2_100),
+                t0,
+                "FullCone",
+                Some(&good2),
+                &cfg
+            ),
+            StabilityDecision::StableP2p {
+                proto: "UDP".into(),
+                rtt_ms: 24.0
+            }
+        );
+    }
+
+    #[test]
+    fn stabilize_target_peer_triggers_p2p_and_waits_for_settled_direct_link() {
+        struct ScriptedInstance {
+            triggers: Arc<AtomicUsize>,
+            polls: AtomicUsize,
+        }
+        impl RunningInstance for ScriptedInstance {
+            fn stop(&self) {}
+            fn trigger_p2p(&self, target_ip: Option<Ipv4Addr>) -> Result<usize> {
+                if target_ip == Some(Ipv4Addr::new(10, 126, 126, 2)) {
+                    self.triggers.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(1)
+            }
+            fn telemetry(&self) -> Option<EasyTierNetworkTelemetry> {
+                let n = self.polls.fetch_add(1, Ordering::SeqCst);
+                let peer = match n {
+                    0 => EasyTierPeerInfo {
+                        mesh_ipv4: Some("10.126.126.2".into()),
+                        is_p2p: false,
+                        cost: 2,
+                        tunnel_proto: "RELAY".into(),
+                        latency_ms: Some(50.0),
+                        nat_type: "FullCone".into(),
+                        ..Default::default()
+                    },
+                    1 => EasyTierPeerInfo {
+                        mesh_ipv4: Some("10.126.126.2".into()),
+                        is_p2p: true,
+                        cost: 1,
+                        tunnel_proto: "UDP".into(),
+                        latency_ms: Some(19.0),
+                        loss_rate: Some(0.0),
+                        nat_type: "FullCone".into(),
+                        ..Default::default()
+                    },
+                    _ => EasyTierPeerInfo {
+                        mesh_ipv4: Some("10.126.126.2".into()),
+                        is_p2p: true,
+                        cost: 1,
+                        tunnel_proto: "UDP".into(),
+                        latency_ms: Some(20.0),
+                        loss_rate: Some(0.0),
+                        nat_type: "FullCone".into(),
+                        ..Default::default()
+                    },
+                };
+                Some(EasyTierNetworkTelemetry {
+                    local_nat_type: "FullCone".into(),
+                    peers: vec![peer],
+                    ..Default::default()
+                })
+            }
+        }
+
+        struct ScriptedBackend {
+            triggers: Arc<AtomicUsize>,
+        }
+        impl EasyTierBackend for ScriptedBackend {
+            fn start(&self, _cfg: &SanitizedEasyTierConfig) -> Result<Box<dyn RunningInstance>> {
+                Ok(Box::new(ScriptedInstance {
+                    triggers: self.triggers.clone(),
+                    polls: AtomicUsize::new(0),
+                }))
+            }
+        }
+
+        let triggers = Arc::new(AtomicUsize::new(0));
+        let mgr = EasyTierManager::new(
+            Arc::new(ScriptedBackend {
+                triggers: triggers.clone(),
+            }),
+            Duration::from_secs(60),
+        );
+        let profile = EasyTierNetworkProfile {
+            id: "et-s".into(),
+            name: "Scripted".into(),
+            raw_toml: "[network_identity]\nnetwork_name = \"s\"\n".into(),
+        };
+        let _lease = mgr.acquire_forward(&profile, "10.126.126.2", 9777).unwrap();
+        let cfg = P2pStabilizeConfig {
+            poll_interval: Duration::from_millis(15),
+            min_sample_gap: Duration::from_millis(10),
+            trigger_interval: Duration::from_millis(50),
+            ..P2pStabilizeConfig::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let mut statuses = Vec::new();
+        let outcome = mgr.stabilize_target_peer("et-s", "10.126.126.2", &cfg, &cancel, |s| {
+            statuses.push(s);
+        });
+        assert!(triggers.load(Ordering::SeqCst) >= 1);
+        assert_eq!(
+            outcome,
+            P2pStabilizeOutcome::StabilizedP2p {
+                proto: "UDP".into(),
+                rtt_ms: 20.0
+            }
+        );
+        assert!(!statuses.is_empty());
     }
 }

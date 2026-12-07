@@ -12,7 +12,8 @@ pub mod store;
 pub use easytier::{
     format_bytes, format_concise_error, format_rate, sanitize_easytier_toml,
     sanitize_easytier_toml_for_warmup, EasyTierBackend, EasyTierManager, EasyTierNetworkTelemetry,
-    EasyTierPeerInfo, EasyTierStatus, PortForwardLease, SanitizedEasyTierConfig,
+    EasyTierPeerInfo, EasyTierStatus, P2pStabilizeConfig, P2pStabilizeOutcome, PortForwardLease,
+    SanitizedEasyTierConfig,
 };
 pub use failover::{
     AuthErrorKind, ConnectOutcome, ConnectProgress, ConnectTarget, DialAttemptResult,

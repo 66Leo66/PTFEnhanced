@@ -293,6 +293,10 @@ pub enum UiAction {
     DeleteEasyTierProfile(String),
     WarmupEasyTier(String),
     TeardownEasyTier(String),
+    TriggerEasyTierP2p {
+        profile_id: String,
+        target_ip: Option<String>,
+    },
     PickTomlFile,
 
     // Settings, app updates & Android onboarding
@@ -385,6 +389,8 @@ pub struct AppUiState {
     pub selected_et_id: Option<String>,
     pub et_name_draft: String,
     pub et_toml_draft: String,
+    pub scroll_to_et_editor: bool,
+    pub et_saved_notice: Option<String>,
 
     // Settings draft
     pub settings_draft: Option<SettingsFormDraft>,
@@ -423,6 +429,8 @@ impl AppUiState {
             selected_et_id: None,
             et_name_draft: String::new(),
             et_toml_draft: String::new(),
+            scroll_to_et_editor: false,
+            et_saved_notice: None,
             settings_draft: None,
             app_update: AppUpdateState::default(),
             android_accessibility_active: false,
@@ -454,6 +462,7 @@ impl AppUiState {
         self.selected_et_id = Some(profile.id.clone());
         self.et_name_draft = profile.name.clone();
         self.et_toml_draft = profile.raw_toml.clone();
+        self.et_saved_notice = None;
     }
 
     pub fn apply_imported_toml(&mut self, filename_stem: &str, toml_text: String) {

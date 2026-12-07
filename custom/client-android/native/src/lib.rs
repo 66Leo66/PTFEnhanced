@@ -848,8 +848,29 @@ impl AndroidCustomRuntime {
                     }
                 }
                 UiAction::SaveEasyTierProfile(p) => {
+                    let was_manual_warm = matches!(
+                        self.easytier.status(&p.id),
+                        pf_custom_client_core::EasyTierStatus::ManualWarm
+                    );
                     self.easytier.stop_profile(&p.id);
-                    let _ = self.store.upsert_easytier_profile(p);
+                    let saved = p.clone();
+                    if let Err(e) = self.store.upsert_easytier_profile(p) {
+                        self.ui_state.banner_error =
+                            Some(pf_custom_client_core::format_concise_error(&e));
+                    } else if was_manual_warm {
+                        let et = self.easytier.clone();
+                        let tx = self.bg_tx.clone();
+                        std::thread::Builder::new()
+                            .name("ptfenhanced-android-et-rewarm".into())
+                            .spawn(move || {
+                                let res = et.warmup(&saved);
+                                let _ = tx.send(BgEvent::EasyTierDone(
+                                    res.err()
+                                        .map(|e| pf_custom_client_core::format_concise_error(&e)),
+                                ));
+                            })
+                            .ok();
+                    }
                 }
                 UiAction::DeleteEasyTierProfile(id) => {
                     self.easytier.stop_profile(&id);
@@ -873,6 +894,26 @@ impl AndroidCustomRuntime {
                 }
                 UiAction::TeardownEasyTier(id) => {
                     self.easytier.teardown(&id);
+                }
+                UiAction::TriggerEasyTierP2p {
+                    profile_id,
+                    target_ip,
+                } => {
+                    let et = self.easytier.clone();
+                    let tx = self.bg_tx.clone();
+                    let parsed_ip = target_ip
+                        .as_deref()
+                        .and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok());
+                    std::thread::Builder::new()
+                        .name("ptfenhanced-android-et-p2p".into())
+                        .spawn(move || {
+                            let res = et.trigger_p2p(&profile_id, parsed_ip);
+                            let _ = tx.send(BgEvent::EasyTierDone(
+                                res.err()
+                                    .map(|e| pf_custom_client_core::format_concise_error(&e)),
+                            ));
+                        })
+                        .ok();
                 }
                 UiAction::SaveSettings(s) => {
                     self.easytier
