@@ -13,7 +13,8 @@
 //!
 //! Each pass runs the same phases in order: SDL events and the input ticks (`events.rs`),
 //! browse actions and the session drain (`stream.rs`), the overlay (`shell.rs`), then the
-//! video present and its 1 Hz window (`pace.rs`). [`Shell`] holds what setup built,
+//! video present and its 1 Hz window (`pace.rs`); a fullscreen window's hold above the
+//! taskbar is sampled there too. [`Shell`] holds what setup built,
 //! [`StreamState`] one stream's life.
 //!
 //! In-stream shortcuts are the launch's bindings (`shortcuts.rs`): the keyboard's engine runs
@@ -303,6 +304,9 @@ struct Shell {
     overlay_frame: Option<OverlayFrame>,
     stats_verbosity: StatsVerbosity,
     fullscreen: bool,
+    /// The fullscreen window's hold above the shell, and whether it was last applied.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fullscreen_hold: crate::window_hold::Hold,
     /// Client-side view-only mode: mutes all local input forwarding and pointer capture.
     view_only: bool,
     /// Top chrome inset in physical pixels reserved above the video viewport.
@@ -622,6 +626,7 @@ fn run_inner(opts: SessionOpts, mut mode: ModeCtl) -> Result<Outcome> {
             if let Some(st) = stream.as_mut() {
                 sh.stream_tick(st);
             }
+            sh.fullscreen_hold_tick();
             sh.ring_tick(&mut stream);
             sh.overlay_tick(&mut stream)?;
 

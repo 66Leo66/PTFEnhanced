@@ -180,6 +180,7 @@ impl Shell {
             overlay_frame: None,
             stats_verbosity: opts.stats_verbosity,
             fullscreen: opts.fullscreen,
+            fullscreen_hold: Default::default(),
             view_only: false,
             top_inset_px: 0,
             last_aspect_size: None,

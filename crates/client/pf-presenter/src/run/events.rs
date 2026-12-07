@@ -419,6 +419,18 @@ impl Shell {
         self.set_fullscreen(next, stream);
     }
 
+    /// Keep a fullscreen window above the taskbar, and let it go when focus leaves so Alt+Tab
+    /// and taskbar previews work. Windows only; elsewhere the window manager owns the z-order.
+    pub(super) fn fullscreen_hold_tick(&mut self) {
+        #[cfg(windows)]
+        {
+            let want = crate::window_hold::Hold::want(self.fullscreen, !self.focus_lost);
+            if let Some(hold) = self.fullscreen_hold.step(want) {
+                crate::win32::hold_fullscreen_above_shell(&self.window, hold);
+            }
+        }
+    }
+
     fn on_mouse_motion(
         &mut self,
         stream: &mut Option<StreamState>,

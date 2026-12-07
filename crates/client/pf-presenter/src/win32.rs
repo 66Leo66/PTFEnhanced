@@ -21,8 +21,9 @@ use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR,
-    SM_CXICON, SM_CXSMICON, WM_SETICON,
+    GetSystemMetrics, LoadImageW, SendMessageW, SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST,
+    ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, WM_SETICON,
 };
 
 /// Must match the WinUI shell (`clients/windows/src/main.rs`) or the two windows stop grouping.
@@ -157,5 +158,31 @@ pub(crate) fn stamp_window_icon(window: &sdl3::video::Window) {
                 SendMessageW(hwnd, WM_SETICON, which as WPARAM, icon as LPARAM);
             }
         }
+    }
+}
+
+/// Raise the fullscreen window above the taskbar, or drop that state.
+///
+/// SDL's borderless fullscreen covers the monitor; a shell that keeps its taskbar on top still
+/// paints over it. Only an explicit topmost window wins that contest. A focused window only:
+/// topmost is sticky, and dropping it on focus loss is what lets Alt+Tab and the taskbar's own
+/// previews come back.
+pub(crate) fn hold_fullscreen_above_shell(window: &sdl3::video::Window, topmost: bool) {
+    let Some(hwnd) = window_hwnd(window) else {
+        return;
+    };
+    // SAFETY: `hwnd` is the live window this borrow owns; the call only moves it in the z-order
+    // and is told to leave position, size, activation and owner alone.
+    unsafe {
+        let after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        SetWindowPos(
+            hwnd,
+            after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
     }
 }

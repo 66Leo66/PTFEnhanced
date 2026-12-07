@@ -72,28 +72,7 @@ if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $assets = Join-Path $here 'assets'
 $manifestTemplate = Join-Path $here 'AppxManifest.xml'
-
-# The toolset's redistributable CRT for one arch (...\VC\Redist\MSVC\<ver>\<arch>\Microsoft.VC143.CRT).
-# VCToolsRedistDir is what vcvars exports; without it, ask vswhere for every VS/Build Tools install
-# and take the newest redist found. The DLLs must be at least as new as the STL that built Skia.
-function Find-VcRedistCrt([string]$arch) {
-    $roots = @()
-    if ($env:VCToolsRedistDir) { $roots += $env:VCToolsRedistDir }
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-    if (Test-Path $vswhere) {
-        $roots += & $vswhere -products * -prerelease -property installationPath |
-            ForEach-Object { Join-Path $_ 'VC\Redist\MSVC' }
-    }
-    $hit = $roots | Where-Object { Test-Path $_ } |
-        ForEach-Object { Get-ChildItem -Path $_ -Recurse -Directory -Filter 'Microsoft.VC143.CRT' -ErrorAction SilentlyContinue } |
-        Where-Object { $_.FullName -match "\\$arch\\Microsoft\.VC143\.CRT$" } |
-        # Newest version wins; at equal version the desktop set beats onecore\<arch> (Build Tools
-        # ships arm64 only under onecore, so that one stays as the fallback).
-        Sort-Object { [version]([regex]::Match($_.FullName, '\\(\d+\.\d+\.\d+)\\').Groups[1].Value) }, { $_.FullName -notmatch '\\onecore\\' } |
-        Select-Object -Last 1
-    if (-not $hit) { throw "Microsoft.VC143.CRT for $arch not found under $($roots -join '; ') - install the MSVC v143 toolset." }
-    $hit.FullName
-}
+. (Join-Path $here 'vcrt.ps1')
 $makeappx = Find-SdkTool 'makeappx.exe'
 Write-Host "makeappx: $makeappx"
 
@@ -122,8 +101,7 @@ foreach ($f in $required) {
 # with 0xC0000005 in MSVCP140.dll. Shipping the toolset's own DLLs beside the exe wins the
 # loader search over System32 on every machine.
 $crt = Find-VcRedistCrt $Arch
-$crtDlls = Get-ChildItem -Path $crt -File | Where-Object { $_.Name -match '^(msvcp140|vcruntime140)[^\\]*\.dll$' }
-if ($crtDlls.Count -lt 3) { throw "expected msvcp140*.dll + vcruntime140*.dll in $crt, found $($crtDlls.Count)" }
+$crtDlls = Get-VcRedistDlls $Arch
 foreach ($d in $crtDlls) { Copy-Item $d.FullName (Join-Path $layout $d.Name) -Force }
 Write-Host "VC++ runtime from $crt : $(($crtDlls | ForEach-Object Name) -join ', ')"
 
