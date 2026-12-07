@@ -74,6 +74,7 @@ fn close_value(value: u64) {
 
 struct Worker {
     tx: Arc<Tx>,
+    use_dda: bool,
     source: Option<Arc<Source>>,
     /// The live encode session. There is one source, so there is one.
     live: Option<Arc<EncodeSession>>,
@@ -115,7 +116,7 @@ impl Worker {
             };
             let _ = tx.send(kind::SOURCE_GONE, 0, &gone);
         });
-        match Source::open(req, on_resize, on_gone) {
+        match Source::open(req, self.use_dda, on_resize, on_gone) {
             Ok(source) => {
                 let (width, height) = source.size();
                 self.source = Some(Arc::new(source));
@@ -266,7 +267,7 @@ impl Worker {
 }
 
 /// Serve the host until it closes its end. `rx` and `tx` are this process's two pipe ends.
-pub fn serve(mut rx: File, tx: File) -> Result<()> {
+pub fn serve(mut rx: File, tx: File, use_dda: bool) -> Result<()> {
     let tx = Arc::new(Tx(Mutex::new(tx)));
     let ours = proto::Hello::new(env!("CARGO_PKG_VERSION"));
     tx.send(kind::HELLO, 0, &ours).context("send hello")?;
@@ -279,6 +280,7 @@ pub fn serve(mut rx: File, tx: File) -> Result<()> {
     }
     let mut worker = Worker {
         tx: tx.clone(),
+        use_dda,
         source: None,
         live: None,
         generation: 0,

@@ -16,10 +16,10 @@ use windows::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAGS, HAN
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
-    CreateProcessAsUserW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
-    UpdateProcThreadAttribute, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
-    EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList,
+    InitializeProcThreadAttributeList, UpdateProcThreadAttribute, CREATE_NO_WINDOW,
+    CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
 const WORKER_EXE: &str = "punktfunk-capture-worker.exe";
@@ -69,9 +69,25 @@ fn keep(end: &OwnedHandle) -> Result<()> {
 /// Start a capture worker as the signed-in user of this process's session. Fails when nobody
 /// is signed in: there is then no desktop a worker could capture.
 pub(crate) fn spawn() -> Result<pf_capture::WorkerProcess> {
+    spawn_inner(false)
+}
+
+/// Start a capture worker as SYSTEM (this host's token) using DXGI Desktop Duplication.
+/// Runs on the host's interactive session so it can follow `Default ↔ Winlogon` across UAC
+/// prompts and the lock screen.
+pub(crate) fn spawn_dda() -> Result<pf_capture::WorkerProcess> {
+    spawn_inner(true)
+}
+
+fn spawn_inner(dda: bool) -> Result<pf_capture::WorkerProcess> {
     let exe = worker_exe()?;
-    let primary = super::interactive::session_user_token()?;
-    let env = super::interactive::user_env_block(&primary, &[]);
+    let user_ctx = if dda {
+        None
+    } else {
+        let primary = super::interactive::session_user_token()?;
+        let env = super::interactive::user_env_block(&primary, &[]);
+        Some((primary, env))
+    };
 
     // (child reads, host writes), (host reads, child writes), (host reads, child's stderr).
     let (requests_child, requests) = pipe()?;
@@ -105,7 +121,7 @@ pub(crate) fn spawn() -> Result<pf_capture::WorkerProcess> {
         )
     };
 
-    // The user's interactive desktop is not inherited from this LocalSystem caller.
+    // The interactive desktop is not inherited from this LocalSystem caller.
     let mut desktop: Vec<u16> = "winsta0\\default\0".encode_utf16().collect();
     let mut si = STARTUPINFOEXW::default();
     si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
@@ -113,8 +129,9 @@ pub(crate) fn spawn() -> Result<pf_capture::WorkerProcess> {
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     si.StartupInfo.hStdError = raw(&log_child);
     si.lpAttributeList = list;
+    let flag = if dda { " --dda" } else { "" };
     let mut cmd: Vec<u16> = format!(
-        "\"{}\" --control {},{}",
+        "\"{}\"{flag} --control {},{}",
         exe.display(),
         raw(&requests_child).0 as usize,
         raw(&replies_child).0 as usize
@@ -124,27 +141,53 @@ pub(crate) fn spawn() -> Result<pf_capture::WorkerProcess> {
     .collect();
     let cwd = exe.parent().map(|d| HSTRING::from(d.as_os_str()));
     let mut pi = PROCESS_INFORMATION::default();
-    // SAFETY: `primary` is the live primary token; `cmd`, `desktop`, `cwd` and `env` are
-    // NUL-terminated locals that outlive the call (`env` doubly so); `si` is a whole
-    // STARTUPINFOEXW whose list is initialised above; `pi` is a live out-param.
-    let created = listed.and_then(|()| unsafe {
-        CreateProcessAsUserW(
-            Some(*primary),
-            None,
-            Some(PWSTR(cmd.as_mut_ptr())),
-            None,
-            None,
-            true,
-            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
-            Some(env.as_ptr().cast()),
-            cwd.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
-            &si.StartupInfo,
-            &mut pi,
-        )
+    let created = listed.and_then(|()| match &user_ctx {
+        Some((primary, env)) => {
+            // SAFETY: `primary` is live; `cmd`, `desktop`, `cwd`, `env` are NUL-terminated locals
+            // outliving the call; `si` has its initialised attribute list; `pi` is a local out.
+            unsafe {
+                CreateProcessAsUserW(
+                    Some(**primary),
+                    None,
+                    Some(PWSTR(cmd.as_mut_ptr())),
+                    None,
+                    None,
+                    true,
+                    CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                    Some(env.as_ptr().cast()),
+                    cwd.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+                    &si.StartupInfo,
+                    &mut pi,
+                )
+            }
+        }
+        None => {
+            // SAFETY: `cmd`, `desktop`, `cwd` are NUL-terminated locals outliving the call; `si`
+            // has its initialised attribute list; `pi` is a local out-param.
+            unsafe {
+                CreateProcessW(
+                    PCWSTR::null(),
+                    Some(PWSTR(cmd.as_mut_ptr())),
+                    None,
+                    None,
+                    true,
+                    CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                    None,
+                    cwd.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+                    &si.StartupInfo,
+                    &mut pi,
+                )
+            }
+        }
     });
     // SAFETY: `list` was initialised above and is not used after this.
     unsafe { DeleteProcThreadAttributeList(list) };
-    created.context("CreateProcessAsUserW (capture worker)")?;
+    let label = if dda {
+        "CreateProcessW (DDA capture worker)"
+    } else {
+        "CreateProcessAsUserW (capture worker)"
+    };
+    created.context(label)?;
     // SAFETY: the launch succeeded, so both handles in `pi` are this frame's alone.
     let (process, _thread) = unsafe {
         (
@@ -152,7 +195,7 @@ pub(crate) fn spawn() -> Result<pf_capture::WorkerProcess> {
             OwnedHandle::from_raw_handle(pi.hThread.0),
         )
     };
-    tracing::info!(pid = pi.dwProcessId, exe = %exe.display(), "capture worker started");
+    tracing::info!(pid = pi.dwProcessId, dda, exe = %exe.display(), "capture worker started");
     // The child's ends close here as they drop; the child holds its own copies.
     Ok(pf_capture::WorkerProcess {
         process,

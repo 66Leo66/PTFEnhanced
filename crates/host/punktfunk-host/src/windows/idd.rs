@@ -150,9 +150,9 @@ pub(crate) fn capture_virtual_output(
         .map_err(|(e, _keep)| e.context("IDD-push capture open (no fallback)"))
 }
 
-/// Capture a monitor this session does not own: start a capture worker as the signed-in user
-/// and open the monitor in it. The absolute-input aim moves to that monitor, as the IDD-push
-/// open does for its own.
+/// Capture a monitor this session does not own: prefer a SYSTEM DXGI Desktop Duplication
+/// worker so UAC and the lock screen remain capturable, falling back to a user-token WGC
+/// worker when DDA is refused (for example on a rotated monitor).
 ///
 /// A `mirrored` session's worker gets the GPU scheduling class a session's encoder gets. A
 /// viewer of another session's display keeps the default, below the driver that encodes for
@@ -174,19 +174,41 @@ fn capture_external_output(
         .and_then(|t| t.hdr)
         .unwrap_or(false);
     crate::inject::aim_at_target(screen, key, vout.preferred_mode);
-    let worker = crate::windows::capture_worker::spawn().context("start the capture worker")?;
     let source = pf_capture::WgcSource {
         gdi_name: target.gdi_name,
         target_id: target.target_id,
         hdr,
     };
+    let keep = Arc::new(std::sync::Mutex::new(vout.keepalive));
+    match crate::windows::capture_worker::spawn_dda()
+        .context("start the DDA capture worker")
+        .and_then(|worker| {
+            pf_capture::open_wgc(
+                worker,
+                source.clone(),
+                want.hdr,
+                stream_hz,
+                mirrored,
+                Box::new(Arc::clone(&keep)),
+            )
+        }) {
+        Ok(cap) => return Ok(cap),
+        Err(e) => {
+            tracing::warn!(
+                gdi = %source.gdi_name,
+                error = %format!("{e:#}"),
+                "DDA capture worker did not open; falling back to WGC"
+            );
+        }
+    }
+    let worker = crate::windows::capture_worker::spawn().context("start the capture worker")?;
     pf_capture::open_wgc(
         worker,
         source,
         want.hdr,
         stream_hz,
         mirrored,
-        vout.keepalive,
+        Box::new(keep),
     )
     .context("WGC capture open (no fallback)")
 }

@@ -10,6 +10,35 @@ use pf_vdisplay::monitors::PhysicalMonitor;
 use pf_vdisplay::policy::{DisplayTarget, ScreenPick, ScreenReason};
 use punktfunk_core::quic::v2::hello::Role;
 
+/// Whether `target` streams an existing monitor instead of creating a virtual display.
+/// On Windows, the SYSTEM DDA worker captures `Winlogon` directly, so mirroring stays active
+/// even when a UAC prompt or lock screen is open at connect time.
+pub(crate) fn mirrors(target: &policy::DisplayTarget) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        matches!(target, DisplayTarget::Monitor(_))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        pf_vdisplay::mirrors(target)
+    }
+}
+
+/// Every head a live mirror streams, including secure-desktop mirrors opened by this module.
+pub(crate) fn streamed_monitors() -> Vec<(String, Option<String>)> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut out = pf_vdisplay::streamed_monitors();
+        let extra = SECURE_STREAMED.lock().unwrap_or_else(|e| e.into_inner());
+        out.extend(extra.iter().map(|(_, c, d)| (c.clone(), d.clone())));
+        out
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        pf_vdisplay::streamed_monitors()
+    }
+}
+
 /// The screen `client` gets now: `wanted`, else what the operator set it to ([`screen_target`]
 /// without its own pick), or its own screen when that monitor is off, missing, or streamed by
 /// another device.
@@ -28,10 +57,142 @@ pub(crate) fn open_for(
     wanted: Option<DisplayTarget>,
 ) -> anyhow::Result<Box<dyn VirtualDisplay>> {
     let pick = pick(Some(compositor), policy::fp_hex(client).as_deref(), wanted);
+    #[cfg(target_os = "windows")]
+    if let DisplayTarget::Monitor(ref connector) = pick.target {
+        if !pf_vdisplay::mirrors(&pick.target) {
+            tracing::info!(
+                connector = %connector,
+                "secure desktop active at open; mirroring existing monitor via SYSTEM DDA"
+            );
+            return Ok(Box::new(WindowsSecureMirrorDisplay::new(connector.clone())));
+        }
+    }
     let vd = pf_vdisplay::open_for(compositor, pick.target.clone())?;
     #[cfg(target_os = "linux")]
     crate::aim_capture_anchor(pick.target.into_monitor(), "session open");
     Ok(vd)
+}
+
+#[cfg(target_os = "windows")]
+static SECURE_STREAMED: std::sync::Mutex<Vec<(u64, String, Option<String>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(target_os = "windows")]
+struct SecureStreaming(u64);
+
+#[cfg(target_os = "windows")]
+impl SecureStreaming {
+    fn claim(connector: &str, device: Option<String>) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut live = SECURE_STREAMED.lock().unwrap_or_else(|e| e.into_inner());
+        live.push((id, connector.to_string(), device));
+        Self(id)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for SecureStreaming {
+    fn drop(&mut self) {
+        let mut live = SECURE_STREAMED.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|(id, ..)| *id != self.0);
+    }
+}
+
+/// Mirror an existing Windows monitor when a secure desktop (`Winlogon`) is active at connect
+/// time, avoiding `pf-vdisplay`'s WGC-only virtual-display fallback.
+#[cfg(target_os = "windows")]
+struct WindowsSecureMirrorDisplay {
+    connector: String,
+    device: Option<String>,
+    hw_cursor: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsSecureMirrorDisplay {
+    fn new(connector: String) -> Self {
+        Self {
+            connector,
+            device: None,
+            hw_cursor: false,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl VirtualDisplay for WindowsSecureMirrorDisplay {
+    fn name(&self) -> &'static str {
+        "mirror"
+    }
+
+    fn producer(&self) -> &'static str {
+        "windows"
+    }
+
+    fn set_hw_cursor(&mut self, on: bool) {
+        self.hw_cursor = on;
+    }
+
+    fn hw_cursor(&self) -> bool {
+        self.hw_cursor
+    }
+
+    fn set_client_identity(&mut self, fingerprint: Option<[u8; 32]>) {
+        self.device = policy::fp_hex(fingerprint);
+    }
+
+    fn ownership(&self) -> DisplayOwnership {
+        DisplayOwnership::External
+    }
+
+    fn create(&mut self, _mode: Mode) -> anyhow::Result<VirtualOutput> {
+        use anyhow::{bail, Context};
+        let inventory = pf_win_display::display_events::snapshot_or_query()
+            .targets
+            .to_vec();
+        let monitors = monitors::list_windows()?;
+        let target = monitors::resolve(&monitors, &self.connector)?;
+        if !target.enabled {
+            bail!(
+                "monitor {:?} is disabled — enable it before streaming it",
+                target.connector
+            );
+        }
+        if target.managed {
+            bail!(
+                "monitor {:?} is one of punktfunk's own virtual displays, not a physical head",
+                target.connector
+            );
+        }
+        if target.width == 0 || target.height == 0 {
+            bail!(
+                "monitor {:?} reports no current mode ({}x{})",
+                target.connector,
+                target.width,
+                target.height
+            );
+        }
+        let head = inventory
+            .iter()
+            .find(|t| t.gdi_name.eq_ignore_ascii_case(&target.connector))
+            .with_context(|| {
+                format!("monitor {:?} left the display inventory", target.connector)
+            })?;
+        let hz = (target.refresh_mhz as f64 / 1000.0).round() as u32;
+        let dims = (target.width, target.height, if hz == 0 { 60 } else { hz });
+        let claim = SecureStreaming::claim(&target.connector, self.device.clone());
+        let mut out = VirtualOutput::owned(0, Some(dims), Box::new(claim));
+        out.refresh_mhz = Some(target.refresh_mhz);
+        out.win_capture = Some(pf_frame::dxgi::WinCaptureTarget {
+            adapter_luid: head.key.adapter_luid,
+            gdi_name: head.gdi_name.clone(),
+            target_id: head.target_id,
+            wudf_pid: 0,
+            cursor_excluded: false,
+        });
+        out.ownership = DisplayOwnership::External;
+        Ok(out)
+    }
 }
 
 /// The topology the own screen of a session of `client` opens under on `compositor`: `wanted`,

@@ -57,7 +57,7 @@ const BUFFERS: i32 = 2;
 /// Why a source did not open: the reply's status, the failing call's HRESULT, a stage tag.
 pub type Refusal = (u32, i32, &'static str);
 
-fn failed(stage: &'static str) -> impl Fn(windows::core::Error) -> Refusal {
+pub(crate) fn failed(stage: &'static str) -> impl Fn(windows::core::Error) -> Refusal {
     move |e| {
         tracing::warn!(stage, error = %e, "capture source did not open");
         (proto::SOURCE_OPEN_FAILED, e.code().0, stage)
@@ -65,7 +65,7 @@ fn failed(stage: &'static str) -> impl Fn(windows::core::Error) -> Refusal {
 }
 
 /// The output named `gdi`, with the adapter that enumerates it.
-fn find_output(gdi: &str) -> Result<(IDXGIAdapter1, HMONITOR), Refusal> {
+pub(crate) fn find_output(gdi: &str) -> Result<(IDXGIAdapter1, HMONITOR), Refusal> {
     // SAFETY: plain DXGI enumeration; each interface is the checked return of the call before.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(failed("factory"))?;
@@ -109,7 +109,7 @@ fn monitor_present(monitor: isize, gdi: &[u16; 32]) -> bool {
 }
 
 /// The output's refresh in whole Hz; `0` when the mode does not say.
-fn refresh_hz(gdi: &[u16; 32]) -> u32 {
+pub(crate) fn refresh_hz(gdi: &[u16; 32]) -> u32 {
     let mut mode = DEVMODEW {
         dmSize: size_of::<DEVMODEW>() as u16,
         ..Default::default()
@@ -130,7 +130,7 @@ fn refresh_hz(gdi: &[u16; 32]) -> u32 {
     }
 }
 
-fn make_device(
+pub(crate) fn make_device(
     adapter: &IDXGIAdapter1,
 ) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
     let (mut device, mut context) = (None, None);
@@ -250,25 +250,7 @@ impl Shared {
     }
 
     fn offer(feed: &Feed, tex: &ID3D11Texture2D, qpc: u64) {
-        let Some((pool, session)) = &feed.sink else {
-            return;
-        };
-        let section = &session.section;
-        match pool.offer(tex, qpc) {
-            Offer::Taken(seq, recycled) => {
-                section.store_u64(offset_of!(AuHeader, source_seq), seq);
-                if let Some(n) = recycled {
-                    section.store_u64(offset_of!(AuHeader, dropped_total), n);
-                }
-            }
-            Offer::Dropped(n) => section.store_u64(offset_of!(AuHeader, dropped_total), n),
-            // The session was opened for another size or format: say so where the host looks.
-            Offer::Refused => {
-                if !session.stale.swap(true, Ordering::AcqRel) {
-                    section.store_u32(offset_of!(AuHeader, encoder_state), au::ENCODER_WEDGED);
-                }
-            }
-        }
+        offer_frame(feed.sink.as_ref(), tex, qpc);
     }
 
     /// The pool's arrival callback: keep the newest frame, hand it to the live pool.
@@ -320,22 +302,41 @@ impl Shared {
     }
 }
 
-/// One open capture. Dropping it stops the capture and gives its buffers back.
-pub struct Source {
-    pub device: ID3D11Device,
-    pub context: ID3D11DeviceContext,
-    pub adapter: AdapterId,
-    /// What the frames are: the surface format a session's input kind must read.
-    pub format: DXGI_FORMAT,
-    /// The output's refresh in Hz, for the loop's pacing; `0` when unknown.
-    pub refresh_hz: u32,
+/// Submit one captured GPU texture into the active session pool and update AU header counters.
+pub(crate) fn offer_frame(
+    sink: Option<&(Arc<Pool>, Arc<EncodeSession>)>,
+    tex: &ID3D11Texture2D,
+    qpc: u64,
+) {
+    let Some((pool, session)) = sink else {
+        return;
+    };
+    let section = &session.section;
+    match pool.offer(tex, qpc) {
+        Offer::Taken(seq, recycled) => {
+            section.store_u64(offset_of!(AuHeader, source_seq), seq);
+            if let Some(n) = recycled {
+                section.store_u64(offset_of!(AuHeader, dropped_total), n);
+            }
+        }
+        Offer::Dropped(n) => section.store_u64(offset_of!(AuHeader, dropped_total), n),
+        // The session was opened for another size or format: say so where the host looks.
+        Offer::Refused => {
+            if !session.stale.swap(true, Ordering::AcqRel) {
+                section.store_u32(offset_of!(AuHeader, encoder_state), au::ENCODER_WEDGED);
+            }
+        }
+    }
+}
+
+struct WgcBackend {
     shared: Arc<Shared>,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     _item: GraphicsCaptureItem,
 }
 
-impl Drop for Source {
+impl Drop for WgcBackend {
     fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.pool.Close();
@@ -345,11 +346,28 @@ impl Drop for Source {
     }
 }
 
+enum Backend {
+    Wgc(WgcBackend),
+    Dda(crate::dda::DdaSource),
+}
+
+/// One open capture. Dropping it stops the capture and gives its buffers back.
+pub struct Source {
+    pub device: ID3D11Device,
+    pub context: ID3D11DeviceContext,
+    pub adapter: AdapterId,
+    /// What the frames are: the surface format a session's input kind must read.
+    pub format: DXGI_FORMAT,
+    /// The output's refresh in Hz, for the loop's pacing; `0` when unknown.
+    pub refresh_hz: u32,
+    backend: Backend,
+}
+
 impl Source {
-    /// Open the capture `req` names. Every stage is a call that can hang; the host bounds the
-    /// whole open and ends this process when it runs over.
+    /// Open the capture `req` names using DDA when `use_dda` is set, else WGC.
     pub fn open(
         req: &proto::OpenSource,
+        use_dda: bool,
         on_resize: Box<dyn Fn(u32, u32) + Send + Sync>,
         on_gone: Box<dyn Fn() + Send + Sync>,
     ) -> Result<Self, Refusal> {
@@ -359,6 +377,17 @@ impl Source {
         if req.flags & !known != 0 || gdi.is_empty() || !terminated || req.frame_interval_100ns == 0
         {
             return Err((proto::SOURCE_BAD_REQUEST, 0, "request"));
+        }
+        if use_dda {
+            let dda = crate::dda::DdaSource::open(req, on_resize, on_gone)?;
+            return Ok(Self {
+                device: dda.device.clone(),
+                context: dda.context.clone(),
+                adapter: dda.adapter,
+                format: dda.format,
+                refresh_hz: dda.refresh_hz,
+                backend: Backend::Dda(dda),
+            });
         }
         let fp16 = req.flags & proto::OPEN_FP16 != 0;
         let (format, dxgi_format) = if fp16 {
@@ -461,45 +490,67 @@ impl Source {
             adapter,
             format: dxgi_format,
             refresh_hz,
-            shared,
-            pool,
-            session,
-            _item: item,
+            backend: Backend::Wgc(WgcBackend {
+                shared,
+                pool,
+                session,
+                _item: item,
+            }),
         })
     }
 
     /// The size the capture's frames are now.
     pub fn size(&self) -> (u32, u32) {
-        let (w, h) = lock(&self.shared.feed).size;
-        (w as u32, h as u32)
+        match &self.backend {
+            Backend::Wgc(wgc) => {
+                let (w, h) = lock(&wgc.shared.feed).size;
+                (w as u32, h as u32)
+            }
+            Backend::Dda(dda) => dda.size(),
+        }
     }
 
     /// Feed `pool` from now on, starting with the frame already held: a still desktop sends
     /// no other. Its stamp is `0`, so the loop stamps it with now.
     pub fn attach(&self, pool: Arc<Pool>, session: Arc<EncodeSession>) {
-        let mut feed = lock(&self.shared.feed);
-        feed.sink = Some((pool, session));
-        if let Some(kept) = &feed.last {
-            Shared::offer(&feed, &kept.tex, 0);
+        match &self.backend {
+            Backend::Wgc(wgc) => {
+                let mut feed = lock(&wgc.shared.feed);
+                feed.sink = Some((pool, session));
+                if let Some(kept) = &feed.last {
+                    Shared::offer(&feed, &kept.tex, 0);
+                }
+            }
+            Backend::Dda(dda) => dda.attach(pool, session),
         }
     }
 
     /// Stop feeding `pool`, if it is still the one being fed.
     pub fn detach(&self, pool: &Arc<Pool>) {
-        let mut feed = lock(&self.shared.feed);
-        if feed
-            .sink
-            .as_ref()
-            .is_some_and(|(p, _)| Arc::ptr_eq(p, pool))
-        {
-            feed.sink = None;
+        match &self.backend {
+            Backend::Wgc(wgc) => {
+                let mut feed = lock(&wgc.shared.feed);
+                if feed
+                    .sink
+                    .as_ref()
+                    .is_some_and(|(p, _)| Arc::ptr_eq(p, pool))
+                {
+                    feed.sink = None;
+                }
+            }
+            Backend::Dda(dda) => dda.detach(pool),
         }
     }
 
     /// Wake the live session's loop for a control op.
     pub fn wake(&self) {
-        if let Some((pool, _)) = &lock(&self.shared.feed).sink {
-            pool.wake();
+        match &self.backend {
+            Backend::Wgc(wgc) => {
+                if let Some((pool, _)) = &lock(&wgc.shared.feed).sink {
+                    pool.wake();
+                }
+            }
+            Backend::Dda(dda) => dda.wake(),
         }
     }
 }
