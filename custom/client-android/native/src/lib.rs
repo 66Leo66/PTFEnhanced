@@ -54,6 +54,7 @@ pub enum AndroidUiBridgeAction {
         target_kbps: u32,
         hevc_444: bool,
         game_capture: bool,
+        touch_mode: &'static str,
         view_only: bool,
         host_screen: String,
         req_width: u32,
@@ -83,6 +84,9 @@ pub enum AndroidUiBridgeAction {
     },
     SetMouseMode {
         game_capture: bool,
+    },
+    SetTouchMode {
+        touch_mode: &'static str,
     },
     SetViewOnly {
         enabled: bool,
@@ -270,9 +274,9 @@ impl AndroidCustomRuntime {
     /// True if a touch or physical mouse event at `(x_dp, y_dp)` should be handled by `egui`
     /// rather than forwarded to the remote desktop stream.
     ///
-    /// Touch taps outside an open sidebar are consumed so egui's backdrop closes the menu.
-    /// Physical mouse events outside the sidebar panel pass straight through to the session
-    /// without interfering with or closing the menu.
+    /// Touch interacts with the floating dock pill and closes an open sidebar on outside taps.
+    /// Physical mouse passes underneath the dock pill and passes outside an open sidebar straight
+    /// to the session without interfering with or closing the menu.
     pub fn overlay_consumes_pointer(&self, x_dp: f32, y_dp: f32, is_mouse: bool) -> bool {
         if !self.ui_state.in_stream {
             return true;
@@ -291,7 +295,10 @@ impl AndroidCustomRuntime {
             }
             return true;
         }
-        let halo = if is_mouse { 4.0 } else { 12.0 };
+        if is_mouse {
+            return false;
+        }
+        let halo = 12.0;
         if let Some(rect) = self.ui_state.overlay.last_dock_rect {
             return rect.expand(halo).contains(pos);
         }
@@ -494,6 +501,7 @@ impl AndroidCustomRuntime {
                             target_kbps: wire_policy.target_kbps,
                             hevc_444: prefs.hevc_444,
                             game_capture: prefs.mouse_mode == MouseMode::GameCapture,
+                            touch_mode: prefs.touch_mode.as_wire_str(),
                             view_only: prefs.view_only,
                             host_screen: prefs.display_mode.to_host_screen_wish(),
                             req_width,
@@ -1101,6 +1109,11 @@ impl AndroidCustomRuntime {
                 UiAction::SetMouseMode(m) => {
                     bridge_actions.push(AndroidUiBridgeAction::SetMouseMode {
                         game_capture: m == MouseMode::GameCapture,
+                    });
+                }
+                UiAction::SetTouchMode(tm) => {
+                    bridge_actions.push(AndroidUiBridgeAction::SetTouchMode {
+                        touch_mode: tm.as_wire_str(),
                     });
                 }
                 UiAction::SetViewOnly(enabled) => {
@@ -1713,6 +1726,16 @@ mod tests {
         rt.set_stream_stage(4);
         assert!(rt.overlay_consumes_pointer(400.0, 400.0, true));
         rt.set_stream_stage(0);
+
+        // With sidebar closed: touch hits the floating dock pill, physical mouse passes underneath.
+        let _ = rt.render_gl_frame(2560, 1600, 2.0, 4096);
+        let dock = rt
+            .ui_state
+            .overlay
+            .last_dock_rect
+            .expect("dock pill rect recorded");
+        assert!(rt.overlay_consumes_pointer(dock.center().x, dock.center().y, false));
+        assert!(!rt.overlay_consumes_pointer(dock.center().x, dock.center().y, true));
 
         rt.toggle_sidebar();
         let _ = rt.render_gl_frame(2560, 1600, 2.0, 4096);

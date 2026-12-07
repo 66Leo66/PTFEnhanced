@@ -109,6 +109,15 @@ impl ControlTask {
         if let Some(asked) = accepted {
             (self.held, self.asked_at) = (asked, Some(self.told_epoch));
             self.last_accepted_switch = Some(now);
+            let m = asked.mode();
+            self.drs.set_native_mode(m.width, m.height, m.refresh_hz);
+            let st = self.drs.current();
+            let fps_cap = if st.fps_cap >= m.refresh_hz {
+                0
+            } else {
+                st.fps_cap
+            };
+            self.task.shared.fps_cap.store(fps_cap, Ordering::Relaxed);
         }
         let ack = Reconfigured {
             accepted: accepted.is_some(),

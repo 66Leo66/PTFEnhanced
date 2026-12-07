@@ -4,7 +4,7 @@ use crate::i18n::{tr, Lang};
 use crate::overlay::StreamOverlayState;
 use pf_custom_client_core::{
     AppSettings, AuthErrorKind, ConnectProgress, CredentialTtlChoice, EasyTierNetworkProfile,
-    HostAddress, HostEntry, MouseMode, StatsHudMode, StreamPrefs, UiLanguage,
+    HostAddress, HostEntry, MouseMode, StatsHudMode, StreamPrefs, TouchMode, UiLanguage,
     DEFAULT_PUNKTFUNK_PORT,
 };
 
@@ -311,6 +311,7 @@ pub enum UiAction {
     SidebarToggled(bool),
     UpdateLiveStreamPrefs(StreamPrefs),
     SetMouseMode(MouseMode),
+    SetTouchMode(TouchMode),
     SetViewOnly(bool),
     SetClipboardSync(bool),
     SetMicrophone(bool),

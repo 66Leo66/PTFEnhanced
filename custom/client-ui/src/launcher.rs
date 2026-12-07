@@ -18,7 +18,8 @@ use pf_custom_client_core::model::new_id;
 use pf_custom_client_core::{
     format_bytes, format_rate, BandwidthMode, ClientConfigData, DisplayModePref, DrsMode, DrsScale,
     EasyTierNetworkProfile, EasyTierNetworkTelemetry, EasyTierStatus, HostAddress, HostEntry,
-    MouseMode, ResolutionPref, StreamPrefs, TargetFps, UiLanguage, DEFAULT_PUNKTFUNK_PORT,
+    MouseMode, ResolutionPref, StreamPrefs, TargetFps, TouchMode, UiLanguage,
+    DEFAULT_PUNKTFUNK_PORT,
 };
 
 const BANDWIDTH_PRESETS_MBPS: [u32; 6] = [5, 10, 20, 40, 80, 150];
@@ -1237,7 +1238,12 @@ fn render_host_detail(
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(6.0);
-        if render_stream_prefs_controls(ui, lang, &mut updated.default_stream_prefs) {
+        if render_stream_prefs_controls(
+            ui,
+            lang,
+            &mut updated.default_stream_prefs,
+            state.platform.is_mobile(),
+        ) {
             dirty = true;
         }
     });
@@ -1458,7 +1464,12 @@ fn render_display_and_session_prefs(
 }
 
 /// Shared stream quality & input preferences controls reused by Host Detail and Sidebar.
-pub fn render_stream_prefs_controls(ui: &mut Ui, lang: Lang, prefs: &mut StreamPrefs) -> bool {
+pub fn render_stream_prefs_controls(
+    ui: &mut Ui,
+    lang: Lang,
+    prefs: &mut StreamPrefs,
+    is_mobile: bool,
+) -> bool {
     let mut changed = false;
 
     ui.label(
@@ -1620,6 +1631,12 @@ pub fn render_stream_prefs_controls(ui: &mut Ui, lang: Lang, prefs: &mut StreamP
     if render_mouse_mode_controls(ui, lang, prefs) {
         changed = true;
     }
+    if is_mobile {
+        ui.add_space(6.0);
+        if render_touch_mode_controls(ui, lang, prefs) {
+            changed = true;
+        }
+    }
 
     changed
 }
@@ -1630,6 +1647,7 @@ pub fn render_in_stream_prefs_controls(
     lang: Lang,
     prefs: &mut StreamPrefs,
     host_supports_stream_policy: bool,
+    is_mobile: bool,
 ) -> bool {
     let mut changed = false;
 
@@ -1781,6 +1799,12 @@ pub fn render_in_stream_prefs_controls(
     if render_mouse_mode_controls(ui, lang, prefs) {
         changed = true;
     }
+    if is_mobile {
+        ui.add_space(6.0);
+        if render_touch_mode_controls(ui, lang, prefs) {
+            changed = true;
+        }
+    }
 
     changed
 }
@@ -1788,7 +1812,7 @@ pub fn render_in_stream_prefs_controls(
 fn render_mouse_mode_controls(ui: &mut Ui, lang: Lang, prefs: &mut StreamPrefs) -> bool {
     let mut changed = false;
     ui.label(
-        RichText::new(tr(lang, "Mouse Mode", "鼠标模式"))
+        RichText::new(tr(lang, "Mouse Mode", "物理鼠标模式"))
             .strong()
             .size(13.0),
     );
@@ -1808,6 +1832,41 @@ fn render_mouse_mode_controls(ui: &mut Ui, lang: Lang, prefs: &mut StreamPrefs) 
             };
             if icon_text_button(ui, icon, label, tone).clicked() && prefs.mouse_mode != mode {
                 prefs.mouse_mode = mode;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+fn render_touch_mode_controls(ui: &mut Ui, lang: Lang, prefs: &mut StreamPrefs) -> bool {
+    let mut changed = false;
+    ui.label(
+        RichText::new(tr(lang, "Touchscreen Mode", "触屏模式"))
+            .strong()
+            .size(13.0),
+    );
+    ui.horizontal_wrapped(|ui| {
+        for (mode, icon, label) in [
+            (
+                TouchMode::Touchscreen,
+                "👆",
+                tr(lang, "Touchscreen", "触屏直通"),
+            ),
+            (TouchMode::Trackpad, "▭", tr(lang, "Trackpad", "触控板")),
+            (
+                TouchMode::DirectPointer,
+                "⌖",
+                tr(lang, "Direct", "直指鼠标"),
+            ),
+        ] {
+            let tone = if prefs.touch_mode == mode {
+                ButtonTone::ActiveSegment
+            } else {
+                ButtonTone::Secondary
+            };
+            if icon_text_button(ui, icon, label, tone).clicked() && prefs.touch_mode != mode {
+                prefs.touch_mode = mode;
                 changed = true;
             }
         }

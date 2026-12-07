@@ -1060,6 +1060,9 @@ impl IosCustomRuntime {
                         game_capture: m == MouseMode::GameCapture,
                     });
                 }
+                UiAction::SetTouchMode(tm) => {
+                    self.ui_state.overlay.live_prefs.touch_mode = tm;
+                }
                 UiAction::SetViewOnly(enabled) => {
                     self.ui_state.overlay.live_prefs.view_only = enabled;
                     bridge_actions.push(IosUiBridgeAction::SetViewOnly { enabled });

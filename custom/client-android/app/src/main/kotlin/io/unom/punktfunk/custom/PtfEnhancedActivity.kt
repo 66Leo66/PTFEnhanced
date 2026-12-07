@@ -17,13 +17,16 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.Display
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.PointerIcon
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
@@ -41,8 +44,10 @@ import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.round
 import kotlin.math.roundToInt
 
 /**
@@ -59,9 +64,13 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     private lateinit var rootLayout: FrameLayout
     private lateinit var videoSurface: SurfaceView
     private lateinit var overlayView: EguiGlView
+    private lateinit var mouseController: StreamMouseController
+    private lateinit var touchController: StreamTouchController
 
     private val streamExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val keyRepeatHandler = Handler(Looper.getMainLooper())
+    private var repeatVk = 0
     private val connectGen = AtomicLong(0L)
 
     @Volatile
@@ -87,7 +96,11 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     @Volatile
     private var gameCaptureMode = false
     @Volatile
+    private var touchModePref = "touchscreen"
+    @Volatile
     private var viewOnlyMode = false
+    @Volatile
+    private var overlaySidebarOpen = false
     @Volatile
     private var statsHudTier = 0
     @Volatile
@@ -95,14 +108,14 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     @Volatile
     private var streamModeHeight = 0
     @Volatile
+    private var currentStreamHz = 60
+    @Volatile
     private var streamVideoWidth = 0
     @Volatile
     private var streamVideoHeight = 0
 
+    private var highRefreshModeId = 0
     private var clipboardSync: CustomClipboardSync? = null
-    private var lastTouchX = 0f
-    private var lastTouchY = 0f
-    private var lastMouseButtons = 0
 
     private val watchdogRunnable = object : Runnable {
         override fun run() {
@@ -113,7 +126,16 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 return
             }
 
-            // Refresh aspect-fit layout if decoded picture dimensions changed (e.g., mode switch).
+            // Refresh aspect-fit layout and negotiated refresh rate if a live mode switch landed.
+            val modeNow = NativeBridge.nativeVideoSize(h)
+            if (modeNow != null && modeNow.size >= 3 && modeNow[0] > 0 && modeNow[1] > 0) {
+                streamModeWidth = modeNow[0]
+                streamModeHeight = modeNow[1]
+                if (modeNow[2] > 0 && modeNow[2] != currentStreamHz) {
+                    currentStreamHz = modeNow[2]
+                    pinStreamDisplayRate(currentStreamHz.toFloat())
+                }
+            }
             val decoded = NativeBridge.nativeVideoDecodedSize(h)
             val hasDecodedSize = decoded != null && decoded.size >= 2 && decoded[0] > 0 && decoded[1] > 0
             if (hasDecodedSize) {
@@ -125,7 +147,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             }
 
             // Always sample telemetry so both the sidebar header and optional HUD stay live.
-            val panelHz = panelRefreshRateHz()
+            val panelHz = activePanelModeRefreshHz()
             val queryTier = statsHudTier.coerceAtLeast(1)
             NativeBridge.nativeVideoStatsLines(h, queryTier, false, panelHz, panelHz, "")
             val sample = NativeBridge.nativeVideoStatsSample(h)
@@ -178,6 +200,8 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             if (awaitingFirstFrame && (hasDecodedSize || fps > 0)) {
                 awaitingFirstFrame = false
                 CustomUiBridge.nativeSetStreamStage(0)
+                updateStreamPointerIcon()
+                mouseController.engageIfWanted()
                 overlayView.requestRedraw()
             }
             mainHandler.postDelayed(this, if (awaitingFirstFrame) 150L else 1000L)
@@ -213,6 +237,9 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         @Suppress("DEPRECATION")
         window.navigationBarColor = Color.TRANSPARENT
 
+        resolveHighRefreshMode()
+        setConsoleHighRefreshRate(true)
+
         CustomUiBridge.nativeInit(
             filesDir.absolutePath,
             resolveDefaultDeviceName(),
@@ -229,6 +256,45 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             }
         }
 
+        val viewConfig = ViewConfiguration.get(this)
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        mouseController = StreamMouseController(
+            handleProvider = { sessionHandle },
+            isViewOnly = { viewOnlyMode },
+            isGameCapture = { gameCaptureMode },
+            isInMultiWindow = { isInMultiWindowMode },
+            scrollFactorV = viewConfig.scaledVerticalScrollFactor,
+            scrollFactorH = viewConfig.scaledHorizontalScrollFactor,
+            density = density,
+            mapVideoCoords = { x, y -> mapWindowToVideo(x, y) },
+            onRequestCapture = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && ::overlayView.isInitialized) {
+                    overlayView.post {
+                        if (streamingForeground && sessionHandle != 0L && hasWindowFocus()) {
+                            overlayView.requestFocus()
+                            overlayView.requestPointerCapture()
+                        }
+                    }
+                }
+            },
+            onReleaseCapture = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    window.decorView.releasePointerCapture()
+                }
+            },
+            onCaptureStateUpdated = {
+                updateStreamPointerIcon()
+            }
+        )
+        touchController = StreamTouchController(
+            handleProvider = { sessionHandle },
+            isViewOnly = { viewOnlyMode },
+            hostSupportsTouch = { hostSupportsTouch },
+            touchMode = { touchModePref },
+            density = density,
+            mapVideoCoords = { x, y -> mapWindowToVideo(x, y) }
+        )
+
         rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0F1115"))
         }
@@ -239,13 +305,23 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         overlayView = EguiGlView(
             context = this,
             onActions = { actionsJson -> handleUiActions(actionsJson) },
-            onStreamTouch = { ev -> forwardStreamTouch(ev) },
-            onStreamMouse = { ev -> forwardStreamMouse(ev) },
-            onStreamCapturedMouse = { ev -> forwardStreamCapturedMouse(ev) },
+            onStreamTouch = { ev -> touchController.onTouchEvent(ev) },
+            onStreamMouse = { ev -> mouseController.onUncapturedGenericMotion(ev) },
+            onStreamMouseTouch = { ev -> mouseController.onUncapturedTouch(ev) },
+            onStreamCapturedMouse = { ev -> mouseController.onCapturedPointer(ev) },
             shouldRouteKeysToStream = { streamingForeground && sessionHandle != 0L },
             onStreamText = { text -> forwardStreamText(text) },
-            onStreamKey = { ev -> forwardStreamKey(ev) }
+            onStreamKey = { ev -> forwardStreamKey(ev) },
+            onOverlayFlagsChanged = { _, sidebarOpen ->
+                overlaySidebarOpen = sidebarOpen
+                updateStreamPointerIcon()
+            }
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            overlayView.setOnCapturedPointerListener { _, ev ->
+                mouseController.onCapturedPointer(ev)
+            }
+        }
 
         rootLayout.addView(
             videoSurface,
@@ -273,6 +349,9 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
+                    if (streamingForeground && mouseController.backIsMouseEcho()) {
+                        return
+                    }
                     if (CustomUiBridge.nativeHandleBack()) {
                         overlayView.requestRedraw()
                     } else {
@@ -289,12 +368,12 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 WindowInsetsCompat.Type.displayCutout() or
                 WindowInsetsCompat.Type.ime()
             val insets = windowInsets.getInsets(mask)
-            val density = resources.displayMetrics.density.coerceAtLeast(1f)
+            val d = resources.displayMetrics.density.coerceAtLeast(1f)
             CustomUiBridge.nativeSetSafeInsets(
-                insets.top / density,
-                insets.bottom / density,
-                insets.left / density,
-                insets.right / density
+                insets.top / d,
+                insets.bottom / d,
+                insets.left / d,
+                insets.right / d
             )
             overlayView.requestRedraw()
             windowInsets
@@ -308,19 +387,82 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         overlayView.onResume()
         CustomUiBridge.nativeSetAccessibilityActive(KeyCaptureService.isConnected())
         KeyCaptureService.onStreamKeyEvent = { ev -> forwardStreamKey(ev) }
-        KeyCaptureService.setStreamingFocus(streamingForeground)
+        KeyCaptureService.setStreamingFocus(streamingForeground && hasWindowFocus())
         applyOrientationAndSystemBars()
+        updateStreamPointerIcon()
+        if (streamingForeground && sessionHandle != 0L && hasWindowFocus()) {
+            mouseController.engageIfWanted()
+        }
         overlayView.requestRedraw()
     }
 
     override fun onPause() {
+        cancelKeyRepeat()
         KeyCaptureService.setStreamingFocus(false)
         KeyCaptureService.onStreamKeyEvent = null
         overlayView.onPause()
         super.onPause()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) {
+            cancelKeyRepeat()
+        }
+        KeyCaptureService.setStreamingFocus(streamingForeground && hasFocus)
+        if (hasFocus && streamingForeground && sessionHandle != 0L) {
+            applyOrientationAndSystemBars()
+            updateStreamPointerIcon()
+            mouseController.engageIfWanted()
+        }
+    }
+
+    override fun onPointerCaptureChanged(hasCapture: Boolean) {
+        super.onPointerCaptureChanged(hasCapture)
+        if (::mouseController.isInitialized) {
+            mouseController.onCaptureChanged(hasCapture)
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (streamingForeground && sessionHandle != 0L && !overlayView.isStreamImeOpen()) {
+            if (forwardStreamKey(event)) return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (streamingForeground &&
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.R &&
+            ev.actionMasked == MotionEvent.ACTION_DOWN
+        ) {
+            window.decorView.requestUnbufferedDispatch(ev)
+        }
+        if (streamingForeground &&
+            sessionHandle != 0L &&
+            !awaitingFirstFrame &&
+            !overlaySidebarOpen &&
+            isPhysicalMouseEvent(ev)
+        ) {
+            return mouseController.onUncapturedTouch(ev)
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (streamingForeground &&
+            sessionHandle != 0L &&
+            !awaitingFirstFrame &&
+            !overlaySidebarOpen &&
+            isPhysicalMouseEvent(event)
+        ) {
+            if (mouseController.onUncapturedGenericMotion(event)) return true
+        }
+        return super.dispatchGenericMotionEvent(event)
+    }
+
     override fun onDestroy() {
+        cancelKeyRepeat()
         teardownStream(deliberate = false, errorMsg = "")
         if (::appUpdater.isInitialized) {
             appUpdater.shutdown()
@@ -413,6 +555,127 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         return (hz ?: 60f).coerceIn(30f, 240f)
     }
 
+    private fun activePanelModeRefreshHz(): Float {
+        val d = activeDisplay()
+        return (d?.mode?.refreshRate ?: panelRefreshRateHz()).coerceIn(30f, 240f)
+    }
+
+    private fun resolveHighRefreshMode() {
+        val d = activeDisplay() ?: return
+        val cur = d.mode ?: return
+        val best = d.supportedModes
+            .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
+            .maxByOrNull { it.refreshRate }
+            ?: return
+        highRefreshModeId = best.modeId
+    }
+
+    private fun setConsoleHighRefreshRate(high: Boolean) {
+        if (highRefreshModeId == 0) return
+        val want = if (high) highRefreshModeId else 0
+        if (window.attributes.preferredDisplayModeId != want) {
+            window.attributes = window.attributes.apply {
+                preferredDisplayModeId = want
+            }
+        }
+    }
+
+    /** Pick exact match (within 1 Hz), smallest integer multiple, or highest refresh at current resolution. */
+    private fun pickStreamDisplayMode(targetHz: Float): Display.Mode? {
+        if (targetHz <= 0f) return null
+        val d = activeDisplay() ?: return null
+        val cur = d.mode ?: return null
+        val sameRes = d.supportedModes.filter {
+            it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight
+        }
+        fun off(rate: Float, k: Int) = abs(rate - targetHz * k)
+        fun multiple(rate: Float): Int {
+            val k = round(rate / targetHz).toInt()
+            return if (k >= 2 && off(rate, k) < 1f) k else 0
+        }
+        return sameRes.minWithOrNull(
+            compareBy(
+                {
+                    when {
+                        off(it.refreshRate, 1) < 1f -> 0
+                        multiple(it.refreshRate) > 0 -> 1
+                        else -> 2
+                    }
+                },
+                {
+                    val k = multiple(it.refreshRate)
+                    when {
+                        off(it.refreshRate, 1) < 1f -> off(it.refreshRate, 1)
+                        k > 0 -> k * 10f + off(it.refreshRate, k)
+                        else -> -it.refreshRate
+                    }
+                }
+            )
+        )
+    }
+
+    private fun pinStreamDisplayRate(targetHz: Float) {
+        val clamped = targetHz.coerceIn(30f, 240f)
+        pickStreamDisplayMode(clamped)?.let { target ->
+            if (window.attributes.preferredDisplayModeId != target.modeId) {
+                window.attributes = window.attributes.apply {
+                    preferredDisplayModeId = target.modeId
+                }
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 35) {
+            if (::overlayView.isInitialized) overlayView.requestedFrameRate = clamped
+            if (::videoSurface.isInitialized) videoSurface.requestedFrameRate = clamped
+        }
+        val surf = activeSurface
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && surf != null && surf.isValid) {
+            runCatching {
+                surf.setFrameRate(
+                    clamped,
+                    Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                    Surface.CHANGE_FRAME_RATE_ALWAYS
+                )
+            }
+        }
+    }
+
+    private fun restoreConsoleDisplayRate() {
+        setConsoleHighRefreshRate(true)
+        if (Build.VERSION.SDK_INT >= 35) {
+            if (::overlayView.isInitialized) {
+                overlayView.requestedFrameRate = View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT
+            }
+            if (::videoSurface.isInitialized) {
+                videoSurface.requestedFrameRate = View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT
+            }
+        }
+    }
+
+    private fun mapWindowToVideo(rawX: Float, rawY: Float): IntArray? {
+        if (!::videoSurface.isInitialized) return null
+        val sw = videoSurface.width
+        val sh = videoSurface.height
+        if (sw <= 0 || sh <= 0) return null
+        val mx = (rawX - videoSurface.left.toFloat()).roundToInt().coerceIn(0, sw - 1)
+        val my = (rawY - videoSurface.top.toFloat()).roundToInt().coerceIn(0, sh - 1)
+        return intArrayOf(mx, my, sw, sh)
+    }
+
+    private fun updateStreamPointerIcon() {
+        if (!::rootLayout.isInitialized || !::overlayView.isInitialized || !::videoSurface.isInitialized) return
+        val hideOsPointer = streamingForeground &&
+            !awaitingFirstFrame &&
+            (!overlaySidebarOpen || (::mouseController.isInitialized && mouseController.captured))
+        val icon = if (hideOsPointer) {
+            PointerIcon.getSystemIcon(this, PointerIcon.TYPE_NULL)
+        } else {
+            null
+        }
+        rootLayout.pointerIcon = icon
+        videoSurface.pointerIcon = icon
+        overlayView.pointerIcon = icon
+    }
+
     private fun resolveNativeDisplayMode(): Triple<Int, Int, Int> {
         val d = activeDisplay()
         val rawW: Int
@@ -463,14 +726,24 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     private fun setStreamingUiState(active: Boolean) {
         streamingForeground = active
-        KeyCaptureService.setStreamingFocus(active)
+        KeyCaptureService.setStreamingFocus(active && hasWindowFocus())
         videoSurface.visibility = if (active) View.VISIBLE else View.GONE
+        overlayView.setStreamingUnbuffered(active)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            rootLayout.requestUnbufferedDispatch(if (active) STREAM_UNBUFFERED_SOURCES else 0)
+        }
         if (active) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
+            pinStreamDisplayRate(currentStreamHz.toFloat())
+            overlayView.requestFocus()
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            restoreConsoleDisplayRate()
         }
         applyOrientationAndSystemBars()
+        updateStreamPointerIcon()
         if (active) {
             updateVideoSurfaceLayout()
         }
@@ -547,6 +820,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         val targetKbps = obj.optInt("target_kbps", 0)
         val hevc444 = obj.optBoolean("hevc_444", false)
         val gameCapture = obj.optBoolean("game_capture", false)
+        val touchMode = obj.optString("touch_mode", "touchscreen").ifBlank { "touchscreen" }
         val viewOnly = obj.optBoolean("view_only", false)
         val hostScreen = obj.optString("host_screen", "only").ifBlank { "only" }
         val reqWidthPref = obj.optInt("req_width", 0)
@@ -558,9 +832,12 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
 
         val gen = connectGen.incrementAndGet()
         gameCaptureMode = gameCapture
+        touchModePref = touchMode
         viewOnlyMode = viewOnly
-        lastMouseButtons = 0
+        overlaySidebarOpen = false
         awaitingFirstFrame = true
+        mouseController.resetForNewSession()
+        touchController.reset()
         statsHudTier = when (statsHud) {
             "compact" -> 1
             "detailed" -> 3
@@ -581,6 +858,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         val reqFps = if (maxFps > 0) min(maxFps, panelHz) else panelHz
         streamModeWidth = reqW
         streamModeHeight = reqH
+        currentStreamHz = reqFps
         streamVideoWidth = reqW
         streamVideoHeight = reqH
 
@@ -673,6 +951,9 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 streamModeHeight = mode[1]
                 streamVideoWidth = mode[0]
                 streamVideoHeight = mode[1]
+                if (mode.size >= 3 && mode[2] > 0) {
+                    currentStreamHz = mode[2]
+                }
             }
             NativeBridge.nativeSetVideoStatsEnabled(handle, true)
             NativeBridge.nativeStartAudio(handle, true, false)
@@ -681,12 +962,18 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             }
             mainHandler.post {
                 if (connectGen.get() != gen || sessionHandle != handle) return@post
+                pinStreamDisplayRate(currentStreamHz.toFloat())
                 setClipboardSyncEnabled(handle, clipboardEnabled && !viewOnlyMode)
                 updateVideoSurfaceLayout()
                 tryStartVideoOnSurface()
                 overlayView.requestRedraw()
                 mainHandler.removeCallbacks(watchdogRunnable)
                 mainHandler.postDelayed(watchdogRunnable, 150L)
+                mainHandler.postDelayed({
+                    if (connectGen.get() == gen && streamingForeground && sessionHandle == handle) {
+                        mouseController.engageIfWanted()
+                    }
+                }, 250L)
             }
         }
     }
@@ -697,7 +984,9 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (!streamingForeground || h == 0L || surf == null || !surf.isValid || videoStarted) return
         val w = surfaceWidth.coerceAtLeast(videoSurface.width)
         val hPx = surfaceHeight.coerceAtLeast(videoSurface.height)
-        val panelFps = panelRefreshRateHz().roundToInt().coerceIn(30, 120)
+        val targetMode = pickStreamDisplayMode(currentStreamHz.toFloat())
+        val panelFps = (targetMode?.refreshRate ?: panelRefreshRateHz()).roundToInt().coerceIn(30, 240)
+        pinStreamDisplayRate(currentStreamHz.toFloat())
         videoStarted = true
         streamExecutor.execute {
             if (sessionHandle != h || !surf.isValid) {
@@ -732,11 +1021,15 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     private fun teardownStream(deliberate: Boolean, errorMsg: String) {
         connectGen.incrementAndGet()
         mainHandler.removeCallbacks(watchdogRunnable)
+        cancelKeyRepeat()
         awaitingFirstFrame = false
         viewOnlyMode = false
-        lastMouseButtons = 0
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && overlayView.hasPointerCapture()) {
-            overlayView.releasePointerCapture()
+        overlaySidebarOpen = false
+        if (::mouseController.isInitialized) {
+            mouseController.teardown()
+        }
+        if (::touchController.isInitialized) {
+            touchController.reset()
         }
         val h = sessionHandle
         setClipboardSyncEnabled(0L, false)
@@ -763,188 +1056,23 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         setStreamingUiState(false)
     }
 
-    private fun syncMouseButtons(handle: Long, buttonState: Int) {
-        val diff = buttonState xor lastMouseButtons
-        if (diff == 0) return
-        lastMouseButtons = buttonState
-        val pairs = intArrayOf(
-            MotionEvent.BUTTON_PRIMARY, 1,
-            MotionEvent.BUTTON_SECONDARY, 2,
-            MotionEvent.BUTTON_TERTIARY, 3,
-            MotionEvent.BUTTON_BACK, 4,
-            MotionEvent.BUTTON_FORWARD, 5
-        )
-        var i = 0
-        while (i < pairs.size) {
-            val mask = pairs[i]
-            val btn = pairs[i + 1]
-            if ((diff and mask) != 0) {
-                NativeBridge.nativeSendPointerButton(handle, btn, (buttonState and mask) != 0)
+    private fun armKeyRepeat(handle: Long, vk: Int) {
+        cancelKeyRepeat()
+        repeatVk = vk
+        val delay = ViewConfiguration.getKeyRepeatDelay().toLong()
+        val tick = object : Runnable {
+            override fun run() {
+                if (sessionHandle != handle || repeatVk != vk || !KeyCaptureService.isConnected()) return
+                NativeBridge.nativeSendKey(handle, vk, true, 0)
+                keyRepeatHandler.postDelayed(this, delay)
             }
-            i += 2
         }
+        keyRepeatHandler.postDelayed(tick, ViewConfiguration.getKeyRepeatTimeout().toLong())
     }
 
-    private fun forwardMouseScroll(handle: Long, event: MotionEvent) {
-        val v = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
-        if (v != 0f) {
-            val q248 = (v * 120f * 256f).roundToInt()
-            if (q248 != 0) {
-                NativeBridge.nativeSendNormalizedScroll(handle, 0, q248, 0, 0)
-            }
-        }
-        val hAxis = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
-        if (hAxis != 0f) {
-            val q248 = (hAxis * 120f * 256f).roundToInt()
-            if (q248 != 0) {
-                NativeBridge.nativeSendNormalizedScroll(handle, 1, q248, 0, 0)
-            }
-        }
-    }
-
-    private fun forwardStreamMouse(event: MotionEvent) {
-        val h = sessionHandle
-        if (h == 0L || viewOnlyMode) return
-        val sw = videoSurface.width.coerceAtLeast(1)
-        val sh = videoSurface.height.coerceAtLeast(1)
-        val left = videoSurface.left.toFloat()
-        val top = videoSurface.top.toFloat()
-        val mx = (event.x - left).roundToInt().coerceIn(0, sw)
-        val my = (event.y - top).roundToInt().coerceIn(0, sh)
-        when (event.actionMasked) {
-            MotionEvent.ACTION_HOVER_MOVE,
-            MotionEvent.ACTION_MOVE,
-            MotionEvent.ACTION_DOWN,
-            MotionEvent.ACTION_UP,
-            MotionEvent.ACTION_BUTTON_PRESS,
-            MotionEvent.ACTION_BUTTON_RELEASE -> {
-                NativeBridge.nativeSendPointerAbs(h, mx, my, sw, sh)
-            }
-            MotionEvent.ACTION_SCROLL -> {
-                forwardMouseScroll(h, event)
-            }
-        }
-        syncMouseButtons(h, event.buttonState)
-        if (gameCaptureMode &&
-            event.actionMasked == MotionEvent.ACTION_DOWN &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            !overlayView.hasPointerCapture()
-        ) {
-            overlayView.requestPointerCapture()
-        }
-    }
-
-    private fun forwardStreamCapturedMouse(event: MotionEvent) {
-        val h = sessionHandle
-        if (h == 0L || viewOnlyMode) return
-        val relX = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
-        val relY = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
-        val dx = (if (relX != 0f || relY != 0f) relX else event.x).roundToInt()
-        val dy = (if (relX != 0f || relY != 0f) relY else event.y).roundToInt()
-        if (dx != 0 || dy != 0) {
-            NativeBridge.nativeSendPointerMove(h, dx, dy)
-        }
-        syncMouseButtons(h, event.buttonState)
-        if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
-            forwardMouseScroll(h, event)
-        }
-    }
-
-    private fun forwardStreamTouch(event: MotionEvent) {
-        val h = sessionHandle
-        if (h == 0L || viewOnlyMode) return
-        val sw = videoSurface.width.coerceAtLeast(1)
-        val sh = videoSurface.height.coerceAtLeast(1)
-        val left = videoSurface.left.toFloat()
-        val top = videoSurface.top.toFloat()
-        fun mapX(rawX: Float): Int = (rawX - left).roundToInt().coerceIn(0, sw)
-        fun mapY(rawY: Float): Int = (rawY - top).roundToInt().coerceIn(0, sh)
-        val action = event.actionMasked
-
-        if (hostSupportsTouch && !gameCaptureMode) {
-            when (action) {
-                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
-                    val idx = event.actionIndex
-                    NativeBridge.nativeSendTouch(
-                        h,
-                        event.getPointerId(idx),
-                        0,
-                        mapX(event.getX(idx)),
-                        mapY(event.getY(idx)),
-                        sw,
-                        sh
-                    )
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    for (i in 0 until event.pointerCount) {
-                        NativeBridge.nativeSendTouch(
-                            h,
-                            event.getPointerId(i),
-                            1,
-                            mapX(event.getX(i)),
-                            mapY(event.getY(i)),
-                            sw,
-                            sh
-                        )
-                    }
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
-                    val idx = event.actionIndex
-                    NativeBridge.nativeSendTouch(
-                        h,
-                        event.getPointerId(idx),
-                        2,
-                        mapX(event.getX(idx)),
-                        mapY(event.getY(idx)),
-                        sw,
-                        sh
-                    )
-                }
-            }
-            return
-        }
-
-        // Trackpad / absolute mouse fallback when host doesn't advertise touch injection or GameCapture is on.
-        when (action) {
-            MotionEvent.ACTION_DOWN -> {
-                lastTouchX = event.x
-                lastTouchY = event.y
-                if (!gameCaptureMode) {
-                    NativeBridge.nativeSendPointerAbs(
-                        h,
-                        mapX(event.x),
-                        mapY(event.y),
-                        sw,
-                        sh
-                    )
-                    NativeBridge.nativeSendPointerButton(h, 1, true)
-                }
-            }
-            MotionEvent.ACTION_MOVE -> {
-                if (gameCaptureMode) {
-                    val dx = (event.x - lastTouchX).roundToInt()
-                    val dy = (event.y - lastTouchY).roundToInt()
-                    lastTouchX = event.x
-                    lastTouchY = event.y
-                    if (dx != 0 || dy != 0) {
-                        NativeBridge.nativeSendPointerMove(h, dx, dy)
-                    }
-                } else {
-                    NativeBridge.nativeSendPointerAbs(
-                        h,
-                        mapX(event.x),
-                        mapY(event.y),
-                        sw,
-                        sh
-                    )
-                }
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (!gameCaptureMode) {
-                    NativeBridge.nativeSendPointerButton(h, 1, false)
-                }
-            }
-        }
+    private fun cancelKeyRepeat() {
+        repeatVk = 0
+        keyRepeatHandler.removeCallbacksAndMessages(null)
     }
 
     private fun forwardStreamText(text: String) {
@@ -960,34 +1088,82 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             KeyEvent.ACTION_UP -> false
             else -> return false
         }
+
+        // Mouse side buttons arriving as consumer-page Back/Forward keys -> X1 / X2.
+        mouseSideKeyDirection(event)?.let { back ->
+            if (!down || event.repeatCount == 0) {
+                mouseController.sideButtonKey(back, down)
+            }
+            return true
+        }
+
         when (event.keyCode) {
             KeyEvent.KEYCODE_VOLUME_UP,
             KeyEvent.KEYCODE_VOLUME_DOWN,
             KeyEvent.KEYCODE_VOLUME_MUTE,
             KeyEvent.KEYCODE_POWER,
             KeyEvent.KEYCODE_HOME,
-            KeyEvent.KEYCODE_APP_SWITCH,
-            KeyEvent.KEYCODE_BACK -> return false
+            KeyEvent.KEYCODE_APP_SWITCH -> return false
+            KeyEvent.KEYCODE_BACK -> {
+                // Physical keyboards on some ROMs translate Linux KEY_ESC (scancode 1) to BACK;
+                // forward that as VK_ESCAPE, and leave virtual/gesture BACK for OnBackPressed.
+                if (event.scanCode != 1) {
+                    if (event.isFromSource(InputDevice.SOURCE_MOUSE) ||
+                        event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) ||
+                        (event.flags and KeyEvent.FLAG_FALLBACK) != 0
+                    ) {
+                        return true
+                    }
+                    return false
+                }
+            }
+            KeyEvent.KEYCODE_FORWARD -> {
+                if (event.isFromSource(InputDevice.SOURCE_MOUSE) ||
+                    event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) ||
+                    (event.flags and KeyEvent.FLAG_FALLBACK) != 0
+                ) {
+                    return true
+                }
+            }
         }
-        if (down &&
-            event.keyCode == KeyEvent.KEYCODE_O &&
+
+        if (down && event.repeatCount == 0 &&
             event.isCtrlPressed && event.isAltPressed && event.isShiftPressed
         ) {
-            CustomUiBridge.nativeToggleSidebar()
-            overlayView.requestRedraw()
-            return true
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_O -> {
+                    CustomUiBridge.nativeToggleSidebar()
+                    overlayView.requestRedraw()
+                    return true
+                }
+                KeyEvent.KEYCODE_Q -> {
+                    mouseController.toggleCapture()
+                    return true
+                }
+            }
         }
-        if (viewOnlyMode) return false
+
         val h = sessionHandle
         if (h == 0L) return false
         val vk = AndroidKeymap.toVk(event)
         if (vk != 0) {
-            // Virtual keyboard events carry Shift only in metaState, not as discrete Shift keys.
+            // Even in View-Only mode, consume hardware keys (including Esc) so they never trigger
+            // Android back navigation or pop the sidebar unexpectedly.
+            if (viewOnlyMode) return true
             val imeShift = event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD &&
                 event.isShiftPressed && vk != 0xA0 && vk != 0xA1
             if (down && imeShift) NativeBridge.nativeSendKey(h, 0xA0, true, 0)
             NativeBridge.nativeSendKey(h, vk, down, 0)
             if (!down && imeShift) NativeBridge.nativeSendKey(h, 0xA0, false, 0)
+            val hardware = event.deviceId != KeyCharacterMap.VIRTUAL_KEYBOARD &&
+                !event.isFromSource(InputDevice.SOURCE_GAMEPAD)
+            if (KeyCaptureService.isConnected() && hardware && !KeyEvent.isModifierKey(event.keyCode)) {
+                if (down && event.repeatCount == 0) {
+                    armKeyRepeat(h, vk)
+                } else if (!down && vk == repeatVk) {
+                    cancelKeyRepeat()
+                }
+            }
             return true
         }
         return false
@@ -1049,37 +1225,54 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 "open_accessibility_settings" -> {
                     startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 }
-                "toggle_soft_keyboard" -> overlayView.showSoftKeyboard()
+                "toggle_soft_keyboard" -> overlayView.showSoftKeyboard(forStream = true)
                 "send_special_key" -> sendSpecialCombo(obj.optString("combo"))
                 "update_stream_policy" -> {
                     val h = sessionHandle
-                    if (h != 0L && hostSupportsStreamPolicy) {
-                        NativeBridge.nativeSetStreamPolicy(
-                            h,
-                            obj.optInt("max_fps", 0),
-                            obj.optInt("scale_pct", 0),
-                            obj.optInt("bandwidth_mode", 0),
-                            obj.optInt("target_kbps", 0)
-                        )
+                    if (h != 0L) {
+                        val maxFps = obj.optInt("max_fps", 0)
+                        val scalePct = obj.optInt("scale_pct", 0)
+                        val bandwidthMode = obj.optInt("bandwidth_mode", 0)
+                        val targetKbps = obj.optInt("target_kbps", 0)
+                        val panelHz = panelRefreshRateHz().roundToInt().coerceIn(30, 240)
+                        val desiredHz = if (maxFps > 0) min(maxFps, panelHz) else panelHz
+                        if (desiredHz != currentStreamHz && streamModeWidth > 0 && streamModeHeight > 0) {
+                            currentStreamHz = desiredHz
+                            pinStreamDisplayRate(desiredHz.toFloat())
+                            NativeBridge.nativeRequestMode(
+                                h,
+                                streamModeWidth,
+                                streamModeHeight,
+                                desiredHz,
+                                desiredHz * 1000,
+                                -1,
+                                -1
+                            )
+                        }
+                        if (hostSupportsStreamPolicy) {
+                            NativeBridge.nativeSetStreamPolicy(
+                                h,
+                                maxFps,
+                                scalePct,
+                                bandwidthMode,
+                                targetKbps
+                            )
+                        }
                     }
                 }
                 "set_mouse_mode" -> {
                     gameCaptureMode = obj.optBoolean("game_capture", false)
-                    if (!gameCaptureMode &&
-                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                        overlayView.hasPointerCapture()
-                    ) {
-                        overlayView.releasePointerCapture()
-                    }
+                    mouseController.onMouseModeChanged()
+                }
+                "set_touch_mode" -> {
+                    touchModePref = obj.optString("touch_mode", "touchscreen").ifBlank { "touchscreen" }
+                    touchController.reset()
                 }
                 "set_view_only" -> {
                     viewOnlyMode = obj.optBoolean("enabled", false)
+                    mouseController.onViewOnlyChanged(viewOnlyMode)
                     if (viewOnlyMode) {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                            overlayView.hasPointerCapture()
-                        ) {
-                            overlayView.releasePointerCapture()
-                        }
+                        touchController.reset()
                         setClipboardSyncEnabled(sessionHandle, false)
                     }
                 }

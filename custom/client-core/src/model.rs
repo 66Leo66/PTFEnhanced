@@ -126,6 +126,31 @@ pub enum MouseMode {
     GameCapture,
 }
 
+/// Touchscreen input behavior on mobile/tablet clients, independent of [`MouseMode`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TouchMode {
+    /// Multi-touch passthrough when the host supports touch (falls back to Trackpad otherwise).
+    #[default]
+    Touchscreen,
+    /// Relative laptop-style trackpad with tap/drag/two-finger gestures.
+    Trackpad,
+    /// Direct absolute pointer that jumps to the finger with tap/two-finger gestures.
+    DirectPointer,
+}
+
+impl TouchMode {
+    pub const ALL: [Self; 3] = [Self::Touchscreen, Self::Trackpad, Self::DirectPointer];
+
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Touchscreen => "touchscreen",
+            Self::Trackpad => "trackpad",
+            Self::DirectPointer => "direct_pointer",
+        }
+    }
+}
+
 /// Live performance stats overlay tier.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -277,6 +302,9 @@ pub struct StreamPrefs {
     pub hevc_444: bool,
     #[serde(default)]
     pub mouse_mode: MouseMode,
+    /// Touchscreen input mode on mobile clients, independent of `mouse_mode`.
+    #[serde(default)]
+    pub touch_mode: TouchMode,
     #[serde(default = "default_true")]
     pub clipboard_sync: bool,
     #[serde(default)]
@@ -311,6 +339,7 @@ impl Default for StreamPrefs {
             quality_scale: DrsMode::Auto,
             hevc_444: false,
             mouse_mode: MouseMode::Desktop,
+            touch_mode: TouchMode::Touchscreen,
             clipboard_sync: true,
             microphone_enabled: false,
             stats_hud: StatsHudMode::Off,

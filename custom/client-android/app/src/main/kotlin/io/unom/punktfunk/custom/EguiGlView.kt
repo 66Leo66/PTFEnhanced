@@ -4,11 +4,11 @@ import android.content.Context
 import android.graphics.PixelFormat
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
 import android.view.Choreographer
-import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.inputmethod.BaseInputConnection
@@ -33,16 +33,25 @@ class EguiGlView(
     private val onActions: (String) -> Unit,
     private val onStreamTouch: (MotionEvent) -> Unit = {},
     private val onStreamMouse: (MotionEvent) -> Unit = {},
+    private val onStreamMouseTouch: (MotionEvent) -> Unit = {},
     private val onStreamCapturedMouse: (MotionEvent) -> Unit = {},
     private val shouldRouteKeysToStream: () -> Boolean = { false },
     private val onStreamText: (String) -> Unit = {},
-    private val onStreamKey: (KeyEvent) -> Boolean = { false }
+    private val onStreamKey: (KeyEvent) -> Boolean = { false },
+    private val onOverlayFlagsChanged: (inStream: Boolean, sidebarOpen: Boolean) -> Unit = { _, _ -> }
 ) : GLSurfaceView(context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val vsyncPending = AtomicBoolean(false)
     private var primaryPointerId = -1
+    @Volatile
     private var lastWantsKeyboard = false
+    @Volatile
+    private var streamImeRequested = false
+    @Volatile
+    private var lastInStream = false
+    @Volatile
+    private var lastSidebarOpen = false
     private var overlayOwnsGesture = true
 
     private val vsyncCallback = Choreographer.FrameCallback {
@@ -69,15 +78,34 @@ class EguiGlView(
         requestRender()
     }
 
-    fun showSoftKeyboard() {
+    fun setStreamingUnbuffered(active: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            requestUnbufferedDispatch(if (active) STREAM_UNBUFFERED_SOURCES else 0)
+        }
+        if (!active) {
+            streamImeRequested = false
+        }
+    }
+
+    fun isStreamImeOpen(): Boolean = streamImeRequested
+
+    fun isOverlaySidebarOpen(): Boolean = lastSidebarOpen
+
+    fun showSoftKeyboard(forStream: Boolean = false) {
+        if (forStream) {
+            streamImeRequested = true
+        }
         requestFocus()
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.restartInput(this)
         imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
     }
 
     fun hideSoftKeyboard() {
+        streamImeRequested = false
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         imm.hideSoftInputFromWindow(windowToken, 0)
+        imm.restartInput(this)
     }
 
     override fun onPause() {
@@ -86,20 +114,19 @@ class EguiGlView(
         super.onPause()
     }
 
-    override fun onCheckIsTextEditor(): Boolean = true
+    override fun onCheckIsTextEditor(): Boolean {
+        if (shouldRouteKeysToStream()) {
+            return streamImeRequested || lastWantsKeyboard
+        }
+        return true
+    }
 
     private fun routeToStream(): Boolean = shouldRouteKeysToStream() && !lastWantsKeyboard
 
-    private fun isPhysicalMouse(event: MotionEvent): Boolean {
-        if (event.isFromSource(InputDevice.SOURCE_MOUSE) ||
-            event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
-        ) {
-            return true
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        if (shouldRouteKeysToStream() && !streamImeRequested && !lastWantsKeyboard) {
+            return null
         }
-        return event.pointerCount > 0 && event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
-    }
-
-    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_ACTION_DONE
         return object : BaseInputConnection(this, false) {
@@ -151,6 +178,18 @@ class EguiGlView(
                 return super.sendKeyEvent(event)
             }
         }
+    }
+
+    override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean {
+        if (routeToStream() && !streamImeRequested && onStreamKey(event)) {
+            return true
+        }
+        if (keyCode == KeyEvent.KEYCODE_BACK && streamImeRequested && event.action == KeyEvent.ACTION_UP) {
+            streamImeRequested = false
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.restartInput(this)
+        }
+        return super.onKeyPreIme(keyCode, event)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
@@ -216,7 +255,11 @@ class EguiGlView(
     }
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
-        if (isPhysicalMouse(event)) {
+        if (isPhysicalMouseEvent(event)) {
+            if (lastInStream && !lastSidebarOpen) {
+                onStreamMouse(event)
+                return true
+            }
             val density = resources.displayMetrics.density.coerceAtLeast(1f)
             val consumed = CustomUiBridge.nativeOverlayConsumesPointer(
                 event.x / density,
@@ -234,19 +277,23 @@ class EguiGlView(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
         val action = event.actionMasked
-        val isMouse = isPhysicalMouse(event)
+        val isMouse = isPhysicalMouseEvent(event)
 
         if (action == MotionEvent.ACTION_DOWN) {
-            overlayOwnsGesture = CustomUiBridge.nativeOverlayConsumesPointer(
-                event.x / density,
-                event.y / density,
-                isMouse
-            )
+            overlayOwnsGesture = if (isMouse && lastInStream && !lastSidebarOpen) {
+                false
+            } else {
+                CustomUiBridge.nativeOverlayConsumesPointer(
+                    event.x / density,
+                    event.y / density,
+                    isMouse
+                )
+            }
         }
 
         if (!overlayOwnsGesture) {
             if (isMouse) {
-                onStreamMouse(event)
+                onStreamMouseTouch(event)
             } else {
                 onStreamTouch(event)
             }
@@ -539,6 +586,13 @@ class EguiGlView(
                 }
             }
 
+            val inStream = (flags and FLAG_IN_STREAM) != 0
+            val sidebarOpen = (flags and FLAG_SIDEBAR_OPEN) != 0
+            if (inStream != lastInStream || sidebarOpen != lastSidebarOpen) {
+                lastInStream = inStream
+                lastSidebarOpen = sidebarOpen
+                mainHandler.post { onOverlayFlagsChanged(inStream, sidebarOpen) }
+            }
             syncKeyboardState((flags and FLAG_WANTS_KEYBOARD) != 0)
             scheduleRepaint(repaintDelayMs)
         }
@@ -624,7 +678,9 @@ class EguiGlView(
         private const val PACKET_MAGIC = 0x31474650
         private const val HEADER_BYTES = 28
         private const val VERTEX_STRIDE = 20
-        private const val FLAG_WANTS_KEYBOARD = 1
+        private const val FLAG_WANTS_KEYBOARD = 1 shl 0
+        private const val FLAG_IN_STREAM = 1 shl 1
+        private const val FLAG_SIDEBAR_OPEN = 1 shl 2
 
         private const val VERTEX_SHADER = """#version 300 es
 precision highp float;

@@ -52,6 +52,15 @@ object NativeBridge {
     external fun nativeVideoSurfaceSize(handle: Long, width: Int, height: Int)
     external fun nativeVideoDrain(handle: Long, on: Boolean)
     external fun nativeStopVideo(handle: Long)
+    external fun nativeRequestMode(
+        handle: Long,
+        width: Int,
+        height: Int,
+        refreshHz: Int,
+        refreshMhz: Int,
+        viewWidth: Int,
+        viewHeight: Int
+    ): Boolean
 
     external fun nativeSetVideoStatsEnabled(handle: Long, enabled: Boolean)
     external fun nativeVideoStatsLines(
@@ -71,6 +80,9 @@ object NativeBridge {
     external fun nativeStopMic(handle: Long)
 
     external fun nativeHostSupportsTouch(handle: Long): Boolean
+    external fun nativeCursorChannel(handle: Long): Boolean
+    external fun nativeNextCursorState(handle: Long): IntArray?
+    external fun nativeNextCursorShape(handle: Long): IntArray?
     external fun nativeSetCursorRender(handle: Long, clientDraws: Boolean)
     external fun nativeSendTouch(
         handle: Long,
@@ -89,6 +101,7 @@ object NativeBridge {
         surfaceHeight: Int
     )
     external fun nativeSendPointerMove(handle: Long, dx: Int, dy: Int)
+    external fun nativeSendMouseCounts(handle: Long, dx: Int, dy: Int, timeUs: Long)
     external fun nativeSendPointerButton(handle: Long, button: Int, down: Boolean)
     external fun nativeSendNormalizedScroll(
         handle: Long,

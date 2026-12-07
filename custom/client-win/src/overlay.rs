@@ -680,6 +680,7 @@ impl PtfEnhancedOverlay {
                         CustomStreamCommand::SetMouseCapture(mode == MouseMode::GameCapture),
                     );
                 }
+                UiAction::SetTouchMode(_) => {}
                 UiAction::SetViewOnly(on) => {
                     self.ui_state.overlay.live_prefs.view_only = on;
                     self.pending_custom

@@ -24,6 +24,9 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
     private var currentHostName = ""
     private var currentRouteLabel = ""
     private var currentDrsScalePct: UInt8 = 100
+    private var currentStreamWidth: UInt32 = 0
+    private var currentStreamHeight: UInt32 = 0
+    private var currentStreamHz: UInt32 = 60
     private var currentStatsTier = "off"
     private var currentViewOnly = false
     private var currentMicEnabled = false
@@ -68,6 +71,16 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
                 let bwMode = UInt8(obj["bandwidth_mode"] as? Int ?? 0)
                 let targetKbps = UInt32(obj["target_kbps"] as? Int ?? 0)
                 currentDrsScalePct = scalePct == 0 ? 100 : scalePct
+                let panelMaxFps = UInt32(hostVC?.view.window?.screen.maximumFramesPerSecond ?? 60)
+                let desiredHz = maxFps > 0 ? min(maxFps, max(panelMaxFps, 60)) : max(panelMaxFps, 60)
+                if desiredHz != currentStreamHz && currentStreamWidth > 0 && currentStreamHeight > 0 {
+                    currentStreamHz = desiredHz
+                    connection?.requestMode(
+                        width: currentStreamWidth,
+                        height: currentStreamHeight,
+                        refreshHz: desiredHz
+                    )
+                }
                 _ = connection?.setStreamPolicy(
                     maxFps: maxFps,
                     scalePct: scalePct,
@@ -144,6 +157,9 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         let height = reqHeight > 0 ? (reqHeight & ~1) : max(nativeH, 720)
         let panelMaxFps = UInt32(hostVC?.view.window?.screen.maximumFramesPerSecond ?? 60)
         let refreshHz = maxFps > 0 ? maxFps : max(panelMaxFps, 60)
+        currentStreamWidth = width
+        currentStreamHeight = height
+        currentStreamHz = refreshHz
 
         var effective = EffectiveSettings()
         effective.width = Int(width)

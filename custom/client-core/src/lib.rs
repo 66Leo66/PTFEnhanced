@@ -22,6 +22,6 @@ pub use failover::{
 pub use model::{
     AppSettings, BandwidthMode, ClientConfigData, CredentialTtlChoice, DisplayModePref, DrsMode,
     DrsScale, EasyTierNetworkProfile, HostAddress, HostEntry, MouseMode, ResolutionPref,
-    StatsHudMode, StreamPrefs, TargetFps, UiLanguage, DEFAULT_PUNKTFUNK_PORT,
+    StatsHudMode, StreamPrefs, TargetFps, TouchMode, UiLanguage, DEFAULT_PUNKTFUNK_PORT,
 };
 pub use store::ClientStore;

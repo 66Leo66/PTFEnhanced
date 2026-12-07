@@ -194,6 +194,7 @@ impl DrsController {
         user_max_fps: Option<u32>,
     ) -> bool {
         let prev = self.current();
+        let prev_ceiling = self.ceiling_fps();
         self.mode = mode;
         self.bandwidth_mode = bandwidth_mode;
         self.user_max_fps = user_max_fps;
@@ -207,7 +208,11 @@ impl DrsController {
                 self.clean_windows = 0;
             }
             DrsMode::Auto => {
-                if self.fps_cap > ceiling || matches!(bandwidth_mode, BandwidthMode::Fixed(_)) {
+                // Honour both tightening and lifting of the user's explicit FPS ceiling.
+                if self.fps_cap > ceiling
+                    || (ceiling > prev_ceiling && self.fps_cap >= prev_ceiling)
+                    || matches!(bandwidth_mode, BandwidthMode::Fixed(_))
+                {
                     self.fps_cap = ceiling;
                 }
                 if matches!(bandwidth_mode, BandwidthMode::Fixed(_)) {
@@ -222,10 +227,14 @@ impl DrsController {
 
     /// Update native mode when the session display genuinely changes.
     pub fn set_native_mode(&mut self, width: u32, height: u32, fps: u32) {
+        let prev_ceiling = self.ceiling_fps();
         self.native_width = width.max(320);
         self.native_height = height.max(180);
         self.native_fps = fps.max(30);
-        self.fps_cap = self.fps_cap.min(self.ceiling_fps());
+        let next_ceiling = self.ceiling_fps();
+        if self.fps_cap >= prev_ceiling || self.fps_cap > next_ceiling {
+            self.fps_cap = next_ceiling;
+        }
     }
 
     /// Consume one 750 ms ABR window output. Returns `Some(new_state)` when scale or FPS changes.
@@ -426,5 +435,24 @@ mod tests {
 
         let (direct_fixed, _) = filter_codecs_for_policy(all, false, false);
         assert_ne!(direct_fixed & CODEC_PYROWAVE, 0);
+    }
+
+    #[test]
+    fn raising_fps_ceiling_and_native_mode_lifts_auto_fps_cap() {
+        let mut ctrl = DrsController::new(1920, 1080, 60);
+        ctrl.apply_policy(DrsMode::Auto, BandwidthMode::Auto, Some(60));
+        assert_eq!(ctrl.current().fps_cap, 60);
+
+        // Raising user ceiling and switching host display to 120 Hz lifts fps_cap immediately.
+        ctrl.set_native_mode(1920, 1080, 120);
+        assert_eq!(ctrl.current().fps_cap, 60);
+        assert!(ctrl.apply_policy(DrsMode::Auto, BandwidthMode::Auto, Some(120)));
+        assert_eq!(ctrl.current().fps_cap, 120);
+
+        // Order reversed (policy first, then Reconfigure mode switch) also lands on 120.
+        let mut ctrl2 = DrsController::new(1920, 1080, 60);
+        ctrl2.apply_policy(DrsMode::Auto, BandwidthMode::Auto, Some(120));
+        ctrl2.set_native_mode(1920, 1080, 120);
+        assert_eq!(ctrl2.current().fps_cap, 120);
     }
 }

@@ -14,6 +14,7 @@ object AndroidKeymap {
     }
 
     fun evdevToVk(scan: Int): Int = when (scan) {
+        1 -> 0x1B // KEY_ESC (some Android ROMs translate Esc to KEYCODE_BACK)
         in 2..10 -> 0x31 + (scan - 2)
         11 -> 0x30
         12 -> 0xBD

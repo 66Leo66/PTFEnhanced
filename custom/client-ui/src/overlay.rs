@@ -640,12 +640,14 @@ fn render_slide_over_sidebar(
                 );
                 ui.add_space(4.0);
                 let prev_mouse = state.overlay.live_prefs.mouse_mode;
+                let prev_touch = state.overlay.live_prefs.touch_mode;
                 let supports_policy = state.overlay.host_supports_stream_policy;
                 if render_in_stream_prefs_controls(
                     ui,
                     lang,
                     &mut state.overlay.live_prefs,
                     supports_policy,
+                    state.platform.is_mobile(),
                 ) {
                     if supports_policy {
                         actions.push(UiAction::UpdateLiveStreamPrefs(
@@ -654,6 +656,9 @@ fn render_slide_over_sidebar(
                     }
                     if state.overlay.live_prefs.mouse_mode != prev_mouse {
                         actions.push(UiAction::SetMouseMode(state.overlay.live_prefs.mouse_mode));
+                    }
+                    if state.overlay.live_prefs.touch_mode != prev_touch {
+                        actions.push(UiAction::SetTouchMode(state.overlay.live_prefs.touch_mode));
                     }
                 }
 
