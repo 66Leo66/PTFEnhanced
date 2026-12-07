@@ -11,6 +11,7 @@ import android.text.InputType
 import android.view.Choreographer
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.WindowInsets
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -82,8 +83,10 @@ class EguiGlView(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             requestUnbufferedDispatch(if (active) STREAM_UNBUFFERED_SOURCES else 0)
         }
-        if (!active) {
-            streamImeRequested = false
+        streamImeRequested = false
+        if (active) {
+            lastWantsKeyboard = false
+            mainHandler.post { hideSoftKeyboard() }
         }
     }
 
@@ -105,7 +108,17 @@ class EguiGlView(
         streamImeRequested = false
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         imm.hideSoftInputFromWindow(windowToken, 0)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            windowInsetsController?.hide(WindowInsets.Type.ime())
+        }
         imm.restartInput(this)
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (hasWindowFocus && shouldRouteKeysToStream() && !streamImeRequested && !lastWantsKeyboard) {
+            hideSoftKeyboard()
+        }
     }
 
     override fun onPause() {
@@ -114,17 +127,14 @@ class EguiGlView(
         super.onPause()
     }
 
-    override fun onCheckIsTextEditor(): Boolean {
-        if (shouldRouteKeysToStream()) {
-            return streamImeRequested || lastWantsKeyboard
-        }
-        return true
-    }
+    // Only claim text-editor status when an egui input or explicit sidebar soft keyboard is active;
+    // returning true unconditionally causes GBoard to attach its hardware-keyboard toolbar pill.
+    override fun onCheckIsTextEditor(): Boolean = streamImeRequested || lastWantsKeyboard
 
     private fun routeToStream(): Boolean = shouldRouteKeysToStream() && !lastWantsKeyboard
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
-        if (shouldRouteKeysToStream() && !streamImeRequested && !lastWantsKeyboard) {
+        if (!streamImeRequested && !lastWantsKeyboard) {
             return null
         }
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS

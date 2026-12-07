@@ -61,9 +61,9 @@ const RAMP_LOSS_SLACK_PCT: u64 = 5;
 const RAMP_CEILING_PCT: u32 = 70;
 /// The session opens at this share of what the ramp proved.
 const RAMP_START_PCT: u32 = 50;
-/// What a clean picture wants, as a divisor of the stream-shape cap: 0.15 bpp
-/// against the cap's 0.75.
-const MODE_RATE_DIV: u32 = 5;
+/// What a crisp picture wants, as a divisor of the stream-shape cap: 0.25 bpp
+/// against the cap's 0.75 (still bounded by half of the proven link rate).
+const MODE_RATE_DIV: u32 = 3;
 /// Arrivals quiet this long mean the step has drained out of the receive
 /// buffer and the next step measures its own bytes, not the last one's.
 const RAMP_DRAIN_MS: u64 = 20;
@@ -1859,9 +1859,9 @@ mod tests {
 
         let cap_1080p60 =
             super::super::stream_ceiling_kbps(1920, 1080, 60, CODEC_HEVC, 8, CHROMA_IDC_420);
-        // A fat link: the mode's own want binds, at ~0.15 bpp.
-        assert_eq!(ramp_start_kbps(400_000, cap_1080p60), cap_1080p60 / 5);
-        assert!((18_000..20_000).contains(&ramp_start_kbps(400_000, cap_1080p60)));
+        // A fat link: the mode's own want binds, at ~0.25 bpp.
+        assert_eq!(ramp_start_kbps(400_000, cap_1080p60), cap_1080p60 / 3);
+        assert!((30_000..33_000).contains(&ramp_start_kbps(400_000, cap_1080p60)));
         // A 12.5 Mbps wall: half of what was delivered binds instead.
         assert_eq!(ramp_start_kbps(12_500, cap_1080p60), 6_250);
     }

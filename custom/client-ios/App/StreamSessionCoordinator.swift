@@ -112,7 +112,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
     // MARK: - Stream Lifecycle
 
     private func launchStream(_ obj: [String: Any]) {
-        teardownStream(deliberate: true, errorMsg: "")
+        teardownStream(deliberate: true, errorMsg: "", notifyRust: false)
 
         connectGeneration &+= 1
         let gen = connectGeneration
@@ -187,6 +187,11 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         let identity: ClientIdentity? =
             (!certPem.isEmpty && !keyPem.isEmpty) ? ClientIdentity(certPEM: certPem, keyPEM: keyPem) : nil
 
+        hostName.withCString { hostC in
+            routeLabel.withCString { routeC in
+                pf_custom_ios_set_in_stream(true, hostC, routeC)
+            }
+        }
         pf_custom_ios_set_stream_stage(1)
         eguiView?.requestRedraw()
 
@@ -333,7 +338,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         startStatsTimer()
     }
 
-    func teardownStream(deliberate: Bool, errorMsg: String) {
+    func teardownStream(deliberate: Bool, errorMsg: String, notifyRust: Bool = true) {
         connectGeneration &+= 1
         statsTimer?.invalidate()
         statsTimer = nil
@@ -369,14 +374,16 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
 
         UIApplication.shared.isIdleTimerDisabled = false
 
-        if deliberate {
-            "".withCString { empty in
-                pf_custom_ios_set_in_stream(false, empty, empty)
+        if notifyRust {
+            if deliberate {
+                "".withCString { empty in
+                    pf_custom_ios_set_in_stream(false, empty, empty)
+                }
+            } else {
+                errorMsg.withCString { pf_custom_ios_on_stream_ended($0) }
             }
-        } else {
-            errorMsg.withCString { pf_custom_ios_on_stream_ended($0) }
+            eguiView?.requestRedraw()
         }
-        eguiView?.requestRedraw()
     }
 
     // MARK: - Live Mid-Stream Controls

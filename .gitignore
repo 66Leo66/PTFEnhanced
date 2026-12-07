@@ -55,3 +55,7 @@ __pycache__/
 
 # Editor state; the VS Code Swift extension regenerates launch.json
 .vscode/
+
+# CI-fetched bundled Simplified Chinese font for the iOS IPA
+custom/client-ios/App/Resources/*.otf
+custom/client-ios/App/Resources/*.ttf

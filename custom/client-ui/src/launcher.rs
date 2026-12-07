@@ -218,62 +218,33 @@ fn render_top_bar(
                         let s = et_status(&p.id);
                         (!matches!(s, EasyTierStatus::Idle)).then_some((p.name.as_str(), s))
                     }) {
-                        let (txt, bg, fg) = match st {
+                        let (state_txt, bg, fg) = match st {
                             EasyTierStatus::Active => (
-                                if compact {
-                                    tr(lang, "ET Active", "ET 运行中").to_string()
-                                } else {
-                                    match lang {
-                                        Lang::En => format!("EasyTier · {name} Active"),
-                                        Lang::ZhCn => format!("EasyTier · {name} 运行中"),
-                                    }
-                                },
+                                tr(lang, "Active", "运行中").to_string(),
                                 theme::SUCCESS_BG,
                                 theme::SUCCESS_FG,
                             ),
                             EasyTierStatus::ManualWarm => (
-                                if compact {
-                                    tr(lang, "ET Warm", "ET 已预热").to_string()
-                                } else {
-                                    match lang {
-                                        Lang::En => format!("EasyTier · {name} Warm"),
-                                        Lang::ZhCn => format!("EasyTier · {name} 已预热"),
-                                    }
-                                },
+                                tr(lang, "Warm", "已预热").to_string(),
                                 theme::SUCCESS_BG,
                                 theme::SUCCESS_FG,
                             ),
                             EasyTierStatus::Warm { remaining_secs } => (
-                                if compact {
-                                    format_warm_secs(lang, remaining_secs, true)
-                                } else {
-                                    match lang {
-                                        Lang::En => {
-                                            format!("EasyTier · {name} Warm ({remaining_secs}s)")
-                                        }
-                                        Lang::ZhCn => {
-                                            format!("EasyTier · {name} 保活 ({remaining_secs}秒)")
-                                        }
-                                    }
-                                },
+                                format_warm_secs(lang, remaining_secs, true),
                                 theme::WARNING_BG,
                                 theme::WARNING_FG,
                             ),
                             EasyTierStatus::Starting => (
-                                if compact {
-                                    "ET...".to_string()
-                                } else {
-                                    match lang {
-                                        Lang::En => format!("EasyTier · {name} Starting"),
-                                        Lang::ZhCn => format!("EasyTier · {name} 启动中"),
-                                    }
-                                },
+                                tr(lang, "Starting", "启动中").to_string(),
                                 theme::PRIMARY_CONTAINER,
                                 theme::ON_PRIMARY_CONTAINER,
                             ),
                             EasyTierStatus::Idle => unreachable!(),
                         };
-                        status_badge(ui, "◈", &txt, bg, fg);
+                        status_badge(ui, "◈", &state_txt, bg, fg);
+                        if !compact {
+                            mono_pill(ui, "ET", name);
+                        }
                     }
                 });
             });
@@ -485,23 +456,18 @@ fn render_host_card(
 
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            let disp_tag = match &host.default_stream_prefs.display_mode {
+            match &host.default_stream_prefs.display_mode {
                 DisplayModePref::VirtualExclusive => {
-                    let res = host.default_stream_prefs.resolution.label();
-                    match lang {
-                        Lang::En => format!("Virtual · {res}"),
-                        Lang::ZhCn => format!("虚拟屏 · {res}"),
+                    mono_pill(ui, "🖵", tr(lang, "Virtual", "虚拟屏"));
+                    mono_pill(ui, "▣", &host.default_stream_prefs.resolution.label());
+                }
+                DisplayModePref::ExistingMonitor { connector } => {
+                    mono_pill(ui, "🖵", tr(lang, "Host Monitor", "主机现有屏"));
+                    if let Some(c) = connector.as_deref().filter(|s| !s.trim().is_empty()) {
+                        mono_pill(ui, "◫", c);
                     }
                 }
-                DisplayModePref::ExistingMonitor { connector } => match connector.as_deref() {
-                    Some(c) if !c.trim().is_empty() => match lang {
-                        Lang::En => format!("Monitor · {c}"),
-                        Lang::ZhCn => format!("物理屏 · {c}"),
-                    },
-                    _ => tr(lang, "Existing Monitor", "主机现有屏").to_string(),
-                },
-            };
-            mono_pill(ui, "🖵", &disp_tag);
+            }
             if host.default_stream_prefs.view_only {
                 status_badge(
                     ui,
@@ -614,7 +580,7 @@ fn render_credential_badge(ui: &mut Ui, lang: Lang, host: &HostEntry, now_unix: 
         status_badge(
             ui,
             "✓",
-            tr(lang, "Paired · No Expire", "已配对 · 永久"),
+            tr(lang, "Paired (Permanent)", "已配对（永久）"),
             theme::SUCCESS_BG,
             theme::SUCCESS_FG,
         );
@@ -854,10 +820,11 @@ fn render_host_detail(
                                 status_badge(
                                     ui,
                                     "◈",
-                                    &format!("EasyTier · {net_name}"),
+                                    "EasyTier",
                                     theme::SUCCESS_BG,
                                     theme::SUCCESS_FG,
                                 );
+                                mono_pill(ui, "◎", net_name);
                                 mono_pill(ui, "●", &format!("{et_ip}:{port}"));
                                 if let Some(note) = label.as_deref().filter(|s| !s.is_empty()) {
                                     ui.label(RichText::new(note).color(theme::TEXT_MUTED));
@@ -2432,21 +2399,21 @@ fn render_et_telemetry_panel(
                                 &format!("{}: {}", tr(lang, "Proto", "协议"), peer.tunnel_proto),
                             );
                             if let Some(lat) = peer.latency_ms {
-                                let loss_part = peer
-                                    .loss_rate
-                                    .map(|l| format!(" · {:.1}%", l * 100.0))
-                                    .unwrap_or_default();
-                                mono_pill(ui, "⏱", &format!("{lat:.1} ms{loss_part}"));
+                                mono_pill(ui, "⏱", &format!("{lat:.1} ms"));
                             }
-                            mono_pill(
-                                ui,
-                                "↓↑",
-                                &format!(
-                                    "↓{} / ↑{}",
-                                    format_bytes(peer.rx_bytes),
-                                    format_bytes(peer.tx_bytes)
-                                ),
-                            );
+                            if let Some(loss) = peer.loss_rate {
+                                mono_pill(
+                                    ui,
+                                    "!",
+                                    &format!(
+                                        "{} {:.1}%",
+                                        tr(lang, "Loss", "丢包"),
+                                        loss * 100.0
+                                    ),
+                                );
+                            }
+                            mono_pill(ui, "↓", &format_bytes(peer.rx_bytes));
+                            mono_pill(ui, "↑", &format_bytes(peer.tx_bytes));
                             if peer.kcp_input {
                                 status_badge(
                                     ui,

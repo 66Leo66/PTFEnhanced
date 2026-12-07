@@ -186,14 +186,12 @@ fn render_desktop_window_bar(
                     );
                 }
                 if state.overlay.connecting_stage.is_none() && (t.fps > 0 || t.rtt_ms > 0) {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} ms · {} FPS · {:.1} Mbps",
-                            t.rtt_ms, t.fps, t.bitrate_mbps
-                        ))
-                        .monospace()
-                        .size(11.5)
-                        .color(theme::TEXT_MUTED),
+                    inline_metric_chip(ui, tr(lang, "RTT", "延迟"), &format!("{} ms", t.rtt_ms));
+                    inline_metric_chip(ui, "FPS", &format!("{}", t.fps));
+                    inline_metric_chip(
+                        ui,
+                        tr(lang, "Rate", "码率"),
+                        &format!("{:.1} Mbps", t.bitrate_mbps),
                     );
                 }
 
@@ -352,59 +350,73 @@ fn render_stats_hud(ctx: &egui::Context, state: &AppUiState, top_bar_h: f32) {
         .interactable(false)
         .show(ctx, |ui| {
             Frame::new()
-                .fill(Color32::from_rgba_premultiplied(0x0D, 0x10, 0x15, 0xCC))
+                .fill(Color32::from_rgba_premultiplied(0x0D, 0x10, 0x15, 0xD8))
                 .stroke(Stroke::new(1.0, theme::OUTLINE_STRONG))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(10, 6))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    if show_view_only_pill {
-                        status_badge(
-                            ui,
-                            "👁",
-                            tr(lang, "View-Only Mode", "仅观看模式"),
-                            theme::WARNING_BG,
-                            theme::WARNING_FG,
-                        );
-                    }
-                    if mode != StatsHudMode::Off {
-                        let summary = if overlay.host_supports_stream_policy {
-                            format!(
-                                "● {} · {} ms · {} FPS · {:.1} Mbps · {}%",
-                                t.route_label,
-                                t.rtt_ms,
-                                t.fps,
-                                t.bitrate_mbps,
-                                t.drs_scale_pct.max(50),
-                            )
-                        } else {
-                            format!(
-                                "● {} · {} ms · {} FPS · {:.1} Mbps",
-                                t.route_label, t.rtt_ms, t.fps, t.bitrate_mbps,
-                            )
-                        };
-                        let codec_label = if t.codec.is_empty() { "—" } else { &t.codec };
-                        ui.label(
-                            RichText::new(summary)
-                                .monospace()
-                                .size(12.0)
-                                .color(theme::TEXT_PRIMARY),
-                        );
-                        if mode == StatsHudMode::Detailed {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}: {} · {}: {:.1} ms · {}: {:.2}% · FEC: {}%",
-                                    tr(lang, "Codec", "编码"),
-                                    codec_label,
-                                    tr(lang, "Decode", "解码"),
-                                    t.decode_ms,
-                                    tr(lang, "Loss", "丢包"),
-                                    t.loss_pct,
-                                    t.fec_pct
-                                ))
-                                .monospace()
-                                .size(11.5)
-                                .color(theme::TEXT_MUTED),
+                    ui.horizontal(|ui| {
+                        if show_view_only_pill {
+                            status_badge(
+                                ui,
+                                "👁",
+                                tr(lang, "View-Only Mode", "仅观看模式"),
+                                theme::WARNING_BG,
+                                theme::WARNING_FG,
                             );
+                        }
+                        if mode != StatsHudMode::Off && !t.route_label.is_empty() {
+                            let route_icon = if t.route_label.contains("EasyTier") {
+                                "◈"
+                            } else {
+                                "⚡"
+                            };
+                            status_badge(
+                                ui,
+                                route_icon,
+                                &t.route_label,
+                                theme::PRIMARY_CONTAINER,
+                                theme::ON_PRIMARY_CONTAINER,
+                            );
+                        }
+                    });
+                    if mode != StatsHudMode::Off {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            hud_metric_cell(ui, tr(lang, "RTT", "延迟"), &format!("{} ms", t.rtt_ms));
+                            hud_metric_cell(ui, "FPS", &format!("{}", t.fps));
+                            hud_metric_cell(
+                                ui,
+                                tr(lang, "Bitrate", "码率"),
+                                &format!("{:.1} Mbps", t.bitrate_mbps),
+                            );
+                            if overlay.host_supports_stream_policy {
+                                hud_metric_cell(
+                                    ui,
+                                    tr(lang, "Scale", "缩放"),
+                                    &format!("{}%", t.drs_scale_pct.max(50)),
+                                );
+                            }
+                        });
+                        if mode == StatsHudMode::Detailed {
+                            let codec_label = if t.codec.is_empty() { "—" } else { &t.codec };
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                hud_metric_cell(ui, tr(lang, "Codec", "编码"), codec_label);
+                                hud_metric_cell(
+                                    ui,
+                                    tr(lang, "Decode", "解码"),
+                                    &format!("{:.1} ms", t.decode_ms),
+                                );
+                                hud_metric_cell(
+                                    ui,
+                                    tr(lang, "Loss", "丢包"),
+                                    &format!("{:.2}%", t.loss_pct),
+                                );
+                                hud_metric_cell(ui, "FEC", &format!("{}%", t.fec_pct));
+                            });
                         }
                     }
                 });
@@ -615,27 +627,40 @@ fn render_slide_over_sidebar(
                     }
                 });
             });
-            let header_stats = if state.overlay.host_supports_stream_policy {
-                format!(
-                    "📊  {} ms · {:.1} Mbps · {}% · {} FPS",
-                    t.rtt_ms,
-                    t.bitrate_mbps,
-                    t.drs_scale_pct.max(50),
-                    t.fps
-                )
+            ui.add_space(6.0);
+            let cols: usize = if state.overlay.host_supports_stream_policy {
+                4
             } else {
-                format!(
-                    "📊  {} ms · {:.1} Mbps · {} FPS",
-                    t.rtt_ms, t.bitrate_mbps, t.fps
-                )
+                3
             };
+            let gap = 6.0;
+            let avail_w = ui.available_width();
+            let tile_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(52.0);
+            let rate_txt = if t.bitrate_mbps >= 100.0 {
+                format!("{:.0}M", t.bitrate_mbps)
+            } else {
+                format!("{:.1}M", t.bitrate_mbps)
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                sidebar_metric_tile(
+                    ui,
+                    tile_w,
+                    tr(lang, "RTT", "延迟"),
+                    &format!("{}ms", t.rtt_ms),
+                );
+                sidebar_metric_tile(ui, tile_w, tr(lang, "Rate", "码率"), &rate_txt);
+                sidebar_metric_tile(ui, tile_w, "FPS", &format!("{}", t.fps));
+                if state.overlay.host_supports_stream_policy {
+                    sidebar_metric_tile(
+                        ui,
+                        tile_w,
+                        tr(lang, "Scale", "缩放"),
+                        &format!("{}%", t.drs_scale_pct.max(50)),
+                    );
+                }
+            });
             ui.add_space(4.0);
-            ui.label(
-                RichText::new(header_stats)
-                    .monospace()
-                    .size(11.5)
-                    .color(theme::TEXT_MUTED),
-            );
             ui.separator();
 
             ScrollArea::vertical().drag_to_scroll(true).show(ui, |ui| {
@@ -900,4 +925,70 @@ fn render_slide_over_sidebar(
                 }
             });
     }
+}
+
+fn inline_metric_chip(ui: &mut egui::Ui, label: &str, value: &str) {
+    Frame::new()
+        .fill(theme::SURFACE_HIGH)
+        .stroke(Stroke::new(1.0, theme::OUTLINE))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(7, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new(label).size(10.5).color(theme::TEXT_MUTED));
+                ui.label(
+                    RichText::new(value)
+                        .monospace()
+                        .size(11.5)
+                        .color(theme::TEXT_PRIMARY),
+                );
+            });
+        });
+}
+
+fn hud_metric_cell(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.label(RichText::new(label).size(9.5).color(theme::TEXT_MUTED));
+        ui.label(
+            RichText::new(value)
+                .monospace()
+                .size(12.0)
+                .strong()
+                .color(theme::TEXT_PRIMARY),
+        );
+    });
+}
+
+/// Fixed-height, non-wrapping telemetry tile so live value width changes never shift sidebar layout.
+fn sidebar_metric_tile(ui: &mut egui::Ui, width: f32, label: &str, value: &str) {
+    let inner_w = (width - 10.0).max(36.0);
+    Frame::new()
+        .fill(theme::SURFACE_LOW)
+        .stroke(Stroke::new(1.0, theme::OUTLINE))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(5, 5))
+        .show(ui, |ui| {
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.set_height(30.0);
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.add(
+                    egui::Label::new(RichText::new(label).size(10.0).color(theme::TEXT_MUTED))
+                        .truncate(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(value)
+                            .monospace()
+                            .size(12.0)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    )
+                    .truncate(),
+                );
+            });
+        });
 }

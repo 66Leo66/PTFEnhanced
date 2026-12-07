@@ -64,9 +64,17 @@ const SYSTEM_SYMBOL_CANDIDATES: &[&str] = &[
 pub fn install_fonts(ctx: &egui::Context, bundled_cjk_bytes: Option<Vec<u8>>) -> bool {
     let mut defs = FontDefinitions::default();
     let cjk = bundled_cjk_bytes
-        .map(|bytes| {
+        .and_then(|bytes| {
             let idx = select_sc_face_index(&bytes);
-            (bytes, idx)
+            if has_supported_outline_table(&bytes, idx) {
+                Some((bytes, idx))
+            } else {
+                tracing::warn!(
+                    face_index = idx,
+                    "bundled CJK font lacks glyf/CFF1 outlines — trying system fallbacks"
+                );
+                None
+            }
         })
         .or_else(|| load_first_cjk_font(SYSTEM_CJK_CANDIDATES));
 
@@ -118,6 +126,14 @@ fn load_first_cjk_font(candidates: &[&str]) -> Option<(Vec<u8>, u32)> {
         if p.is_file() {
             if let Ok(bytes) = std::fs::read(p) {
                 let face_index = select_sc_face_index(&bytes);
+                if !has_supported_outline_table(&bytes, face_index) {
+                    tracing::debug!(
+                        font = path,
+                        face_index,
+                        "skipping CJK font without glyf/CFF1 outlines"
+                    );
+                    continue;
+                }
                 tracing::info!(
                     font = path,
                     bytes = bytes.len(),
@@ -129,6 +145,31 @@ fn load_first_cjk_font(candidates: &[&str]) -> Option<(Vec<u8>, u32)> {
         }
     }
     None
+}
+
+/// True when the selected SFNT/TTC face contains a `glyf` or `CFF ` table that `ab_glyph` can
+/// rasterize (modern Apple `PingFang.ttc` builds can be CFF2-only).
+fn has_supported_outline_table(bytes: &[u8], face_index: u32) -> bool {
+    let face_off = if bytes.get(0..4) == Some(b"ttcf") {
+        let Some(off) = read_u32_be(bytes, 12 + (face_index as usize) * 4) else {
+            return false;
+        };
+        off as usize
+    } else {
+        0
+    };
+    let Some(num_tables) = read_u16_be(bytes, face_off + 4) else {
+        return false;
+    };
+    for t in 0..(num_tables as usize).min(128) {
+        let rec = face_off + 12 + t * 16;
+        if let Some(tag) = bytes.get(rec..rec + 4) {
+            if tag == b"glyf" || tag == b"CFF " {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn read_u16_be(bytes: &[u8], off: usize) -> Option<u16> {

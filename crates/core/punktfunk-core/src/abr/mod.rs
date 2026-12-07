@@ -590,6 +590,23 @@ impl Driver {
                 if let Some(kbps) = wall_kbps {
                     self.abr.note_measured_wall(ceiling_kbps, kbps);
                 }
+                // Desktop and browsing rarely saturate 75% of a 750 ms window, so once a
+                // capacity burst proves a fast LAN, lift straight to the mode's opening rate.
+                if !self.fixed
+                    && self.pin_kbps.is_none()
+                    && self.floor.is_none()
+                    && self.abr.last_cut().is_none()
+                {
+                    let delivered_kbps = wall_kbps.unwrap_or_else(|| {
+                        (u64::from(ceiling_kbps) * 10 / 7).min(u64::from(u32::MAX)) as u32
+                    });
+                    let want = probe::ramp_start_kbps(delivered_kbps, self.stream_cap_kbps);
+                    if want > self.abr.current_kbps {
+                        if let Some(kbps) = self.abr.start_from_measurement(want, now) {
+                            self.pending.push(Action::SetBitrate(kbps));
+                        }
+                    }
+                }
             }
         }
         // Skips video that landed under a suppressed report tick; `rebase`

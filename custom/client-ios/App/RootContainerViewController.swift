@@ -128,9 +128,17 @@ final class RootContainerViewController: UIViewController {
         }
     }
 
-    /// Resolve the system's Simplified Chinese UI font (PingFang SC) via CoreText so Chinese
-    /// glyphs render crisply without bundling a 15 MB TTF in the `.ipa`.
+    /// Load bundled Simplified Chinese static OTF/TTF first so `ab_glyph` rasterizes Chinese
+    /// glyphs reliably on every iOS version; fall back to CoreText only in local dev builds.
     private static func loadSystemCjkFontBytes() -> Data? {
+        for ext in ["otf", "ttf"] {
+            if let url = Bundle.main.url(forResource: "NotoSansSC-Regular", withExtension: ext),
+               let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+               !data.isEmpty
+            {
+                return data
+            }
+        }
         let baseFont = CTFontCreateUIFontForLanguage(.system, 16.0, "zh-Hans" as CFString)
             ?? CTFontCreateWithName("PingFangSC-Regular" as CFString, 16.0, nil)
         let fallback = CTFontCreateForString(baseFont, "中文主机设置" as CFString, CFRange(location: 0, length: 6))

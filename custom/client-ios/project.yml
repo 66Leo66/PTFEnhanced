@@ -16,6 +16,8 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: App
+        excludes:
+          - "Resources/.gitkeep"
     info:
       path: Config/Info.plist
     dependencies:

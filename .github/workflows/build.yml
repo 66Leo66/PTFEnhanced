@@ -322,16 +322,19 @@ jobs:
           PTF_BUILD_NUM: ${{ github.run_number }}
           EASYTIER_FEATURES: easytier-embed
         run: bash custom/packaging/build-ios-ipa.sh
-      - name: Verify IPA bundle and zero paid entitlements
+      - name: Verify IPA bundle, CJK font, and zero paid entitlements
         run: |
           IPA=$(ls dist/ptfenhanced-ios-arm64-*.ipa | head -n 1)
           test -s "$IPA"
           unzip -l "$IPA" | grep -q "Payload/PtfEnhancedIOS.app/PtfEnhancedIOS"
+          unzip -l "$IPA" | grep -q "Payload/PtfEnhancedIOS.app/NotoSansSC-Regular.otf"
+          test -s dist/ios-release-meta.json
       - uses: actions/upload-artifact@v4
         with:
           name: ios-client-release
           path: |
             dist/ptfenhanced-ios-arm64-*.ipa
+            dist/ios-release-meta.json
 
   publish-release:
     needs:
@@ -349,6 +352,24 @@ jobs:
         with:
           path: release-artifacts
           merge-multiple: true
+      - name: Generate AltStore / SideStore source JSON
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          if [ -f release-artifacts/ios-release-meta.json ]; then
+            PREV_ARG=""
+            if curl -fsSL "https://github.com/66Leo66/PTFEnhanced/releases/latest/download/altstore-source.json" -o prev-altstore-source.json 2>/dev/null; then
+              PREV_ARG="--prev prev-altstore-source.json"
+            fi
+            python3 scripts/ci/gen-altstore-source.py \
+              --meta release-artifacts/ios-release-meta.json \
+              --tag "$TAG" \
+              --output release-artifacts/altstore-source.json \
+              $PREV_ARG
+            rm -f release-artifacts/ios-release-meta.json
+            cat release-artifacts/altstore-source.json
+          fi
       - name: Compute SHA-256 checksums
         run: |
           cd release-artifacts
@@ -366,13 +387,18 @@ jobs:
             "" \
             "Customized Punktfunk fork (v0.48.0 baseline) with zero-web-panel Master Password pairing (SPAKE2 + Argon2id), multi-address sequential failover, strict \`no-tun\` embedded EasyTier, GPU pre-encode DRS (with untouched official \`pf-vdisplay\`), portable Windows client (zero WinUI 3), thin \`arm64-v8a\` Android APK, and unsigned sideloadable i(Pad)OS IPA." \
             "" \
+            "### AltStore / SideStore Source (iOS Auto-Updates)" \
+            "Add this source URL in AltStore or SideStore to install and receive updates automatically:" \
+            "\`https://github.com/66Leo66/PTFEnhanced/releases/latest/download/altstore-source.json\`" \
+            "" \
             "### Included Assets" \
             "- **\`ptfenhanced-host-updater-win-x64-${VER}.exe\`** — Lightweight one-click Windows Host & Web Console overlay updater. Automatically detects your existing official Punktfunk install, gracefully stops \`PunktfunkHost\` service and \`punktfunk-tray.exe\`, replaces \`punktfunk-host.exe\`, \`punktfunk-capture-worker.exe\`, and \`web\\.output\` (with automatic rollback on error), and restarts service & tray while keeping signed drivers and \`%ProgramData%\\punktfunk\` intact." \
             "- **\`ptfenhanced-host-win-x64-${VER}.zip\`** — Raw Windows 11 22H2+ Host binaries (\`punktfunk-host.exe\` with NVENC/QSV/AMF/MF + \`punktfunk-capture-worker.exe\`) for manual drop-in replacement." \
             "- **\`ptfenhanced-web-console-${VER}.zip\`** — Raw updated Web Console bundle (\`.output\`, EN + Simplified Chinese) for manual replacement." \
             "- **\`ptfenhanced-win-portable-${VER}-x64.zip\`** — Single portable Windows 10/11 client (\`ptfenhanced-client.exe\` + \`portable.marker\`, SDL3 + Vulkan + \`egui\` + strict \`no-tun\` EasyTier, zero WinUI 3 / MSIX / WebView2)." \
             "- **\`ptfenhanced-android-arm64-v8a-${VER}.apk\`** — Sideloadable Android 10+ (\`arm64-v8a\`) client with zero-copy decode, transparent \`egui\` AssistiveTouch sidebar, strict \`no-tun\` EasyTier, in-app updates, and foreground \`KeyCaptureService\`." \
-            "- **\`ptfenhanced-ios-arm64-${VER}.ipa\`** — Unsigned sideloadable iOS/iPadOS 17+ (\`arm64\`) client (AltStore/SideStore/Sideloadly/TrollStore) combining shared \`egui\` on Metal, VideoToolbox/Metal streaming, physical mouse/keyboard/gamepad support, and strict \`no-tun\` EasyTier (zero VPN entitlements)." \
+            "- **\`ptfenhanced-ios-arm64-${VER}.ipa\`** — Unsigned sideloadable iOS/iPadOS 17+ (\`arm64\`) client (AltStore/SideStore/Sideloadly/TrollStore) combining shared \`egui\` on Metal, VideoToolbox/Metal streaming, physical mouse/keyboard/gamepad support, bundled Simplified Chinese font, and strict \`no-tun\` EasyTier (zero VPN entitlements)." \
+            "- **\`altstore-source.json\`** — AltStore / SideStore v2 source manifest for automatic iOS updates." \
             "- **\`SHA256SUMS.txt\`** — SHA-256 checksums for all release artifacts." \
             > release-notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then

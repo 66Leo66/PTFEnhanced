@@ -744,12 +744,19 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
         if (active) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
+            window.setSoftInputMode(
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or
+                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+            )
             pinStreamDisplayRate(currentStreamHz.toFloat())
             overlayView.requestFocus()
+            overlayView.hideSoftKeyboard()
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            window.setSoftInputMode(
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or
+                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            )
             restoreConsoleDisplayRate()
         }
         applyOrientationAndSystemBars()
@@ -779,6 +786,9 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             controller.systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
+            if (!overlayView.isStreamImeOpen()) {
+                controller.hide(WindowInsetsCompat.Type.ime())
+            }
         } else {
             controller.show(WindowInsetsCompat.Type.systemBars())
         }
