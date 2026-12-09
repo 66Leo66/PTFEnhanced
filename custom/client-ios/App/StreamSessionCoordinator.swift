@@ -360,6 +360,8 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         connectGeneration &+= 1
         statsTimer?.invalidate()
         statsTimer = nil
+        // The ring's override outlives a failed launch that never mounted `streamVC`.
+        TouchInputMode.sessionOverride = nil
 
         NotificationCenter.default.post(name: .punktfunkRingOpen, object: NSNumber(value: false))
 

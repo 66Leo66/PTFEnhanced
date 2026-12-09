@@ -386,6 +386,17 @@ impl ScreenWindows {
             .map(|w| (w.window.id(), w.window.position(), w.window.size()))
     }
 
+    /// Put every further window's z-order with the stream window's: topmost while it holds focus,
+    /// released with it.
+    #[cfg(windows)]
+    pub(super) fn hold_above_shell(&mut self, topmost: bool) {
+        for w in &self.windows {
+            if crate::win32::is_topmost(&w.window) != topmost {
+                crate::win32::hold_fullscreen_above_shell(&w.window, topmost);
+            }
+        }
+    }
+
     /// Set every further window's keyboard grab to `grab`. SDL grabs only the focused window
     /// and takes the grab from another as one gains focus, so a further window that holds
     /// focus (Wayland and X11 give it) keeps system chords off the local shell.

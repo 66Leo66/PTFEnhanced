@@ -108,6 +108,12 @@ impl Shell {
         // Exe-embedded icon onto the title bar/taskbar; a no-op for exes that embed none.
         #[cfg(windows)]
         crate::win32::stamp_window_icon(&window);
+        // A Windows window launched behind another never sees FocusLost; elsewhere Gamescope
+        // delivers no focus at all.
+        #[cfg(windows)]
+        let focus_lost = !window.has_input_focus();
+        #[cfg(not(windows))]
+        let focus_lost = false;
         let mut presenter = Presenter::new(
             backend,
             &window,
@@ -180,7 +186,6 @@ impl Shell {
             overlay_frame: None,
             stats_verbosity: opts.stats_verbosity,
             fullscreen: opts.fullscreen,
-            fullscreen_hold: Default::default(),
             view_only: false,
             top_inset_px: 0,
             last_aspect_size: None,
@@ -188,7 +193,7 @@ impl Shell {
             mouse,
             event_pump,
             native,
-            focus_lost: false,
+            focus_lost,
             mask_applied: false,
             #[cfg(target_os = "linux")]
             overlay_focus: None,

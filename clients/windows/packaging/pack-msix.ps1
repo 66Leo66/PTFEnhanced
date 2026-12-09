@@ -100,8 +100,8 @@ foreach ($f in $required) {
 # 14.40 (VS 17.10's constexpr std::mutex) dereferences null on that lock, and the session dies
 # with 0xC0000005 in MSVCP140.dll. Shipping the toolset's own DLLs beside the exe wins the
 # loader search over System32 on every machine.
-$crt = Find-VcRedistCrt $Arch
 $crtDlls = Get-VcRedistDlls $Arch
+$crt = Split-Path -Parent @($crtDlls)[0].FullName
 foreach ($d in $crtDlls) { Copy-Item $d.FullName (Join-Path $layout $d.Name) -Force }
 Write-Host "VC++ runtime from $crt : $(($crtDlls | ForEach-Object Name) -join ', ')"
 

@@ -304,9 +304,6 @@ struct Shell {
     overlay_frame: Option<OverlayFrame>,
     stats_verbosity: StatsVerbosity,
     fullscreen: bool,
-    /// The fullscreen window's hold above the shell, and whether it was last applied.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fullscreen_hold: crate::window_hold::Hold,
     /// Client-side view-only mode: mutes all local input forwarding and pointer capture.
     view_only: bool,
     /// Top chrome inset in physical pixels reserved above the video viewport.
@@ -626,7 +623,6 @@ fn run_inner(opts: SessionOpts, mut mode: ModeCtl) -> Result<Outcome> {
             if let Some(st) = stream.as_mut() {
                 sh.stream_tick(st);
             }
-            sh.fullscreen_hold_tick();
             sh.ring_tick(&mut stream);
             sh.overlay_tick(&mut stream)?;
 
@@ -637,6 +633,7 @@ fn run_inner(opts: SessionOpts, mut mode: ModeCtl) -> Result<Outcome> {
             if let Some(st) = stream.as_mut() {
                 sh.screens_tick(st);
             }
+            sh.fullscreen_hold_tick(stream.as_mut());
 
             sh.present_overlay_alone(&stream, presented_video)?;
         })

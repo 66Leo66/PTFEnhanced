@@ -1414,12 +1414,13 @@ mod tests {
         off += read_u32(pkt, 20) as usize * 8;
         let meshes = read_u32(pkt, 24) as usize;
         for _ in 0..meshes {
-            off += 24; // texture id, clip rect, vertex/index counts
+            off += 24; // texture id, clip rect
             let verts = read_u32(pkt, off) as usize;
             let indices = read_u32(pkt, off + 4) as usize;
             off += 8 + verts * 20 + indices * 4;
         }
         let len = read_u32(pkt, off) as usize;
+        assert_eq!(off + 4 + len, pkt.len(), "PFG1 trailer length");
         String::from_utf8_lossy(&pkt[off + 4..off + 4 + len]).into_owned()
     }
 

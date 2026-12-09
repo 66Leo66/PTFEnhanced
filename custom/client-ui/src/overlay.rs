@@ -479,6 +479,7 @@ fn render_assistive_dock(
             if resp.clicked() {
                 let open = state.overlay.toggle_sidebar();
                 actions.push(UiAction::SidebarToggled(open));
+                ctx.request_repaint();
             }
 
             let fill = Color32::from_rgba_unmultiplied(

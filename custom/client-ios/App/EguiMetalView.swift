@@ -187,7 +187,7 @@ final class EguiMetalView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
                 return lastInStream
             }
             // Hit-testing can run before UIKit attaches the active touches to the event.
-            // No touch list means a finger, not a pointer.
+            // No touch list usually means a finger; treat it as touch input.
             guard let touches = event.allTouches, !touches.isEmpty else { return false }
             return touches.contains { $0.type == .indirectPointer }
         }()

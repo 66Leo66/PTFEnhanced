@@ -21,9 +21,10 @@ use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, LoadImageW, SendMessageW, SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST,
-    ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, WM_SETICON,
+    GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, LoadImageW, SendMessageW,
+    SetWindowPos, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON,
+    LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, WM_SETICON, WS_EX_TOPMOST,
 };
 
 /// Must match the WinUI shell (`clients/windows/src/main.rs`) or the two windows stop grouping.
@@ -161,20 +162,40 @@ pub(crate) fn stamp_window_icon(window: &sdl3::video::Window) {
     }
 }
 
+/// Whether the window carries `WS_EX_TOPMOST`.
+pub(crate) fn is_topmost(window: &sdl3::video::Window) -> bool {
+    let Some(hwnd) = window_hwnd(window) else {
+        return false;
+    };
+    // SAFETY: `hwnd` is SDL's live handle; the call only reads its extended style.
+    unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST as isize != 0 }
+}
+
 /// Raise the fullscreen window above the taskbar, or drop that state.
 ///
-/// SDL's borderless fullscreen covers the monitor; a shell that keeps its taskbar on top still
-/// paints over it. Only an explicit topmost window wins that contest. A focused window only:
-/// topmost is sticky, and dropping it on focus loss is what lets Alt+Tab and the taskbar's own
-/// previews come back.
+/// `HWND_NOTOPMOST` also moves the window to the front of the non-topmost band, which would cover
+/// the window that just took focus. Release therefore places it behind that window.
 pub(crate) fn hold_fullscreen_above_shell(window: &sdl3::video::Window, topmost: bool) {
     let Some(hwnd) = window_hwnd(window) else {
         return;
     };
+    // SDL's setter no-ops when its flag already matches, while Windows can clear
+    // WS_EX_TOPMOST behind it, so apply both.
+    // SAFETY: `window.raw()` is the live SDL window; SDL only changes its z-order and flag.
+    let _ = unsafe { sdl3::sys::video::SDL_SetWindowAlwaysOnTop(window.raw(), topmost) };
     // SAFETY: `hwnd` is the live window this borrow owns; the call only moves it in the z-order
     // and is told to leave position, size, activation and owner alone.
     unsafe {
-        let after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let after = if topmost {
+            HWND_TOPMOST
+        } else {
+            let foreground = GetForegroundWindow();
+            if !foreground.is_null() && foreground != hwnd {
+                foreground
+            } else {
+                HWND_NOTOPMOST
+            }
+        };
         SetWindowPos(
             hwnd,
             after,

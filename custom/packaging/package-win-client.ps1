@@ -17,7 +17,9 @@ function Find-Sdl3Dll([string]$TargetDir) {
     $staged = Get-ChildItem -Path (Join-Path $TargetDir 'build') -Directory -Filter 'sdl3-sys-*' -ErrorAction SilentlyContinue |
         ForEach-Object { Join-Path $_.FullName 'out\bin\SDL3.dll' } |
         Where-Object { Test-Path $_ } |
-        Select-Object -First 1
+        Get-Item |
+        Sort-Object LastWriteTimeUtc -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
     if (-not $staged) { throw "SDL3.dll not found in $TargetDir or its sdl3-sys build output" }
     $staged
 }
