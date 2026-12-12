@@ -48,7 +48,15 @@ pub struct AbrShare {
 }
 
 impl AbrShare {
-    /// This session's own view, as its control task takes it.
+    /// Release any previous share before resolving a fixed target.
+    pub(crate) fn set_automatic(&self, automatic: bool) {
+        self.automatic.store(automatic, Ordering::Relaxed);
+        if !automatic {
+            self.note_share(0);
+        }
+    }
+
+    /// Publish delivery and the policy in effect for the next share.
     pub fn publish(
         &self,
         now: std::time::Instant,
@@ -65,7 +73,7 @@ impl AbrShare {
         if delivered_kbps > 0 {
             self.delivery_samples.fetch_add(1, Ordering::Relaxed);
         }
-        self.automatic.store(automatic, Ordering::Relaxed);
+        self.set_automatic(automatic);
         self.offered_kbps.store(offered_kbps, Ordering::Relaxed);
         self.delivered_kbps.store(delivered_kbps, Ordering::Relaxed);
         self.streaming.store(streaming, Ordering::Relaxed);
@@ -295,6 +303,21 @@ mod tests {
         assert_eq!(share_for_at(a.id, ready, both_clocks()), Some(9_000));
         assert_eq!(share_for_at(b.id, ready, both_clocks()), Some(9_000));
         assert_eq!(ac.share.share_kbps(), 9_000, "and it is remembered");
+    }
+
+    #[test]
+    fn switching_to_fixed_releases_the_share_before_the_next_window() {
+        let _registry = registry_lock();
+        let [(a, ac, _ar), (_b, bc, _br)] = group("203.0.113.181", [12_000; 2]);
+        let now = std::time::Instant::now();
+        let ready = publish_ready(&ac, now, true, 12_000, 9_000);
+        publish_ready(&bc, now, true, 12_000, 9_000);
+        assert_eq!(share_for_at(a.id, ready, both_clocks()), Some(9_000));
+        ac.share.set_automatic(false);
+        assert_eq!(ac.share.share_kbps(), 0);
+        assert_eq!(share_for_at(a.id, ready, both_clocks()), None);
+        ac.share.set_automatic(true);
+        assert_eq!(share_for_at(a.id, ready, both_clocks()), Some(9_000));
     }
 
     /// One startup sample does not prove a report cadence; the second fresh

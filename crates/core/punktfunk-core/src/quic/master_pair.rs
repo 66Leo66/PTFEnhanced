@@ -74,8 +74,16 @@ pub struct StreamPolicy {
 impl StreamPolicy {
     pub fn valid(&self) -> bool {
         matches!(self.scale_pct, 0 | 50 | 75 | 100)
-            && matches!(self.bandwidth_mode, BANDWIDTH_MODE_AUTO | BANDWIDTH_MODE_FIXED)
+            && matches!(
+                self.bandwidth_mode,
+                BANDWIDTH_MODE_AUTO | BANDWIDTH_MODE_FIXED
+            )
             && self.max_fps <= 480
+            && (self.bandwidth_mode != BANDWIDTH_MODE_FIXED || self.target_kbps != 0)
+    }
+
+    pub fn fixed_kbps(self) -> Option<u32> {
+        (self.bandwidth_mode == BANDWIDTH_MODE_FIXED).then_some(self.target_kbps)
     }
 }
 
@@ -134,6 +142,11 @@ mod tests {
 
     #[test]
     fn stream_policy_validation_rejects_bad_scales_and_modes() {
+        assert!(!StreamPolicy {
+            bandwidth_mode: BANDWIDTH_MODE_FIXED,
+            ..Default::default()
+        }
+        .valid());
         assert!(StreamPolicy {
             max_fps: 60,
             scale_pct: 75,

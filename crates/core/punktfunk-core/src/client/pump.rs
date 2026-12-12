@@ -24,6 +24,27 @@ mod input_task;
 mod rx_gap;
 mod touchpad_task;
 
+/// A rate ask may arrive after the control writer has already switched policies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Bandwidth {
+    generation: u64,
+    fixed_kbps: Option<u32>,
+}
+
+impl Bandwidth {
+    fn sent(&mut self, policy: crate::quic::StreamPolicy) {
+        let fixed = policy.fixed_kbps();
+        if fixed != self.fixed_kbps {
+            self.generation = self.generation.wrapping_add(1);
+            self.fixed_kbps = fixed;
+        }
+    }
+
+    fn accepts(self, generation: u64) -> bool {
+        self.fixed_kbps.is_none() && self.generation == generation
+    }
+}
+
 /// What the control task tells the data pump, in arrival order. The pump drains the channel
 /// once per iteration.
 #[derive(Debug, PartialEq)]
@@ -35,6 +56,7 @@ enum PumpEvent {
     /// A host `BitrateChanged`, with its reason (`None` from a host that does not name its
     /// limits).
     BitrateAck(u32, Option<crate::quic::AckReason>),
+    Bandwidth(Bandwidth),
     /// The host rebuilt its pipeline (gap in ms): the report window in flight is discarded.
     PipelineGap(u32),
     /// The host now delivers this mode.

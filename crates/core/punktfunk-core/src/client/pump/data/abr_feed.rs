@@ -39,6 +39,12 @@ impl DataPump {
     /// Returns whether a probe burst is in flight, and the tick.
     pub(super) fn feed_driver(&mut self, lp: &mut PumpLoop, clock_offset_ns: i64) -> (bool, Tick) {
         let events = drain_events(&self.events);
+        if let Some(bandwidth) = events.bandwidth {
+            lp.rate_generation = bandwidth.generation;
+            lp.feed
+                .driver
+                .on_bandwidth(bandwidth.fixed_kbps, self.pyrowave_floor_kbps);
+        }
         // Re-sync invalidates the staleness run under the old offset.
         if events.resynced {
             // Every OWD reading shifted with the offset; the old floor is
@@ -172,11 +178,11 @@ impl DataPump {
         (p.active && !p.done, p.duration_ms, report)
     }
 
-    /// Send what the tick asked for. Returns the rate this window asked
-    /// for, recorded beside the window it came out of.
+    /// Tag rate asks with the policy this tick used. The control writer skips stale asks.
     pub(super) fn dispatch(
         &mut self,
         abr: &mut crate::abr::Driver,
+        generation: u64,
         actions: Vec<Action>,
     ) -> Option<u32> {
         let mut request_kbps = None;
@@ -220,7 +226,7 @@ impl DataPump {
                     request_kbps = Some(kbps);
                     if self
                         .ctrl_tx
-                        .try_send(CtrlRequest::SetBitrate(kbps))
+                        .try_send(CtrlRequest::SetBitrate { kbps, generation })
                         .is_err()
                     {
                         // Never reached the control task: uncount it, or a full
@@ -399,6 +405,7 @@ impl DataPump {
 /// The control task's events since the last iteration, folded the way the pump applies them.
 #[derive(Debug, Default, PartialEq)]
 struct Drained {
+    bandwidth: Option<Bandwidth>,
     /// One re-sync re-bases the latency floors however many landed.
     resynced: bool,
     /// A re-sync batch was rejected: the standing-latency ladder asks again.
@@ -416,6 +423,7 @@ fn drain_events(rx: &std::sync::mpsc::Receiver<PumpEvent>) -> Drained {
     let mut d = Drained::default();
     for ev in rx.try_iter() {
         match ev {
+            PumpEvent::Bandwidth(bandwidth) => d.bandwidth = Some(bandwidth),
             PumpEvent::ClockResynced => d.resynced = true,
             PumpEvent::ClockResyncRejected => d.resync_rejected = true,
             PumpEvent::BitrateAck(kbps, why) => d.acks.push((kbps, why)),
@@ -429,6 +437,33 @@ fn drain_events(rx: &std::sync::mpsc::Receiver<PumpEvent>) -> Drained {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rapid_policy_switches_reject_queued_automatic_requests() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut rate = Bandwidth::default();
+        let auto = crate::quic::StreamPolicy::default();
+        let fixed = crate::quic::StreamPolicy {
+            bandwidth_mode: crate::quic::BANDWIDTH_MODE_FIXED,
+            target_kbps: 20_000,
+            ..auto
+        };
+        assert!(rate.accepts(0));
+        rate.sent(fixed);
+        tx.send(PumpEvent::Bandwidth(rate)).unwrap();
+        assert!(!rate.accepts(0));
+        assert!(!rate.accepts(rate.generation));
+        rate.sent(auto);
+        tx.send(PumpEvent::Bandwidth(rate)).unwrap();
+        let current = drain_events(&rx).bandwidth.unwrap();
+        assert!(!rate.accepts(0));
+        assert!(rate.accepts(current.generation));
+        rate.sent(crate::quic::StreamPolicy {
+            max_fps: 30,
+            ..auto
+        });
+        assert!(rate.accepts(current.generation));
+    }
 
     #[test]
     fn events_fold_to_what_the_pump_applies_once() {
@@ -455,6 +490,7 @@ mod tests {
             tx.send(ev).unwrap();
         }
         let want = Drained {
+            bandwidth: None,
             resynced: true,
             resync_rejected: true,
             gap_ms: Some(120),

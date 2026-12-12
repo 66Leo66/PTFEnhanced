@@ -17,6 +17,10 @@ impl ControlTask {
         } else if let Ok(req) = decode::<v2msg::Screens>(ty, &body) {
             self.on_screens(req)
         } else if let Ok(req) = decode::<SetBitrate>(ty, &body) {
+            // Older Enhanced clients keep asking after switching to Fixed.
+            if self.task.terms.has_stream_policy() && !self.task.terms.bitrate_auto() {
+                return Ok(());
+            }
             self.on_set_bitrate(req).await
         } else if let Ok(ack) = decode::<punktfunk_core::quic::ShardPayloadAck>(ty, &body) {
             self.on_shard_ack(ack)
@@ -197,14 +201,20 @@ impl ControlTask {
         Ok(())
     }
 
-    /// Apply live client bandwidth mode, target FPS, and pre-encode DRS scale policy without
-    /// altering virtual display topology.
+    /// Apply the new rate policy before resolving the target or rebuilding the encoder.
     pub(super) async fn on_stream_policy(
         &mut self,
         policy: punktfunk_core::quic::StreamPolicy,
     ) -> Step {
         use punktfunk_core::abr::drs::{BandwidthMode, DrsMode, DrsScale};
-        use punktfunk_core::quic::BANDWIDTH_MODE_FIXED;
+        if !policy.valid() {
+            return Ok(());
+        }
+        let automatic = policy.fixed_kbps().is_none();
+        self.task.terms.set_bitrate_auto(automatic);
+        self.task.counters.share.set_automatic(automatic);
+        self.pyrowave_pin.automatic =
+            automatic && self.task.codec == crate::encode::Codec::PyroWave;
 
         let drs_mode = match policy.scale_pct {
             0 => DrsMode::Auto,
@@ -212,18 +222,17 @@ impl ControlTask {
                 .map(DrsMode::Manual)
                 .unwrap_or(DrsMode::Auto),
         };
-        let bw_mode = if policy.bandwidth_mode == BANDWIDTH_MODE_FIXED && policy.target_kbps > 0 {
-            BandwidthMode::Fixed(policy.target_kbps)
-        } else {
-            BandwidthMode::Auto
-        };
+        let bw_mode = policy
+            .fixed_kbps()
+            .map_or(BandwidthMode::Auto, BandwidthMode::Fixed);
         let max_fps = (policy.max_fps > 0).then_some(policy.max_fps);
         if self.drs.apply_policy(drs_mode, bw_mode, max_fps) {
             let st = self.drs.current();
             self.apply_drs_state(st);
         }
         if let BandwidthMode::Fixed(kbps) = bw_mode {
-            self.on_set_bitrate(SetBitrate { bitrate_kbps: kbps }).await?;
+            self.on_set_bitrate(SetBitrate { bitrate_kbps: kbps })
+                .await?;
         }
         Ok(())
     }

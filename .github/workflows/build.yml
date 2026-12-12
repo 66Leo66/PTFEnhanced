@@ -104,7 +104,7 @@ jobs:
         run: |
           # The simulator has a wall-clock budget. Run it without competing test threads.
           cargo test --locked --config 'profile.test.package.punktfunk-core.opt-level=2' \
-            -p punktfunk-core --features quic --lib -- --test-threads=1 abr:: master_pair pake registry reject
+            -p punktfunk-core --features quic --lib -- --test-threads=1 abr:: client::pump::data::abr_feed master_pair pake registry reject
           cargo test -p punktfunk-ffi --features quic --lib
           cargo test -p gen-headers
           cargo test -p pf-custom-client-core --features easytier-embed

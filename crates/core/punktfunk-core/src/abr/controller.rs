@@ -335,8 +335,7 @@ pub(crate) struct BitrateController {
 }
 
 impl BitrateController {
-    /// `start_kbps` is the Welcome-resolved Automatic rate, or `0` for a
-    /// permanently-disabled controller (explicit bitrate / old host).
+    /// Zero starts with adaptation off until a live policy supplies a rate.
     /// `ceiling_cap_kbps` is the operator's ceiling, read from the
     /// environment once by the embedder.
     pub(crate) fn new(start_kbps: u32, ceiling_cap_kbps: Option<u32>) -> Self {
@@ -384,6 +383,33 @@ impl BitrateController {
             last_reason: Reason::Clean,
             streak_cut: None,
             last_cut: None,
+        }
+    }
+
+    /// Keep measured path limits and the frame budget across a live policy switch.
+    /// The old requests, share, and congestion streaks belong to the previous policy.
+    pub(super) fn set_automatic(&mut self, automatic: bool, kbps: u32) {
+        self.on_mode_switch();
+        self.enabled = automatic && kbps != 0;
+        self.current_kbps = kbps;
+        self.floor_kbps = FLOOR_KBPS.min(kbps.max(1));
+        self.acks = AckTracker::default();
+        self.share_cap = None;
+        self.share_lift = false;
+        self.lift = None;
+        self.drain = Drain::default();
+        self.last_change = None;
+        self.ceiling_ask_kbps = 0;
+        self.last_cut = None;
+        self.last_reason = Reason::Clean;
+        self.streak_cut = None;
+        self.bad_windows = 0;
+        self.clean_windows = 0;
+        self.blip_hold = 0;
+        if automatic {
+            let cap = self.stream_cap_kbps.unwrap_or(kbps);
+            self.no_link_evidence(cap);
+            self.ceiling_kbps = self.ceiling_kbps.min(cap);
         }
     }
 

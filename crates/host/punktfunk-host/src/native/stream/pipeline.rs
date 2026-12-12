@@ -1011,6 +1011,22 @@ mod tests {
         terms_for(hello_at(mode(1920, 1080, 60)), crate::encode::resolve())
     }
 
+    #[test]
+    fn live_bandwidth_overrides_the_handshake_for_rebuilds() {
+        for opening in [0, 20_000] {
+            let mut terms = terms();
+            terms.hello.bitrate_kbps = opening;
+            assert_eq!(terms.bitrate_auto(), opening == 0);
+            assert!(!terms.has_stream_policy());
+            for automatic in [false, true, false] {
+                terms.set_bitrate_auto(automatic);
+                assert!(terms.has_stream_policy());
+                assert_eq!(terms.bitrate_auto(), automatic);
+                assert_eq!(terms.hello.bitrate_kbps, opening);
+            }
+        }
+    }
+
     /// A session framed for its view captures its own display; only a joiner shares the
     /// owner's capture.
     #[test]
