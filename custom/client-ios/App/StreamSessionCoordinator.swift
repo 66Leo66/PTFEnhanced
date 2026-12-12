@@ -15,9 +15,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
     private var connection: PunktfunkConnection?
     private var streamVC: StreamViewController?
     private var sessionAudio: SessionAudio?
-    private var gamepadCapture: GamepadCapture?
-    private var gamepadFeedback: GamepadFeedback?
-    private var clipboardSync: ClipboardSync?
+    private var sessionInputs: SessionInputs?
 
     private var statsTimer: Timer?
     private var connectGeneration: UInt64 = 0
@@ -250,8 +248,6 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
                         bwMode: bwMode,
                         targetKbps: targetKbps,
                         gameCapture: gameCapture,
-                        viewOnly: viewOnly,
-                        clipboardEnabled: clipboardSyncEnabled,
                         micEnabled: micEnabled
                     )
                 case .failure(let err):
@@ -268,11 +264,10 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         bwMode: UInt8,
         targetKbps: UInt32,
         gameCapture: Bool,
-        viewOnly: Bool,
-        clipboardEnabled: Bool,
         micEnabled: Bool
     ) {
         connection = conn
+        sessionInputs = SessionInputs(connection: conn)
         let supportsPolicy = conn.supportsStreamPolicy
         pf_custom_ios_set_host_supports_stream_policy(supportsPolicy)
         if supportsPolicy {
@@ -288,7 +283,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         eguiView?.requestRedraw()
 
         let svc = StreamViewController()
-        svc.captureEnabled = !viewOnly
+        svc.captureEnabled = !currentViewOnly
         svc.pointerCaptureOverride = gameCapture
         streamVC = svc
         hostVC?.mountStreamController(svc)
@@ -327,30 +322,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         audio.setMicMuted(!micEnabled)
         sessionAudio = audio
 
-        // Physical gamepads (MFi, Xbox, DualSense, DualShock 4, rumble/gyro/touchpad).
-        let gpCapture = GamepadCapture(
-            connection: conn,
-            manager: GamepadManager.shared,
-            forwarding: !viewOnly
-        )
-        let gpFeedback = GamepadFeedback(connection: conn, manager: GamepadManager.shared)
-        if !viewOnly {
-            gpCapture.start()
-            gpCapture.claim()
-            gpFeedback.start()
-        }
-        gamepadCapture = gpCapture
-        gamepadFeedback = gpFeedback
-
-        // Bidirectional clipboard sync.
-        let clip = ClipboardSync(connection: conn)
-        if clipboardEnabled {
-            conn.clipControl(enabled: true)
-            clip.start()
-        } else {
-            conn.clipControl(enabled: false)
-        }
-        clipboardSync = clip
+        refreshInputs()
 
         UIApplication.shared.isIdleTimerDisabled = true
         startStatsTimer()
@@ -365,14 +337,6 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
 
         NotificationCenter.default.post(name: .punktfunkRingOpen, object: NSNumber(value: false))
 
-        clipboardSync?.stop()
-        clipboardSync = nil
-
-        gamepadFeedback?.stop()
-        gamepadFeedback = nil
-        gamepadCapture?.stop()
-        gamepadCapture = nil
-
         sessionAudio?.stop()
         sessionAudio = nil
 
@@ -384,12 +348,13 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
 
         if let conn = connection {
             connection = nil
-            DispatchQueue.global(qos: .utility).async {
+            sessionInputs?.stop {
                 if deliberate {
                     conn.disconnectQuit()
                 }
                 conn.close()
             }
+            sessionInputs = nil
         }
 
         UIApplication.shared.isIdleTimerDisabled = false
@@ -411,24 +376,16 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
     private func applyViewOnly(_ enabled: Bool) {
         currentViewOnly = enabled
         streamVC?.captureEnabled = !enabled
-        if enabled {
-            gamepadFeedback?.stop()
-            gamepadCapture?.stop()
-        } else {
-            gamepadCapture?.start()
-            gamepadCapture?.claim()
-            gamepadFeedback?.start()
-        }
+        refreshInputs()
     }
 
     private func applyClipboard(_ enabled: Bool) {
         currentClipboardEnabled = enabled
-        connection?.clipControl(enabled: enabled)
-        if enabled {
-            clipboardSync?.start()
-        } else {
-            clipboardSync?.stop()
-        }
+        refreshInputs()
+    }
+
+    private func refreshInputs() {
+        sessionInputs?.update(viewOnly: currentViewOnly, clipboardEnabled: currentClipboardEnabled)
     }
 
     private func applyMic(_ enabled: Bool) {
@@ -485,6 +442,8 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
 
     private func pollTelemetry() {
         guard let conn = connection else { return }
+        // Grants can change while streaming, even when the sidebar stays closed.
+        refreshInputs()
         conn.hudDrain()
         guard let s = conn.hudSample(), s.windowMs > 0 else { return }
 

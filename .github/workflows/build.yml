@@ -220,6 +220,11 @@ jobs:
         run: |
           ./custom/packaging/package-win-client.ps1 -Version "${{ needs.meta.outputs.version }}" -WithEasyTier
           Get-ChildItem -Path target -Filter *.pdb -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+      - name: Test the desktop launcher and live controls
+        shell: pwsh
+        run: |
+          $env:PATH = "$PWD\dist\ptfenhanced-win-portable-${{ needs.meta.outputs.version }};$env:PATH"
+          cargo test --release --locked -p pf-custom-client-win --features easytier-embed -- --test-threads=1
       - uses: actions/upload-artifact@v4
         with:
           name: windows-client-release
@@ -315,6 +320,13 @@ jobs:
           prefix-key: v1-rust
           key: ios-arm64
           cache-bin: false
+      - name: Test clipboard and gamepad changes during a session
+        run: |
+          swiftc -target "$(uname -m)-apple-macosx14.0" \
+            custom/client-ios/App/SessionInputs.swift custom/client-ios/Tests/SessionInputsTests.swift \
+            clients/apple/Sources/PunktfunkKit/Clipboard/{ClipboardFormats,ClipboardPasteboard,ClipboardSync}.swift \
+            -o "$RUNNER_TEMP/session-inputs"
+          "$RUNNER_TEMP/session-inputs"
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Seed shallow windows-rs git cache & fast CI release config
