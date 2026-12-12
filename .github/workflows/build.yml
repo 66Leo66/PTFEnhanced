@@ -320,13 +320,17 @@ jobs:
           prefix-key: v1-rust
           key: ios-arm64
           cache-bin: false
-      - name: Test clipboard and gamepad changes during a session
+      - name: Test iOS input changes during a session
         run: |
           swiftc -target "$(uname -m)-apple-macosx14.0" \
             custom/client-ios/App/SessionInputs.swift custom/client-ios/Tests/SessionInputsTests.swift \
             clients/apple/Sources/PunktfunkKit/Clipboard/{ClipboardFormats,ClipboardPasteboard,ClipboardSync}.swift \
             -o "$RUNNER_TEMP/session-inputs"
           "$RUNNER_TEMP/session-inputs"
+          swiftc -target "$(uname -m)-apple-macosx14.0" \
+            custom/client-ios/App/StreamAudio.swift custom/client-ios/Tests/StreamAudioTests.swift \
+            -o "$RUNNER_TEMP/stream-audio"
+          "$RUNNER_TEMP/stream-audio"
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Seed shallow windows-rs git cache & fast CI release config

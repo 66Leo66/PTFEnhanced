@@ -1,0 +1,6 @@
+{
+	"enhanced_mic_start_failed": "无法启动麦克风。请检查音频输入后重试。",
+	"enhanced_mic_permission": "麦克风已关闭。请在系统设置中允许使用麦克风。",
+	"enhanced_mic_host": "主机未允许本次会话使用麦克风。",
+	"enhanced_clipboard_failed": "剪贴板同步已关闭。请检查主机的剪贴板权限。"
+}

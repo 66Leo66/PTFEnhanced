@@ -14,7 +14,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
 
     private var connection: PunktfunkConnection?
     private var streamVC: StreamViewController?
-    private var sessionAudio: SessionAudio?
+    private var sessionAudio: StreamAudio?
     private var sessionInputs: SessionInputs?
 
     private var statsTimer: Timer?
@@ -247,8 +247,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
                         scalePct: scalePct,
                         bwMode: bwMode,
                         targetKbps: targetKbps,
-                        gameCapture: gameCapture,
-                        micEnabled: micEnabled
+                        gameCapture: gameCapture
                     )
                 case .failure(let err):
                     self.teardownStream(deliberate: false, errorMsg: err.localizedDescription)
@@ -263,8 +262,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         scalePct: UInt8,
         bwMode: UInt8,
         targetKbps: UInt32,
-        gameCapture: Bool,
-        micEnabled: Bool
+        gameCapture: Bool
     ) {
         connection = conn
         sessionInputs = SessionInputs(connection: conn)
@@ -310,18 +308,15 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         pf_custom_ios_set_stream_stage(4)
         eguiView?.requestRedraw()
 
-        // Audio playback + optional microphone uplink.
-        let audio = SessionAudio(connection: conn)
-        audio.start(
-            speakerUID: "",
-            micUID: "",
-            micChannel: 0,
-            micEnabled: micEnabled,
-            echoCancel: true
-        )
-        audio.setMicMuted(!micEnabled)
-        sessionAudio = audio
-
+        sessionAudio = StreamAudio(connection: conn, permission: { complete in
+            AVAudioApplication.requestRecordPermission { granted in
+                DispatchQueue.main.async { complete(granted) }
+            }
+        }, failed: { [weak self] reason in
+            self?.currentMicEnabled = false
+            pf_custom_ios_mic_failed(reason.rawValue)
+            self?.eguiView?.requestRedraw()
+        })
         refreshInputs()
 
         UIApplication.shared.isIdleTimerDisabled = true
@@ -386,20 +381,12 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
 
     private func refreshInputs() {
         sessionInputs?.update(viewOnly: currentViewOnly, clipboardEnabled: currentClipboardEnabled)
+        sessionAudio?.update(enabled: currentMicEnabled, viewOnly: currentViewOnly)
     }
 
     private func applyMic(_ enabled: Bool) {
         currentMicEnabled = enabled
-        if enabled {
-            AVAudioApplication.requestRecordPermission { [weak self] granted in
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.sessionAudio?.setMicMuted(!granted)
-                }
-            }
-        } else {
-            sessionAudio?.setMicMuted(true)
-        }
+        refreshInputs()
     }
 
     private func sendSpecialCombo(_ combo: String) {

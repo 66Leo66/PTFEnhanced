@@ -5362,6 +5362,7 @@ version = "0.48.0"
 dependencies = [
  "egui",
  "pf-custom-client-core",
+ "pf-l10n",
  "tracing",
 ]
 

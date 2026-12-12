@@ -415,7 +415,7 @@ impl IosCustomRuntime {
                     self.ui_state.banner_error = None;
                     self.ui_state.in_stream = true;
                     self.ui_state.overlay.sidebar_open = false;
-                    self.ui_state.overlay.live_prefs = prefs.clone();
+                    self.ui_state.overlay.begin_stream(prefs.clone());
                     self.ui_state.overlay.telemetry.host_name = host_name.clone();
                     self.ui_state.overlay.telemetry.route_label = route_label.clone();
                     self.ui_state
@@ -1236,6 +1236,14 @@ pub unsafe extern "C" fn pf_custom_ios_set_in_stream(
         let route = unsafe { opt_str(route_label) }.unwrap_or("");
         with_runtime(|rt| rt.set_in_stream(in_stream, host, route));
     }));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pf_custom_ios_mic_failed(reason: u8) {
+    let _ = catch_unwind(|| {
+        let error = pf_custom_client_ui::overlay::MicError::from_code(reason);
+        with_runtime(|rt| rt.ui_state.overlay.mic_failed(error));
+    });
 }
 
 #[unsafe(no_mangle)]
