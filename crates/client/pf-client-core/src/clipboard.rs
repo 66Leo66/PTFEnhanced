@@ -42,8 +42,12 @@ const POLL: Duration = if cfg!(target_os = "linux") {
 /// 120 ms. Bounds how long `stop` waits; Win32 is polled on [`POLL`], not this.
 const EVENT_WAIT: Duration = Duration::from_millis(120);
 
-/// Safe to spawn unconditionally: no-op without `HOST_CAP_CLIPBOARD`.
+/// Each worker owns one host enable/disable pair. Recheck cancellation after
+/// blocking calls so a retired worker can’t announce or serve a new copy.
 pub fn run(client: Arc<NativeClient>, stop: Arc<AtomicBool>) {
+    if stop.load(Ordering::SeqCst) {
+        return;
+    }
     if client.host_caps() & HOST_CAP_CLIPBOARD == 0 {
         tracing::info!("host has no clipboard capability — shared clipboard off");
         return;
@@ -68,14 +72,15 @@ pub fn run(client: Arc<NativeClient>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::SeqCst) {
         // FetchRequest first — the host is blocked on us.
         match client.next_clip(EVENT_WAIT) {
-            Ok(ev) => handle_event(&client, &mut state, ev),
+            Ok(_) if stop.load(Ordering::SeqCst) => break,
+            Ok(ev) => handle_event(&client, &mut state, ev, &stop),
             Err(punktfunk_core::error::PunktfunkError::NoFrame) => {}
             Err(_) => break,
         }
         // Check the OS clipboard on [`POLL`]. This wait is short so teardown is not delayed.
         let now = Instant::now();
-        if now >= next_poll {
-            poll_local(&client, &mut state);
+        if now >= next_poll && !stop.load(Ordering::SeqCst) {
+            poll_local(&client, &mut state, &stop);
             next_poll = now + POLL;
         }
     }
@@ -139,8 +144,8 @@ impl State {
     }
 }
 
-/// Announce the local format list; never the bytes.
-fn poll_local(client: &NativeClient, state: &mut State) {
+/// Publish available formats only while the worker owns the connection.
+fn poll_local(client: &NativeClient, state: &mut State, stop: &AtomicBool) {
     if !state.take_local_change(os::sequence_number(), Instant::now()) {
         return;
     }
@@ -155,7 +160,7 @@ fn poll_local(client: &NativeClient, state: &mut State) {
             size_hint: size,
         });
     }
-    if kinds.is_empty() {
+    if kinds.is_empty() || stop.load(Ordering::SeqCst) {
         return;
     }
     let seq_id = state.record_offer(&kinds);
@@ -169,7 +174,7 @@ fn poll_local(client: &NativeClient, state: &mut State) {
     }
 }
 
-fn handle_event(client: &NativeClient, state: &mut State, ev: ClipEventCore) {
+fn handle_event(client: &NativeClient, state: &mut State, ev: ClipEventCore, stop: &AtomicBool) {
     match ev {
         ClipEventCore::State {
             enabled,
@@ -247,6 +252,10 @@ fn handle_event(client: &NativeClient, state: &mut State, ev: ClipEventCore) {
                 Some((m, b)) if *m == mime && state.self_written_seq.is_some() => Ok(b.clone()),
                 _ => os::get(&mime),
             };
+            if stop.load(Ordering::SeqCst) {
+                let _ = client.clip_cancel(req_id);
+                return;
+            }
             match bytes {
                 Ok(b) => {
                     tracing::debug!(mime = %mime, len = b.len(), "clipboard: serving to host");

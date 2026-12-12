@@ -652,8 +652,8 @@ impl Shell {
         ControlFlow::Continue(())
     }
 
-    /// The dial landed: title, pads, capture and the cursor channel come up for `c`. A
-    /// connect canceled from the console quit-closes the host instead.
+    /// Bind input, cursor and overlay to the new connection. A canceled launch
+    /// quit-closes the host instead.
     fn on_connected(
         &mut self,
         st: &mut StreamState,
@@ -734,17 +734,15 @@ impl Shell {
         }
         st.capture = Some(cap);
         st.cursor_chan = Some(crate::cursor::CursorChannel::new(&c));
-        // Read the mgmt port before `c` is moved into `st` — the Welcome's
-        // library address, which the binary persists so it survives without mDNS.
+        // The binary persists the library address so it survives without mDNS.
         let mgmt_port = c.mgmt_port();
-        let supports_policy = c.supports_stream_policy();
         let initial_picture = (c.mode().width, c.mode().height);
-        st.connector = Some(c);
+        st.connector = Some(c.clone());
         if let Some(f) = self.opts.on_connected.as_mut() {
             f(fingerprint, mgmt_port);
         }
         if let Some(o) = self.overlay.as_mut() {
-            o.set_host_supports_stream_policy(supports_policy);
+            o.session_connected(&c, st.params.echo_cancel);
             o.session_phase(SessionPhase::Streaming);
         }
         if self.browse && !self.fullscreen && !self.opts.match_window {
@@ -1044,9 +1042,6 @@ impl Shell {
                         if let Some(cap) = st.capture.as_mut() {
                             cap.release(false);
                         }
-                        if let Some(c) = st.connector.as_ref() {
-                            let _ = c.clip_control(false, 0);
-                        }
                     }
                     self.capture_off();
                 } else if let Some(st) = stream.as_mut() {
@@ -1062,16 +1057,6 @@ impl Shell {
             }
             C::SetFullscreen(on) => {
                 self.set_fullscreen(on, stream.as_mut());
-            }
-            C::SetClipboard(enabled) => {
-                if let Some(c) = stream.as_ref().and_then(|st| st.connector.as_ref()) {
-                    let _ = c.clip_control(enabled && !self.view_only, 0);
-                }
-            }
-            C::SetMic(enabled) => {
-                if let Some(st) = stream.as_ref() {
-                    st.handle.mic.set_muted(!enabled);
-                }
             }
             C::SetStatsTier(tier) => {
                 self.stats_verbosity = tier;

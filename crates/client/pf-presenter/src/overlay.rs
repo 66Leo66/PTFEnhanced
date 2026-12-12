@@ -255,8 +255,7 @@ pub trait Overlay {
         None
     }
 
-    /// Drain one custom sidebar stream command (live bandwidth/FPS/DRS policy, clipboard,
-    /// mouse mode, mic, stats HUD, release mouse, disconnect).
+    /// Drain one custom sidebar command on each streaming pass.
     fn take_custom_command(&mut self) -> Option<CustomStreamCommand> {
         None
     }
@@ -264,8 +263,12 @@ pub trait Overlay {
     /// Receive 1 Hz live stream telemetry (`StatsSnapshot`) for sidebar badges and Stats HUD.
     fn update_live_telemetry(&mut self, _snapshot: &punktfunk_core::hud::StatsSnapshot) {}
 
-    /// Tell the overlay whether the connected host supports live `StreamPolicy` updates.
-    fn set_host_supports_stream_policy(&mut self, _supported: bool) {}
+    /// A custom overlay can own optional input workers for this connection.
+    fn session_connected(
+        &mut self,
+        _client: &std::sync::Arc<punktfunk_core::client::NativeClient>,
+        _echo_cancel: bool,
+    ) {}
 
     /// Inform the overlay when the presenter window enters or leaves fullscreen.
     fn set_fullscreen(&mut self, _fullscreen: bool) {}
@@ -282,8 +285,6 @@ pub enum CustomStreamCommand {
     SetStreamPolicy(punktfunk_core::quic::StreamPolicy),
     SetMouseCapture(bool),
     SetViewOnly(bool),
-    SetClipboard(bool),
-    SetMic(bool),
     SetStatsTier(pf_client_core::settings::StatsVerbosity),
     ToggleFullscreen,
     SetFullscreen(bool),
