@@ -10,8 +10,8 @@ use pf_custom_client_core::{
     StatsHudMode, StreamPrefs,
 };
 use pf_custom_client_ui::{
-    apply_ptfenhanced_theme, fonts, render_ui, AppUiState, ConnectingModalState, PairingMethod,
-    PairingModalState, PlatformKind, StreamConnectStage, UiAction,
+    apply_ptfenhanced_theme, fonts, render_ui, AppUiState, ConnectingModalState, PairingCompletion,
+    PairingMethod, PairingModalState, PlatformKind, StreamConnectStage, UiAction,
 };
 use pf_presenter::overlay::{
     CustomStreamCommand, FrameCtx, Overlay, OverlayAction, OverlayFrame, PointerButton,
@@ -63,6 +63,7 @@ enum BgEvent {
     ConnectProgress(ConnectProgress),
     ConnectReady(PendingLaunchSpec),
     ConnectNeedsAuth {
+        view_only_override: Option<bool>,
         host_id: String,
         host_name: String,
         address: HostAddress,
@@ -73,14 +74,7 @@ enum BgEvent {
         easytier_lease: Option<PortForwardLease>,
     },
     ConnectFailed(String),
-    PairSucceeded {
-        host_id: String,
-        address: HostAddress,
-        fp_hex: String,
-        expires_unix: Option<i64>,
-        ttl: pf_custom_client_core::CredentialTtlChoice,
-    },
-    PairFailed(String),
+    PairFinished(PairingCompletion),
     EasyTierDone(Option<String>),
     TomlPicked {
         stem: String,
@@ -199,6 +193,7 @@ impl PtfEnhancedOverlay {
                     self.pending_actions.push_back(launch);
                 }
                 BgEvent::ConnectNeedsAuth {
+                    view_only_override,
                     host_id,
                     host_name,
                     address,
@@ -232,7 +227,8 @@ impl PtfEnhancedOverlay {
                         pin_input: String::new(),
                         reveal_password: false,
                         ttl_choice: prev_ttl,
-                        submitting: false,
+                        view_only_override,
+                        pending: None,
                         error_message: (!message.is_empty()).then_some(message),
                     });
                 }
@@ -240,30 +236,13 @@ impl PtfEnhancedOverlay {
                     self.ui_state.connecting_modal = None;
                     self.ui_state.banner_error = Some(msg);
                 }
-                BgEvent::PairSucceeded {
-                    host_id,
-                    address,
-                    fp_hex,
-                    expires_unix,
-                    ttl,
-                } => {
-                    self.ui_state.pairing_modal = None;
-                    if let Some(h) = self.store.host_mut(&host_id) {
-                        h.pinned_fingerprint = Some(fp_hex);
-                        h.credential_expires_at = expires_unix;
-                        h.last_ttl_choice = ttl;
+                BgEvent::PairFinished(done) => {
+                    if let Some((host_id, target, view_only_override)) = self
+                        .ui_state
+                        .finish_pairing(done, &mut self.store.data_mut().hosts)
+                    {
                         let _ = self.store.save();
-                    }
-                    self.start_connect(
-                        host_id,
-                        ConnectTarget::SpecificAddress(address.id().into()),
-                        None,
-                    );
-                }
-                BgEvent::PairFailed(err) => {
-                    if let Some(modal) = self.ui_state.pairing_modal.as_mut() {
-                        modal.submitting = false;
-                        modal.error_message = Some(err);
+                        self.start_connect(host_id, target, view_only_override);
                     }
                 }
                 BgEvent::EasyTierDone(err) => {
@@ -393,6 +372,7 @@ impl PtfEnhancedOverlay {
                         easytier_lease,
                     } => {
                         let _ = tx.send(BgEvent::ConnectNeedsAuth {
+                            view_only_override,
                             host_id: host.id,
                             host_name: host.name,
                             address,
@@ -477,7 +457,8 @@ impl PtfEnhancedOverlay {
                         pin_input: String::new(),
                         reveal_password: false,
                         ttl_choice: host.last_ttl_choice,
-                        submitting: false,
+                        view_only_override: None,
+                        pending: None,
                         error_message: None,
                     });
                 }
@@ -488,6 +469,7 @@ impl PtfEnhancedOverlay {
                     self.pending_actions.push_back(OverlayAction::CancelConnect);
                 }
                 UiAction::SubmitMasterPair {
+                    attempt,
                     host_id,
                     address,
                     password,
@@ -504,35 +486,28 @@ impl PtfEnhancedOverlay {
                     std::thread::Builder::new()
                         .name("ptfenhanced-pair".into())
                         .spawn(move || {
-                            match orch.pair_with_master_password(
-                                &mut host,
-                                &address,
-                                &profiles,
-                                (&identity.0, &identity.1),
-                                &password,
-                                &device_name,
-                                ttl_choice,
-                                Duration::from_secs(10),
-                            ) {
-                                Ok(info) => {
-                                    let _ = tx.send(BgEvent::PairSucceeded {
-                                        host_id,
-                                        address,
-                                        fp_hex: info.host_fingerprint_hex,
-                                        expires_unix: info.expires_unix,
-                                        ttl: ttl_choice,
-                                    });
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(BgEvent::PairFailed(
-                                        pf_custom_client_core::format_concise_error(&e),
-                                    ));
-                                }
-                            }
+                            let result = orch
+                                .pair_with_master_password(
+                                    &mut host,
+                                    &address,
+                                    &profiles,
+                                    (&identity.0, &identity.1),
+                                    &password,
+                                    &device_name,
+                                    ttl_choice,
+                                    Duration::from_secs(10),
+                                )
+                                .map_err(|e| pf_custom_client_core::format_concise_error(&e));
+                            let _ = tx.send(BgEvent::PairFinished(PairingCompletion {
+                                attempt,
+                                ttl: ttl_choice,
+                                result,
+                            }));
                         })
                         .ok();
                 }
                 UiAction::SubmitPinPair {
+                    attempt,
                     host_id,
                     address,
                     pin,
@@ -549,30 +524,22 @@ impl PtfEnhancedOverlay {
                     std::thread::Builder::new()
                         .name("ptfenhanced-pin-pair".into())
                         .spawn(move || {
-                            match orch.pair_with_pin(
-                                &mut host,
-                                &address,
-                                &profiles,
-                                (&identity.0, &identity.1),
-                                &pin,
-                                &device_name,
-                                Duration::from_secs(15),
-                            ) {
-                                Ok(info) => {
-                                    let _ = tx.send(BgEvent::PairSucceeded {
-                                        host_id,
-                                        address,
-                                        fp_hex: info.host_fingerprint_hex,
-                                        expires_unix: None,
-                                        ttl: prev_ttl,
-                                    });
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(BgEvent::PairFailed(
-                                        pf_custom_client_core::format_concise_error(&e),
-                                    ));
-                                }
-                            }
+                            let result = orch
+                                .pair_with_pin(
+                                    &mut host,
+                                    &address,
+                                    &profiles,
+                                    (&identity.0, &identity.1),
+                                    &pin,
+                                    &device_name,
+                                    Duration::from_secs(15),
+                                )
+                                .map_err(|e| pf_custom_client_core::format_concise_error(&e));
+                            let _ = tx.send(BgEvent::PairFinished(PairingCompletion {
+                                attempt,
+                                ttl: prev_ttl,
+                                result,
+                            }));
                         })
                         .ok();
                 }

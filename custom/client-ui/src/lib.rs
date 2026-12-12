@@ -13,8 +13,8 @@ pub mod widgets;
 pub use i18n::Lang;
 pub use overlay::{DockEdge, StreamHudTelemetry, StreamOverlayState, DESKTOP_TOP_BAR_HEIGHT};
 pub use state::{
-    ActiveTab, AppUiState, AppUpdatePhase, AppUpdateState, ConnectingModalState, PairingMethod,
-    PairingModalState, PlatformKind, SafeInsets, SettingsFormDraft, SpecialKeyCombo,
+    ActiveTab, AppUiState, AppUpdatePhase, AppUpdateState, ConnectingModalState, PairingCompletion,
+    PairingMethod, PairingModalState, PlatformKind, SafeInsets, SettingsFormDraft, SpecialKeyCombo,
     StreamConnectStage, UiAction,
 };
 pub use theme::{apply_mobile_metrics, apply_ptfenhanced_theme};
@@ -78,6 +78,98 @@ mod tests {
                 raw_toml: "[network_identity]\nnetwork_name = \"office\"\n".into(),
             }],
             settings: Default::default(),
+        }
+    }
+
+    fn pairing(
+        state: &mut AppUiState,
+        reason: pf_custom_client_core::AuthErrorKind,
+        method: PairingMethod,
+        view_only_override: Option<bool>,
+    ) -> PairingCompletion {
+        let host = sample_data().hosts.remove(0);
+        let modal = state.pairing_modal.insert(PairingModalState {
+            host_id: host.id,
+            host_name: host.name,
+            address: host.addresses[1].clone(),
+            view_only_override,
+            reason,
+            method,
+            verified_fingerprint: host.pinned_fingerprint,
+            password_input: "test".into(),
+            pin_input: "1234".into(),
+            reveal_password: false,
+            ttl_choice: CredentialTtlChoice::Days7,
+            pending: None,
+            error_message: None,
+        });
+        let attempt = match modal.submit() {
+            UiAction::SubmitMasterPair { attempt, .. }
+            | UiAction::SubmitPinPair { attempt, .. } => attempt,
+            _ => panic!("unexpected pairing action"),
+        };
+        PairingCompletion {
+            attempt,
+            ttl: modal.ttl_choice,
+            result: Ok(pf_custom_client_core::PairResultInfo {
+                host_fingerprint_hex: "cd".repeat(32),
+                expires_unix: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn peek_survives_pairing_and_renewal_for_one_connection() {
+        use pf_custom_client_core::{AuthErrorKind, ConnectTarget};
+        for reason in [AuthErrorKind::Unpaired, AuthErrorKind::CredentialExpired] {
+            for method in [PairingMethod::MasterPassword, PairingMethod::HostPin] {
+                let mut state = AppUiState::new(PlatformKind::Desktop);
+                let mut data = sample_data();
+                for choice in [Some(true), None, Some(false)] {
+                    let done = pairing(&mut state, reason, method, choice);
+                    assert_eq!(
+                        state.finish_pairing(done, &mut data.hosts),
+                        Some((
+                            "h1".into(),
+                            ConnectTarget::SpecificAddress("a2".into()),
+                            choice
+                        ))
+                    );
+                    assert!(!data.hosts[0].default_stream_prefs.view_only);
+                    assert!(state.pairing_modal.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_pairing_cannot_save_or_replace_a_new_attempt() {
+        use pf_custom_client_core::AuthErrorKind::Unpaired;
+        for replace in [false, true] {
+            for success in [false, true] {
+                let mut state = AppUiState::new(PlatformKind::Android);
+                let mut data = sample_data();
+                let mut late = pairing(&mut state, Unpaired, PairingMethod::HostPin, None);
+                if !success {
+                    late.result = Err("late response".into());
+                }
+                assert!(state.handle_back());
+                let next = replace
+                    .then(|| pairing(&mut state, Unpaired, PairingMethod::HostPin, Some(true)));
+                assert!(state.finish_pairing(late, &mut data.hosts).is_none());
+                assert_eq!(data.hosts[0].pinned_fingerprint, Some("ab".repeat(32)));
+                if let Some(next) = next {
+                    let modal = state.pairing_modal.as_ref().unwrap();
+                    assert!(modal.pending.is_some() && modal.error_message.is_none());
+                    assert_eq!(
+                        state.finish_pairing(next, &mut data.hosts).unwrap().2,
+                        Some(true)
+                    );
+                    assert_eq!(data.hosts[0].pinned_fingerprint, Some("cd".repeat(32)));
+                } else {
+                    assert!(state.pairing_modal.is_none());
+                }
+            }
         }
     }
 
@@ -391,7 +483,8 @@ mod tests {
             pin_input: String::new(),
             reveal_password: false,
             ttl_choice: CredentialTtlChoice::Days7,
-            submitting: false,
+            view_only_override: None,
+            pending: None,
             error_message: Some(
                 "Incorrect password or host unreachable over 10.126.126.123:9777".into(),
             ),

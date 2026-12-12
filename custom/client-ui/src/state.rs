@@ -3,10 +3,11 @@
 use crate::i18n::{tr, Lang};
 use crate::overlay::StreamOverlayState;
 use pf_custom_client_core::{
-    AppSettings, AuthErrorKind, ConnectProgress, CredentialTtlChoice, EasyTierNetworkProfile,
-    HostAddress, HostEntry, MouseMode, StatsHudMode, StreamPrefs, TouchMode, UiLanguage,
-    DEFAULT_PUNKTFUNK_PORT,
+    AppSettings, AuthErrorKind, ConnectProgress, ConnectTarget, CredentialTtlChoice,
+    EasyTierNetworkProfile, HostAddress, HostEntry, MouseMode, PairResultInfo, StatsHudMode,
+    StreamPrefs, TouchMode, UiLanguage, DEFAULT_PUNKTFUNK_PORT,
 };
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlatformKind {
@@ -114,12 +115,23 @@ pub enum PairingMethod {
     HostPin,
 }
 
-/// Pairing / credential renewal modal opened when a host is unpaired or expired.
+/// A retry on the same host and address is a different submission.
+#[derive(Clone, Debug)]
+pub struct PairingAttempt(Arc<()>);
+
+pub struct PairingCompletion {
+    pub attempt: PairingAttempt,
+    pub ttl: CredentialTtlChoice,
+    pub result: Result<PairResultInfo, String>,
+}
+
+/// The View-Only override belongs to this connection, including any renewal.
 #[derive(Clone, Debug)]
 pub struct PairingModalState {
     pub host_id: String,
     pub host_name: String,
     pub address: HostAddress,
+    pub view_only_override: Option<bool>,
     pub reason: AuthErrorKind,
     pub method: PairingMethod,
     pub verified_fingerprint: Option<String>,
@@ -127,8 +139,33 @@ pub struct PairingModalState {
     pub pin_input: String,
     pub reveal_password: bool,
     pub ttl_choice: CredentialTtlChoice,
-    pub submitting: bool,
+    pub pending: Option<PairingAttempt>,
     pub error_message: Option<String>,
+}
+
+impl PairingModalState {
+    pub(crate) fn submit(&mut self) -> UiAction {
+        let attempt = PairingAttempt(Arc::new(()));
+        self.pending = Some(attempt.clone());
+        self.error_message = None;
+        let host_id = self.host_id.clone();
+        let address = self.address.clone();
+        match self.method {
+            PairingMethod::MasterPassword => UiAction::SubmitMasterPair {
+                attempt,
+                host_id,
+                address,
+                password: self.password_input.clone(),
+                ttl_choice: self.ttl_choice,
+            },
+            PairingMethod::HostPin => UiAction::SubmitPinPair {
+                attempt,
+                host_id,
+                address,
+                pin: self.pin_input.trim().to_string(),
+            },
+        }
+    }
 }
 
 /// Text-editable numeric draft for Client Settings (avoids clunky touch sliders).
@@ -277,12 +314,14 @@ pub enum UiAction {
     },
     CancelConnect,
     SubmitMasterPair {
+        attempt: PairingAttempt,
         host_id: String,
         address: HostAddress,
         password: String,
         ttl_choice: CredentialTtlChoice,
     },
     SubmitPinPair {
+        attempt: PairingAttempt,
         host_id: String,
         address: HostAddress,
         pin: String,
@@ -438,6 +477,36 @@ impl AppUiState {
             safe_insets: SafeInsets::default(),
             overlay: StreamOverlayState::default(),
         }
+    }
+
+    /// A cancelled or replaced dialog owns no completion, even for the same endpoint.
+    pub fn finish_pairing(
+        &mut self,
+        done: PairingCompletion,
+        hosts: &mut [HostEntry],
+    ) -> Option<(String, ConnectTarget, Option<bool>)> {
+        let modal = self.pairing_modal.as_mut()?;
+        if !Arc::ptr_eq(&modal.pending.as_ref()?.0, &done.attempt.0) {
+            return None;
+        }
+        let info = match done.result {
+            Ok(info) => info,
+            Err(message) => {
+                modal.pending = None;
+                modal.error_message = Some(message);
+                return None;
+            }
+        };
+        let modal = self.pairing_modal.take()?;
+        let host = hosts.iter_mut().find(|host| host.id == modal.host_id)?;
+        host.pinned_fingerprint = Some(info.host_fingerprint_hex);
+        host.credential_expires_at = info.expires_unix;
+        host.last_ttl_choice = done.ttl;
+        Some((
+            modal.host_id,
+            ConnectTarget::SpecificAddress(modal.address.id().to_owned()),
+            modal.view_only_override,
+        ))
     }
 
     pub fn select_host(&mut self, host: &HostEntry) {
