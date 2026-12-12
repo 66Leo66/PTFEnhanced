@@ -193,7 +193,6 @@ impl PtfEnhancedOverlay {
                         launch: None,
                         title: spec.host_name.clone(),
                         preset: None,
-                        request_access: false,
                         profile: None,
                     };
                     *self.launch_mailbox.lock().unwrap() = Some(spec);
@@ -920,7 +919,7 @@ impl Overlay for PtfEnhancedOverlay {
                     .overlay
                     .set_connecting_stage(Some(StreamConnectStage::WaitingFirstFrame));
             }
-            SessionPhase::Ended(_) | SessionPhase::Failed(_) => {
+            SessionPhase::Ended(outcome) => {
                 self.ui_state.in_stream = false;
                 self.held_hotkey = None;
                 self.ui_state.overlay.sidebar_open = false;
@@ -928,9 +927,10 @@ impl Overlay for PtfEnhancedOverlay {
                 if let Some(lease) = self.active_et_lease.take() {
                     self.easytier.release_session(&lease.et_net_id);
                 }
-                if let SessionPhase::Failed(msg) = phase {
-                    self.ui_state.banner_error = Some(msg.to_string());
-                }
+                self.ui_state.banner_error = outcome.console_banner(None);
+            }
+            SessionPhase::LaunchRefused(message) => {
+                self.ui_state.banner_error = Some(message.to_owned());
             }
             SessionPhase::AwaitingApproval | SessionPhase::Reconnecting(_) => {}
         }
