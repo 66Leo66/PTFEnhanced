@@ -18,8 +18,6 @@ targets:
       - path: App
         excludes:
           - "Resources/.gitkeep"
-    info:
-      path: Config/Info.plist
     dependencies:
       - package: PunktfunkApple
         product: PunktfunkKit
@@ -38,6 +36,8 @@ targets:
       - sdk: libresolv.tbd
     settings:
       base:
+        INFOPLIST_FILE: Config/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
         PRODUCT_BUNDLE_IDENTIFIER: io.unom.punktfunk.enhanced
         PRODUCT_NAME: PtfEnhancedIOS
         MARKETING_VERSION: "0.49.0"

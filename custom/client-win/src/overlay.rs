@@ -1,6 +1,7 @@
 //! `PtfEnhancedOverlay`: implements `pf_presenter::overlay::Overlay` using `custom/client-ui` + `custom/client-core`.
 
 use crate::input::{KeyChord, write_clipboard};
+use crate::inputs::Inputs;
 use crate::raster::EguiRasterizer;
 use crate::vk_overlay::EguiVkSurface;
 use anyhow::Result;
@@ -99,6 +100,7 @@ pub struct PtfEnhancedOverlay {
     sidebar_hotkey: KeyChord,
     held_hotkey: Option<sdl3::keyboard::Keycode>,
     clipboard: Option<sdl3::clipboard::ClipboardUtil>,
+    inputs: Option<Inputs>,
     start_time: Instant,
     last_scale: f32,
     pending_actions: VecDeque<OverlayAction>,
@@ -133,6 +135,7 @@ impl PtfEnhancedOverlay {
             sidebar_hotkey: KeyChord::load(&store.data().settings.sidebar_hotkey),
             held_hotkey: None,
             clipboard: None,
+            inputs: None,
             store,
             easytier,
             orchestrator,
@@ -177,7 +180,7 @@ impl PtfEnhancedOverlay {
                 BgEvent::ConnectReady(spec) => {
                     self.ui_state.connecting_modal = None;
                     self.ui_state.in_stream = true;
-                    self.ui_state.overlay.live_prefs = spec.prefs.clone();
+                    self.ui_state.overlay.begin_stream(spec.prefs.clone());
                     self.ui_state.overlay.telemetry.host_name = spec.host_name.clone();
                     self.ui_state.overlay.telemetry.route_label = spec.route_label.clone();
                     self.ui_state
@@ -669,11 +672,10 @@ impl PtfEnhancedOverlay {
                         .push_back(CustomStreamCommand::SetFullscreen(on));
                 }
                 UiAction::SetClipboardSync(on) => {
-                    self.pending_custom
-                        .push_back(CustomStreamCommand::SetClipboard(on));
+                    self.ui_state.overlay.live_prefs.clipboard_sync = on;
                 }
                 UiAction::SetMicrophone(on) => {
-                    self.pending_custom.push_back(CustomStreamCommand::SetMic(on));
+                    self.ui_state.overlay.live_prefs.microphone_enabled = on;
                 }
                 UiAction::SetStatsHud(mode) => {
                     let tier = match mode {
@@ -690,6 +692,7 @@ impl PtfEnhancedOverlay {
                         .push_back(CustomStreamCommand::ReleaseMouse);
                 }
                 UiAction::DisconnectStream => {
+                    self.inputs = None;
                     self.ui_state.overlay.sidebar_open = false;
                     self.ui_state.overlay.set_connecting_stage(None);
                     self.pending_custom
@@ -922,6 +925,7 @@ impl Overlay for PtfEnhancedOverlay {
             SessionPhase::Ended(outcome) => {
                 self.ui_state.in_stream = false;
                 self.held_hotkey = None;
+                self.inputs = None;
                 self.ui_state.overlay.sidebar_open = false;
                 self.ui_state.overlay.set_connecting_stage(None);
                 if let Some(lease) = self.active_et_lease.take() {
@@ -932,7 +936,8 @@ impl Overlay for PtfEnhancedOverlay {
             SessionPhase::LaunchRefused(message) => {
                 self.ui_state.banner_error = Some(message.to_owned());
             }
-            SessionPhase::AwaitingApproval | SessionPhase::Reconnecting(_) => {}
+            SessionPhase::Reconnecting(_) => self.inputs = None,
+            SessionPhase::AwaitingApproval => {}
         }
     }
 
@@ -953,6 +958,9 @@ impl Overlay for PtfEnhancedOverlay {
     }
 
     fn take_custom_command(&mut self) -> Option<CustomStreamCommand> {
+        if let Some(inputs) = &mut self.inputs {
+            self.needs_redraw |= inputs.update(&mut self.ui_state.overlay);
+        }
         self.pending_custom.pop_front()
     }
 
@@ -987,8 +995,13 @@ impl Overlay for PtfEnhancedOverlay {
         self.needs_redraw = true;
     }
 
-    fn set_host_supports_stream_policy(&mut self, supported: bool) {
-        self.ui_state.overlay.host_supports_stream_policy = supported;
+    fn session_connected(
+        &mut self,
+        client: &Arc<punktfunk_core::client::NativeClient>,
+        echo_cancel: bool,
+    ) {
+        self.ui_state.overlay.host_supports_stream_policy = client.supports_stream_policy();
+        self.inputs = Some(Inputs::new(client.clone(), echo_cancel));
         self.needs_redraw = true;
     }
 

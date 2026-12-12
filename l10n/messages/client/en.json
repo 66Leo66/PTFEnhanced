@@ -1390,5 +1390,9 @@
 	"notice_decoder_stuck": "This device's video decoder stopped responding. Restart the device, then stream again.",
 	"notice_size_too_large": "This device can't decode a {width}×{height} stream. Pick a lower resolution.",
 	"hosts_error_name_empty": "Enter a name for the host.",
-	"dial_session_not_started": "The stream didn't start. Check the app's log."
+	"dial_session_not_started": "The stream didn't start. Check the app's log.",
+	"enhanced_mic_start_failed": "Couldn't start the microphone. Check your audio input and try again.",
+	"enhanced_mic_permission": "The microphone is off. Allow microphone access in system settings.",
+	"enhanced_mic_host": "The host hasn’t allowed microphone input for this session.",
+	"enhanced_clipboard_failed": "Clipboard sync is off. Check the host’s clipboard permissions."
 }

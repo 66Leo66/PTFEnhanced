@@ -143,23 +143,16 @@ public final class SessionAudio: @unchecked Sendable {
         #endif
     }
 
-    /// Start playback (and, if enabled+authorized, the mic uplink). Empty UIDs = system default
-    /// device; on iOS the UIDs are ignored entirely (routes are AVAudioSession-managed).
-    /// ASYNCHRONOUS on every platform: the engines start on `engineQueue` (iOS/tvOS activate the
-    /// AVAudioSession off the main thread first), gated by `!flag.isStopped` — so playback is
-    /// live shortly after, not on return. An engine start can block on the audio server for
-    /// seconds, and the caller's (main) thread is where macOS input capture lives — it must
-    /// never wait. The mic may start later still if the permission prompt is pending.
-    /// `echoCancel` picks the engine topology — see the header note and `wantsCombined`.
-    ///
-    /// `videoLatency` is the session's END-TO-END latency meter (capture→on-glass). Pass it to arm
-    /// A/V sync: it is the only thing that tells the audio plane where the picture actually is, and
-    /// without it the ring free-runs. Omit it for a playback-only session, where no such figure
-    /// is measured.
+    /// Start playback and any authorized capture on the engine queue. Empty UIDs use
+    /// the default devices. On iOS the audio session picks both routes.
+    /// For an already authorized microphone, `onMicStart` reports whether the initial
+    /// engine is running. A pending permission prompt can add capture later.
+    /// Pass the video latency meter to synchronize playback with the displayed picture.
     @MainActor
     public func start(
         speakerUID: String, micUID: String, micChannel: Int, micEnabled: Bool, echoCancel: Bool,
-        spatialAudio: Bool = SettingDefault.spatialAudio, videoLatency: LatencyMeter? = nil
+        spatialAudio: Bool = SettingDefault.spatialAudio, videoLatency: LatencyMeter? = nil,
+        onMicStart: (@Sendable (Bool) -> Void)? = nil
     ) {
         self.videoLatency = videoLatency // before any dispatch below — startDrain reads it
         // Before any engine exists: the recovery watches the hardware, not the engines, and the
@@ -170,29 +163,24 @@ public final class SessionAudio: @unchecked Sendable {
             micEnabled: micEnabled, echoCancel: echoCancel, spatialAudio: spatialAudio)
         stateLock.unlock()
         installDeviceChangeRecovery(micEnabled: micEnabled)
-        #if os(macOS)
-        // No AVAudioSession on macOS — but the engines start on `engineQueue`, never the
-        // caller's (main) thread: a voice-processing start can block on the audio server for
-        // seconds, and the main thread is where input capture lives.
-        engineQueue.async { [weak self] in
+        let start: @Sendable () -> Void = { [weak self] in
             guard let self, !self.flag.isStopped else { return }
             self.startEngines(
                 speakerUID: speakerUID, micUID: micUID, micChannel: micChannel,
                 micEnabled: micEnabled, echoCancel: echoCancel)
-        }
-        #else
-        // Configure + activate the session OFF the main thread (it blocks on the audio server),
-        // then start the engines on `engineQueue` once it's active — engine routing/format
-        // depend on the active session. A stop() racing in between is caught by the flag guard.
-        Self.sessionQueue.async { [weak self] in
-            guard let self else { return }
-            self.activateAudioSession(micEnabled: micEnabled)
-            self.engineQueue.async { [weak self] in
-                guard let self, !self.flag.isStopped else { return }
-                self.startEngines(
-                    speakerUID: speakerUID, micUID: micUID, micChannel: micChannel,
-                    micEnabled: micEnabled, echoCancel: echoCancel)
+            if let onMicStart {
+                let mic = self.stateLock.withLock { self.topology.combined ?? self.topology.capture }
+                onMicStart(mic?.isRunning == true)
             }
+        }
+        #if os(macOS)
+        engineQueue.async(execute: start)
+        #else
+        // Route and format selection depend on an active session.
+        Self.sessionQueue.async { [weak self] in
+            guard let self, !self.flag.isStopped else { return }
+            self.activateAudioSession(micEnabled: micEnabled)
+            self.engineQueue.async(execute: start)
         }
         #endif
     }

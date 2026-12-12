@@ -10,6 +10,14 @@ pub enum Lang {
 }
 
 impl Lang {
+    pub fn message<R>(self, text: impl FnOnce() -> R) -> R {
+        let tag = match self {
+            Self::En => "en",
+            Self::ZhCn => "zh-Hans",
+        };
+        pf_l10n::with_language(tag, text)
+    }
+
     /// Resolve the active UI language from user preference and optional OS locale hint.
     pub fn resolve(pref: UiLanguage, system_locale_hint: Option<&str>) -> Self {
         match pref {

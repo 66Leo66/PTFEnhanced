@@ -446,7 +446,7 @@ impl AndroidCustomRuntime {
                     self.ui_state.banner_error = None;
                     self.ui_state.in_stream = true;
                     self.ui_state.overlay.sidebar_open = false;
-                    self.ui_state.overlay.live_prefs = prefs.clone();
+                    self.ui_state.overlay.begin_stream(prefs.clone());
                     self.ui_state.overlay.telemetry.host_name = host_name.clone();
                     self.ui_state.overlay.telemetry.route_label = route_label.clone();
                     self.ui_state
@@ -1380,6 +1380,16 @@ mod jni_exports {
         is_mouse: jboolean,
     ) -> jboolean {
         with_runtime(|rt| rt.overlay_consumes_pointer(x_dp, y_dp, is_mouse)).unwrap_or(true)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeMicFailed(
+        _env: EnvUnowned,
+        _this: JObject,
+        reason: jint,
+    ) {
+        let error = pf_custom_client_ui::overlay::MicError::from_code(reason as u8);
+        with_runtime(|rt| rt.ui_state.overlay.mic_failed(error));
     }
 
     #[unsafe(no_mangle)]

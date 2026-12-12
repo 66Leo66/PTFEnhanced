@@ -76,6 +76,9 @@ object NativeBridge {
     external fun nativeStartAudio(handle: Long, lowLatencyMode: Boolean, isTv: Boolean)
     external fun nativeStopAudio(handle: Long)
 
+    external fun nativeAccessState(handle: Long): IntArray?
+    external fun nativeMicActive(handle: Long): Boolean
+    external fun nativeSetMicMuted(handle: Long, muted: Boolean)
     external fun nativeStartMic(handle: Long, echoCancel: Boolean): Int
     external fun nativeStopMic(handle: Long)
 
