@@ -194,7 +194,7 @@ impl ControlTask {
         self.task.ends.bitrate_tx.send(want)?;
         if prev_live > 0 && want >= prev_live.saturating_add(prev_live / 5) {
             self.crisp_refresh_clean = None;
-            let _ = self.task.ends.keyframe_tx.send(());
+            let _ = self.task.ends.keyframe_tx.send(None);
         } else if prev_live > 0 && want < prev_live {
             self.crisp_refresh_clean = Some(0);
         }
