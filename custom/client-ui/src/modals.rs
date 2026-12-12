@@ -339,16 +339,9 @@ fn render_pairing_modal(
                                 if resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
                                     && !modal.password_input.is_empty()
-                                    && !modal.submitting
+                                    && modal.pending.is_none()
                                 {
-                                    modal.submitting = true;
-                                    modal.error_message = None;
-                                    actions.push(UiAction::SubmitMasterPair {
-                                        host_id: modal.host_id.clone(),
-                                        address: modal.address.clone(),
-                                        password: modal.password_input.clone(),
-                                        ttl_choice: modal.ttl_choice,
-                                    });
+                                    actions.push(modal.submit());
                                 }
                                 if icon_text_button(
                                     ui,
@@ -410,15 +403,9 @@ fn render_pairing_modal(
                             if resp.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
                                 && !modal.pin_input.trim().is_empty()
-                                && !modal.submitting
+                                && modal.pending.is_none()
                             {
-                                modal.submitting = true;
-                                modal.error_message = None;
-                                actions.push(UiAction::SubmitPinPair {
-                                    host_id: modal.host_id.clone(),
-                                    address: modal.address.clone(),
-                                    pin: modal.pin_input.trim().to_string(),
-                                });
+                                actions.push(modal.submit());
                             }
                         }
                     }
@@ -440,17 +427,17 @@ fn render_pairing_modal(
                     ui.horizontal_wrapped(|ui| {
                         let can_submit = match modal.method {
                             PairingMethod::MasterPassword => {
-                                !modal.password_input.is_empty() && !modal.submitting
+                                !modal.password_input.is_empty() && modal.pending.is_none()
                             }
                             PairingMethod::HostPin => {
-                                !modal.pin_input.trim().is_empty() && !modal.submitting
+                                !modal.pin_input.trim().is_empty() && modal.pending.is_none()
                             }
                         };
                         ui.add_enabled_ui(can_submit, |ui| {
                             if icon_text_button(
                                 ui,
                                 "🔑",
-                                if modal.submitting {
+                                if modal.pending.is_some() {
                                     tr(lang, "Pairing...", "正在配对...")
                                 } else {
                                     tr(lang, "Pair & Connect", "配对并连接")
@@ -459,25 +446,7 @@ fn render_pairing_modal(
                             )
                             .clicked()
                             {
-                                modal.submitting = true;
-                                modal.error_message = None;
-                                match modal.method {
-                                    PairingMethod::MasterPassword => {
-                                        actions.push(UiAction::SubmitMasterPair {
-                                            host_id: modal.host_id.clone(),
-                                            address: modal.address.clone(),
-                                            password: modal.password_input.clone(),
-                                            ttl_choice: modal.ttl_choice,
-                                        });
-                                    }
-                                    PairingMethod::HostPin => {
-                                        actions.push(UiAction::SubmitPinPair {
-                                            host_id: modal.host_id.clone(),
-                                            address: modal.address.clone(),
-                                            pin: modal.pin_input.trim().to_string(),
-                                        });
-                                    }
-                                }
+                                actions.push(modal.submit());
                             }
                         });
                         if icon_text_button(
