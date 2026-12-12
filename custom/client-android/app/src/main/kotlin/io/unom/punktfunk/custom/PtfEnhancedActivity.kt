@@ -43,7 +43,6 @@ import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -71,12 +70,21 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val keyRepeatHandler = Handler(Looper.getMainLooper())
     private var repeatVk = 0
-    private val connectGen = AtomicLong(0L)
+    private val sessions = StreamSessions(streamExecutor) { handle ->
+        try {
+            NativeBridge.nativeDisconnectQuit(handle)
+            NativeBridge.nativeVideoDrain(handle, false)
+            NativeBridge.nativeStopVideo(handle)
+            NativeBridge.nativeStopAudio(handle)
+            NativeBridge.nativeStopMic(handle)
+        } finally {
+            NativeBridge.nativeClose(handle)
+        }
+    }
 
     @Volatile
     private var streamingForeground = false
-    @Volatile
-    private var sessionHandle: Long = 0L
+    private val sessionHandle: Long get() = sessions.handle
     @Volatile
     private var videoStarted = false
     @Volatile
@@ -477,7 +485,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (::appUpdater.isInitialized) {
             appUpdater.shutdown()
         }
-        streamExecutor.shutdownNow()
+        sessions.shutdown()
         super.onDestroy()
     }
 
@@ -850,7 +858,9 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         val statsHud = obj.optString("stats_hud", "off")
         val wireMtuCap = obj.optInt("wire_mtu_cap", 0)
 
-        val gen = connectGen.incrementAndGet()
+        setClipboardSyncEnabled(0L, false)
+        val gen = sessions.reset()
+        videoStarted = false
         gameCaptureMode = gameCapture
         touchModePref = touchMode
         viewOnlyMode = viewOnly
@@ -919,47 +929,26 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         }.toString()
 
         streamExecutor.execute {
-            // Clean up any stale session handle before opening a new one, and tell the host to
-            // restore physical displays immediately.
-            val prev = sessionHandle
-            if (prev != 0L) {
-                sessionHandle = 0L
-                videoStarted = false
-                mainHandler.post { setClipboardSyncEnabled(0L, false) }
-                NativeBridge.nativeDisconnectQuit(prev)
-                NativeBridge.nativeVideoDrain(prev, false)
-                NativeBridge.nativeStopVideo(prev)
-                NativeBridge.nativeStopAudio(prev)
-                NativeBridge.nativeStopMic(prev)
-                NativeBridge.nativeClose(prev)
-            }
-
-            if (connectGen.get() != gen || !streamingForeground) {
+            if (sessions.generation != gen || !streamingForeground) {
                 return@execute
             }
 
             val handle = NativeBridge.nativeConnect(reqJson)
-            if (handle != 0L && (connectGen.get() != gen || !streamingForeground)) {
-                // Teardown raced with nativeConnect; close immediately so host displays turn back on.
-                NativeBridge.nativeDisconnectQuit(handle)
-                NativeBridge.nativeClose(handle)
-                return@execute
-            }
             if (handle == 0L) {
-                if (connectGen.get() != gen) return@execute
+                if (sessions.generation != gen) return@execute
                 val token = NativeBridge.nativeTakeLastError()
                 val said = NativeBridge.nativeTakeLastSaid()
                 val detail = listOf(token, said).filter { it.isNotBlank() }.joinToString(": ")
                     .ifBlank { "Couldn't open video stream" }
                 mainHandler.post {
-                    if (connectGen.get() == gen) {
+                    if (sessions.generation == gen) {
                         teardownStream(deliberate = false, errorMsg = "Stream connect failed ($detail)")
                     }
                 }
                 return@execute
             }
 
-            sessionHandle = handle
+            if (!sessions.adopt(gen, handle)) return@execute
             CustomUiBridge.nativeSetStreamStage(3)
             hostSupportsTouch = NativeBridge.nativeHostSupportsTouch(handle)
             hostSupportsClipboard = NativeBridge.nativeClipSupported(handle)
@@ -1000,7 +989,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 NativeBridge.nativeStartMic(handle, true)
             }
             mainHandler.post {
-                if (connectGen.get() != gen || sessionHandle != handle) return@post
+                if (sessions.generation != gen || sessionHandle != handle) return@post
                 pinStreamDisplayRate(currentStreamHz.toFloat())
                 setClipboardSyncEnabled(handle, clipboardEnabled && !viewOnlyMode)
                 updateVideoSurfaceLayout()
@@ -1009,7 +998,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 mainHandler.removeCallbacks(watchdogRunnable)
                 mainHandler.postDelayed(watchdogRunnable, 150L)
                 mainHandler.postDelayed({
-                    if (connectGen.get() == gen && streamingForeground && sessionHandle == handle) {
+                    if (sessions.generation == gen && streamingForeground && sessionHandle == handle) {
                         mouseController.engageIfWanted()
                     }
                 }, 250L)
@@ -1058,7 +1047,6 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     private fun teardownStream(deliberate: Boolean, errorMsg: String) {
-        connectGen.incrementAndGet()
         mainHandler.removeCallbacks(watchdogRunnable)
         cancelKeyRepeat()
         awaitingFirstFrame = false
@@ -1070,9 +1058,8 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (::touchController.isInitialized) {
             touchController.reset()
         }
-        val h = sessionHandle
         setClipboardSyncEnabled(0L, false)
-        sessionHandle = 0L
+        sessions.reset()
         videoStarted = false
         hostSupportsStreamPolicy = false
         hostSupportsClipboard = false
@@ -1080,17 +1067,6 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         streamModeHeight = 0
         streamVideoWidth = 0
         streamVideoHeight = 0
-        if (h != 0L) {
-            streamExecutor.execute {
-                // Always send explicit quit so the host restores physical displays without linger.
-                NativeBridge.nativeDisconnectQuit(h)
-                NativeBridge.nativeVideoDrain(h, false)
-                NativeBridge.nativeStopVideo(h)
-                NativeBridge.nativeStopAudio(h)
-                NativeBridge.nativeStopMic(h)
-                NativeBridge.nativeClose(h)
-            }
-        }
         CustomUiBridge.nativeStreamEnded(errorMsg)
         setStreamingUiState(false)
     }
@@ -1243,6 +1219,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     private fun handleUiActions(actionsJson: String) {
+        if (isDestroyed) return
         val arr = JSONArray(actionsJson)
         for (i in 0 until arr.length()) {
             val obj = arr.getJSONObject(i)
