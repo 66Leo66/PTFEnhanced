@@ -572,8 +572,8 @@ impl Driver {
         }
     }
 
-    /// The host's end-of-burst report. A ramp step is still draining when it
-    /// lands, so the ramp folds every re-presentation in until the bytes stop.
+    /// A bring-up ramp can set the opening rate. Once video flows, a burst measures
+    /// link capacity alone. The controller checks encoder load before each climb.
     pub fn on_probe_result(&mut self, r: ProbeReport, now: Instant) {
         match self.probe.on_result(r, now) {
             probe::Measured::NotOurs => return,
@@ -589,23 +589,6 @@ impl Driver {
                 // with refused nothing and latches no cap.
                 if let Some(kbps) = wall_kbps {
                     self.abr.note_measured_wall(ceiling_kbps, kbps);
-                }
-                // Desktop and browsing rarely saturate 75% of a 750 ms window, so once a
-                // capacity burst proves a fast LAN, lift straight to the mode's opening rate.
-                if !self.fixed
-                    && self.pin_kbps.is_none()
-                    && self.floor.is_none()
-                    && self.abr.last_cut().is_none()
-                {
-                    let delivered_kbps = wall_kbps.unwrap_or_else(|| {
-                        (u64::from(ceiling_kbps) * 10 / 7).min(u64::from(u32::MAX)) as u32
-                    });
-                    let want = probe::ramp_start_kbps(delivered_kbps, self.stream_cap_kbps);
-                    if want > self.abr.current_kbps {
-                        if let Some(kbps) = self.abr.start_from_measurement(want, now) {
-                            self.pending.push(Action::SetBitrate(kbps));
-                        }
-                    }
                 }
             }
         }
@@ -1572,6 +1555,20 @@ mod tests {
         acts.iter().any(|(_, a)| matches!(a, Action::SetBitrate(_)))
     }
 
+    #[test]
+    fn a_fast_lan_opens_at_the_measured_mode_rate_before_video() {
+        let base = Instant::now();
+        let cfg = DriverConfig {
+            probe: true,
+            ramp: true,
+            ..quiet_config()
+        };
+        let (_, _, actions) = ramp_session(Driver::new(cfg, base), base, 1_000_000, 2_500);
+        assert!(actions.iter().any(|&(ms, action)| {
+            ms < 2_500 && action == Action::SetBitrate(cfg.stream_cap_kbps / 3)
+        }));
+    }
+
     /// A fixed rate ramps like a PyroWave pin: a 93 Mbit/s wall becomes `L`, told to the host
     /// before the first frame. The rate is the player's, so nothing asks to move it, and the
     /// verdict moves no controller state even where a controller runs.
@@ -1837,15 +1834,8 @@ mod tests {
         asked[i].0 + 25 + 5
     }
 
-    /// Video that arrives after the startup burst is what the window
-    /// measures.
-    ///
-    /// The embedder mirrors a finished probe's state for as long as it
-    /// stands, so the pump hands the driver the same `ProbeResult` on every
-    /// iteration — thousands of times a second. Only the first is the
-    /// measurement: treating the rest as fresh would re-base the byte anchor
-    /// each time, every window after the burst would read as nothing
-    /// delivered, and the session would never climb again.
+    /// The pump repeats a burst report until its next measurement. Only the first
+    /// copy moves the byte anchor. No copy can retarget an active encoder.
     #[test]
     fn delivery_after_the_burst_is_what_the_window_reports() {
         // 1 250 wire bytes a millisecond is 10 Mbps exactly over any window.
@@ -1926,6 +1916,10 @@ mod tests {
                 d.on_au(false);
             }
             let tick = d.tick(at(ms));
+            assert!(!tick
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::SetBitrate(_))));
             if let Some(w) = tick.window {
                 windows.push((w.discarded, w.sample.actual_kbps));
             }

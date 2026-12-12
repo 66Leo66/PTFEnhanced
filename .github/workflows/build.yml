@@ -102,7 +102,9 @@ jobs:
         run: bash scripts/ci/seed-windows-rs-shallow.sh
       - name: Test punktfunk-core, punktfunk-ffi, gen-headers, custom/client-core, client-ui, android, ios & host-updater
         run: |
-          cargo test -p punktfunk-core --features quic --lib -- drs master_pair pake registry reject
+          # The simulator has a wall-clock budget. Run it without competing test threads.
+          cargo test --locked --config 'profile.test.package.punktfunk-core.opt-level=2' \
+            -p punktfunk-core --features quic --lib -- --test-threads=1 abr:: master_pair pake registry reject
           cargo test -p punktfunk-ffi --features quic --lib
           cargo test -p gen-headers
           cargo test -p pf-custom-client-core --features easytier-embed
