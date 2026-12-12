@@ -374,9 +374,6 @@ impl IosCustomRuntime {
     }
 
     pub fn update_telemetry(&mut self, t: StreamHudTelemetry) {
-        if t.fps > 0 {
-            self.ui_state.overlay.set_connecting_stage(None);
-        }
         self.ui_state.overlay.telemetry = t;
     }
 
@@ -1403,6 +1400,17 @@ mod tests {
         assert!(rt.overlay_consumes_pointer(400.0, 400.0, false));
 
         rt.set_in_stream(true, "RTX4090", "Direct · 10.0.0.5");
+        rt.set_stream_stage(4);
+        rt.update_telemetry(StreamHudTelemetry {
+            fps: 60,
+            ..Default::default()
+        });
+        assert_eq!(
+            rt.ui_state.overlay.connecting_stage,
+            Some(StreamConnectStage::WaitingFirstFrame)
+        );
+        assert!(rt.overlay_consumes_pointer(512.0, 384.0, false));
+        rt.set_stream_stage(0);
         let pkt2 = rt.render_frame(2048, 1536, 2.0, 4096);
         assert_eq!(read_u32(&pkt2, 0), IOS_PACKET_MAGIC);
         assert_ne!(read_u32(&pkt2, 8) & FLAG_IN_STREAM, 0);

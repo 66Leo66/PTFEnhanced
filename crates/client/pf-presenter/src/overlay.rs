@@ -267,6 +267,9 @@ pub trait Overlay {
         None
     }
 
+    /// The first video frame reached the swapchain for this stream.
+    fn first_frame_presented(&mut self) {}
+
     /// Receive 1 Hz live stream telemetry (`StatsSnapshot`) for sidebar badges and Stats HUD.
     fn update_live_telemetry(&mut self, _snapshot: &punktfunk_core::hud::StatsSnapshot) {}
 

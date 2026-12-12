@@ -10,6 +10,31 @@ fn overlay(dir: &std::path::Path) -> PtfEnhancedOverlay {
     )
 }
 
+#[test]
+fn telemetry_does_not_reveal_video_before_the_first_present() {
+    let dir = std::env::temp_dir().join(pf_custom_client_core::model::new_id("ptf-wait"));
+    let mut app = overlay(&dir);
+    app.session_phase(SessionPhase::Streaming);
+    app.update_live_telemetry(&StatsSnapshot {
+        window_ms: 1000,
+        received: 60,
+        ..Default::default()
+    });
+    assert_eq!(
+        app.ui_state.overlay.connecting_stage,
+        Some(StreamConnectStage::WaitingFirstFrame)
+    );
+    app.first_frame_presented();
+    assert!(app.ui_state.overlay.connecting_stage.is_none());
+    app.session_phase(SessionPhase::Streaming);
+    assert!(app.ui_state.overlay.connecting_stage.is_some());
+    app.session_phase(SessionPhase::Ended(
+        pf_client_core::connect::ConnectOutcome::Cancelled,
+    ));
+    assert!(app.ui_state.overlay.connecting_stage.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn press(code: Keycode, keymod: Mod, repeat: bool) -> Event {
     Event::KeyDown {
         timestamp: 0,

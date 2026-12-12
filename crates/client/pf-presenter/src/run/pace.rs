@@ -72,9 +72,8 @@ impl Shell {
         Ok(presented)
     }
 
-    /// Present the frame the pace step vended at `aim_ns`, then book it: the HUD window,
-    /// the ready line, and under a glass clock the gate and the aim its stamp is checked
-    /// against. `true` when it reached the swapchain.
+    /// Announce readiness only after a video frame reaches the swapchain.
+    /// A busy presenter leaves the overlay waiting for the next attempt.
     fn present_vended(
         &mut self,
         st: &mut StreamState,
@@ -101,9 +100,14 @@ impl Shell {
         }
         self.overlay_damage.video_presented(Instant::now());
         st.win.push(&self.presenter);
-        if self.opts.json_status && !st.ready_announced {
+        if !st.ready_announced {
             st.ready_announced = true;
-            emit(SessionLine::Ready);
+            if self.opts.json_status {
+                emit(SessionLine::Ready);
+            }
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.first_frame_presented();
+            }
         }
         if self.presenter.present_timing_active() {
             // Hand the frame's stamps to the present-wait waiter — e2e/display

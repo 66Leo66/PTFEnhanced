@@ -989,9 +989,11 @@ impl Overlay for PtfEnhancedOverlay {
                 t.drs_scale_pct = pct;
             }
         }
-        if snap.presented.unwrap_or(0) > 0 || snap.received > 0 || t.fps > 0 {
-            self.ui_state.overlay.set_connecting_stage(None);
-        }
+        self.needs_redraw = true;
+    }
+
+    fn first_frame_presented(&mut self) {
+        self.ui_state.overlay.set_connecting_stage(None);
         self.needs_redraw = true;
     }
 

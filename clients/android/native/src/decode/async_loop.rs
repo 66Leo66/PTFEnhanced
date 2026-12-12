@@ -560,6 +560,7 @@ fn run_codec(
         let presented_now = state.rendered > rendered_before;
         aux.after_pass(client, work_t0, had_output, presented_now);
         if presented_now {
+            stats.note_submitted();
             state.log_progress();
             remember(memory, floor, state.rendered);
             if let Some(mut layer) = stale.take() {

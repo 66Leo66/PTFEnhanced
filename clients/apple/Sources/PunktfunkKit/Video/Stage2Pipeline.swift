@@ -1715,6 +1715,7 @@ public final class Stage2Pipeline {
     /// The pf-present line, on every pacing. Built in `init` so the decode callback can count
     /// decoder output; `start` names the pace once the session's policy is resolved.
     private let debugStats: PresentDebugStats
+    var hasPresentedVideo: Bool { debugStats.hasPresentedVideo }
 
     /// The Metal layer the hosting view installs + sizes.
     public var layer: CAMetalLayer { presenter.layer }
