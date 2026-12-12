@@ -5,6 +5,7 @@
 //! shared `custom/client-ui` (`egui`), and strict `no-tun` embedded EasyTier (`custom/client-core`).
 
 mod input;
+mod inputs;
 mod overlay;
 mod raster;
 mod vk_overlay;
@@ -80,12 +81,11 @@ fn main() -> Result<()> {
                 let spec = mailbox_cb.lock().unwrap().take();
                 let pin = punktfunk_core::fp::parse_hex32(&fp_hex).unwrap_or([0u8; 32]);
                 let mut settings = pf_client_core::trust::Settings::default();
-                let mut clipboard = true;
+                // The overlay owns both workers so they can start after Peek.
+                settings.mic_enabled = false;
                 let mut req_mode = native;
                 if let Some(ref s) = spec {
                     settings.bitrate_kbps = s.prefs.initial_bitrate_kbps();
-                    clipboard = s.prefs.clipboard_sync && !s.prefs.view_only;
-                    settings.mic_enabled = s.prefs.microphone_enabled && !s.prefs.view_only;
                     settings.enable_444 = s.prefs.hevc_444;
                     settings.host_screen = s.prefs.display_mode.to_host_screen_wish();
                     settings.mouse_mode = match s.prefs.mouse_mode {
@@ -111,7 +111,7 @@ fn main() -> Result<()> {
 
                 let mut params = SessionParams::from_plan(
                     &settings,
-                    clipboard,
+                    false,
                     None,
                     None,
                     None,

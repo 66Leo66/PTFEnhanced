@@ -1,5 +1,6 @@
 package io.unom.punktfunk.custom
 
+import android.Manifest
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
@@ -128,6 +129,17 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     private var highRefreshModeId = 0
     private var clipboardSync: CustomClipboardSync? = null
+    private var clipboardRequested = false
+    private var micRequested = false
+    private var microphone: SessionMicrophone? = null
+    private var permissionOwner: SessionMicrophone? = null
+    private val recordPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val owner = permissionOwner
+        permissionOwner = null
+        if (owner === microphone) owner?.permissionResult(granted)
+    }
 
     private val watchdogRunnable = object : Runnable {
         override fun run() {
@@ -137,6 +149,8 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 teardownStream(deliberate = false, errorMsg = "Stream disconnected.")
                 return
             }
+
+            refreshSessionInputs(h)
 
             // Refresh aspect-fit layout and negotiated refresh rate if a live mode switch landed.
             val modeNow = NativeBridge.nativeVideoSize(h)
@@ -819,6 +833,49 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         return bits
     }
 
+    private fun sessionMicrophone(handle: Long) = SessionMicrophone(
+        stream = streamExecutor,
+        ui = mainExecutor,
+        hasPermission = {
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        },
+        requestPermission = {
+            if (permissionOwner == null) {
+                permissionOwner = microphone
+                recordPermission.launch(Manifest.permission.RECORD_AUDIO)
+            } else {
+                microphone?.permissionResult(false)
+            }
+        },
+        hostAllows = { grants(handle) and 0x10 != 0 },
+        mute = { NativeBridge.nativeSetMicMuted(handle, it) },
+        start = {
+            NativeBridge.nativeStartMic(handle, true)
+            NativeBridge.nativeMicActive(handle)
+        },
+        stop = { NativeBridge.nativeStopMic(handle) },
+        failed = { reason ->
+            micRequested = false
+            CustomUiBridge.nativeMicFailed(reason.code)
+            overlayView.requestRedraw()
+        },
+    )
+
+    private fun grants(handle: Long) = NativeBridge.nativeAccessState(handle)?.firstOrNull() ?: 0
+
+    private fun refreshSessionInputs(handle: Long) {
+        if (handle == 0L || microphone == null) return
+        microphone?.update(micRequested, viewOnlyMode)
+        val sync = clipboardRequested && !viewOnlyMode && hostSupportsClipboard && grants(handle) and 0x08 != 0
+        if (sync != (clipboardSync != null)) setClipboardSyncEnabled(handle, sync)
+    }
+
+    private fun stopSessionInputs() {
+        microphone?.update(false, true)
+        microphone = null
+        setClipboardSyncEnabled(0L, false)
+    }
+
     private fun setClipboardSyncEnabled(handle: Long, enabled: Boolean) {
         val allow = enabled && !viewOnlyMode && hostSupportsClipboard && handle != 0L
         if (allow) {
@@ -858,7 +915,9 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         val statsHud = obj.optString("stats_hud", "off")
         val wireMtuCap = obj.optInt("wire_mtu_cap", 0)
 
-        setClipboardSyncEnabled(0L, false)
+        stopSessionInputs()
+        clipboardRequested = clipboardEnabled
+        micRequested = micEnabled
         val gen = sessions.reset()
         videoStarted = false
         gameCaptureMode = gameCapture
@@ -985,13 +1044,11 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             }
             NativeBridge.nativeSetVideoStatsEnabled(handle, true)
             NativeBridge.nativeStartAudio(handle, true, false)
-            if (micEnabled && !viewOnlyMode) {
-                NativeBridge.nativeStartMic(handle, true)
-            }
             mainHandler.post {
                 if (sessions.generation != gen || sessionHandle != handle) return@post
                 pinStreamDisplayRate(currentStreamHz.toFloat())
-                setClipboardSyncEnabled(handle, clipboardEnabled && !viewOnlyMode)
+                microphone = sessionMicrophone(handle)
+                refreshSessionInputs(handle)
                 updateVideoSurfaceLayout()
                 tryStartVideoOnSurface()
                 overlayView.requestRedraw()
@@ -1058,7 +1115,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (::touchController.isInitialized) {
             touchController.reset()
         }
-        setClipboardSyncEnabled(0L, false)
+        stopSessionInputs()
         sessions.reset()
         videoStarted = false
         hostSupportsStreamPolicy = false
@@ -1302,26 +1359,16 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 "set_view_only" -> {
                     viewOnlyMode = obj.optBoolean("enabled", false)
                     mouseController.onViewOnlyChanged(viewOnlyMode)
-                    if (viewOnlyMode) {
-                        touchController.reset()
-                        setClipboardSyncEnabled(sessionHandle, false)
-                    }
+                    if (viewOnlyMode) touchController.reset()
+                    refreshSessionInputs(sessionHandle)
                 }
                 "set_clipboard" -> {
-                    setClipboardSyncEnabled(sessionHandle, obj.optBoolean("enabled", false))
+                    clipboardRequested = obj.optBoolean("enabled", false)
+                    refreshSessionInputs(sessionHandle)
                 }
                 "set_mic" -> {
-                    val h = sessionHandle
-                    val enabled = obj.optBoolean("enabled", false)
-                    if (h != 0L) {
-                        streamExecutor.execute {
-                            if (enabled && !viewOnlyMode) {
-                                NativeBridge.nativeStartMic(h, true)
-                            } else {
-                                NativeBridge.nativeStopMic(h)
-                            }
-                        }
-                    }
+                    micRequested = obj.optBoolean("enabled", false)
+                    refreshSessionInputs(sessionHandle)
                 }
                 "set_stats_hud" -> {
                     val tier = when (obj.optString("tier")) {

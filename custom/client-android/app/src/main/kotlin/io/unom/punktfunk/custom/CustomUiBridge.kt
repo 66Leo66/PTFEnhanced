@@ -16,6 +16,7 @@ object CustomUiBridge {
     external fun nativeHandleBack(): Boolean
     external fun nativeOverlayConsumesTouch(xDp: Float, yDp: Float): Boolean
     external fun nativeOverlayConsumesPointer(xDp: Float, yDp: Float, isMouse: Boolean): Boolean
+    external fun nativeMicFailed(reason: Int)
     external fun nativeSetStreamStage(stage: Int)
     external fun nativeTouch(
         pointerId: Int,

@@ -145,9 +145,10 @@ jobs:
       - name: Build PTFEnhanced Windows Host (NVENC + QSV + AMF + MF), WGC capture worker & overlay updater
         shell: pwsh
         run: |
-          cargo build --release -p punktfunk-host --features nvenc,qsv
-          cargo build --release -p punktfunk-capture-worker
-          cargo build --release -p pf-host-updater
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release --locked -p punktfunk-host --features nvenc,qsv
+          cargo build --release --locked -p punktfunk-capture-worker
+          cargo build --release --locked -p pf-host-updater
       - name: Test live rate policy and Windows capture framing
         shell: pwsh
         run: |
@@ -321,13 +322,17 @@ jobs:
           prefix-key: v1-rust
           key: ios-arm64
           cache-bin: false
-      - name: Test clipboard and gamepad changes during a session
+      - name: Test iOS input changes during a session
         run: |
           swiftc -target "$(uname -m)-apple-macosx14.0" \
             custom/client-ios/App/SessionInputs.swift custom/client-ios/Tests/SessionInputsTests.swift \
             clients/apple/Sources/PunktfunkKit/Clipboard/{ClipboardFormats,ClipboardPasteboard,ClipboardSync}.swift \
             -o "$RUNNER_TEMP/session-inputs"
           "$RUNNER_TEMP/session-inputs"
+          swiftc -target "$(uname -m)-apple-macosx14.0" \
+            custom/client-ios/App/StreamAudio.swift custom/client-ios/Tests/StreamAudioTests.swift \
+            -o "$RUNNER_TEMP/stream-audio"
+          "$RUNNER_TEMP/stream-audio"
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Seed shallow windows-rs git cache & fast CI release config

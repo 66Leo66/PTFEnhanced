@@ -1,7 +1,7 @@
 //! In-stream chrome: desktop windowed top bar, AssistiveTouch edge dock, slide-over sidebar,
 //! connecting stage card, and Stats HUD.
 
-use crate::i18n::tr;
+use crate::i18n::{tr, Lang};
 use crate::launcher::render_in_stream_prefs_controls;
 use crate::state::{AppUiState, PlatformKind, SpecialKeyCombo, StreamConnectStage, UiAction};
 use crate::theme;
@@ -50,6 +50,8 @@ pub struct StreamOverlayState {
     pub dock_y_ratio: f32,
     pub last_dock_interaction: Instant,
     pub live_prefs: StreamPrefs,
+    pub mic_error: Option<MicError>,
+    pub clipboard_error: bool,
     pub telemetry: StreamHudTelemetry,
     /// Whether the connected host advertised `FEATURE_STREAM_POLICY`.
     pub host_supports_stream_policy: bool,
@@ -72,6 +74,8 @@ impl Default for StreamOverlayState {
             dock_y_ratio: 0.25,
             last_dock_interaction: Instant::now(),
             live_prefs: StreamPrefs::default(),
+            mic_error: None,
+            clipboard_error: false,
             telemetry: StreamHudTelemetry {
                 drs_scale_pct: 100,
                 ..Default::default()
@@ -86,7 +90,44 @@ impl Default for StreamOverlayState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MicError {
+    Start,
+    Permission,
+    Host,
+}
+
+impl MicError {
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            2 => Self::Permission,
+            3 => Self::Host,
+            _ => Self::Start,
+        }
+    }
+
+    fn message(self, lang: Lang) -> &'static str {
+        use pf_l10n::client as m;
+        lang.message(match self {
+            Self::Start => m::enhanced_mic_start_failed,
+            Self::Permission => m::enhanced_mic_permission,
+            Self::Host => m::enhanced_mic_host,
+        })
+    }
+}
+
 impl StreamOverlayState {
+    pub fn mic_failed(&mut self, error: MicError) {
+        self.live_prefs.microphone_enabled = false;
+        self.mic_error = Some(error);
+    }
+
+    pub fn begin_stream(&mut self, prefs: StreamPrefs) {
+        self.live_prefs = prefs;
+        self.mic_error = None;
+        self.clipboard_error = false;
+    }
+
     /// Drawing and hit testing share the same bounds, even before the first overlay frame.
     pub fn dock_rect(&self, screen: Vec2, insets: crate::state::SafeInsets) -> Rect {
         let size = Vec2::new(26.0, 48.0);
@@ -825,9 +866,16 @@ fn render_slide_over_sidebar(
                     tr(lang, "Clipboard Sync", "剪贴板同步"),
                     &mut state.overlay.live_prefs.clipboard_sync,
                 ) {
+                    state.overlay.clipboard_error = false;
                     actions.push(UiAction::SetClipboardSync(
                         state.overlay.live_prefs.clipboard_sync,
                     ));
+                }
+                if state.overlay.clipboard_error {
+                    ui.colored_label(
+                        theme::WARNING_FG,
+                        lang.message(pf_l10n::client::enhanced_clipboard_failed),
+                    );
                 }
                 if icon_toggle_row(
                     ui,
@@ -836,9 +884,13 @@ fn render_slide_over_sidebar(
                     tr(lang, "Microphone", "麦克风"),
                     &mut state.overlay.live_prefs.microphone_enabled,
                 ) {
+                    state.overlay.mic_error = None;
                     actions.push(UiAction::SetMicrophone(
                         state.overlay.live_prefs.microphone_enabled,
                     ));
+                }
+                if let Some(error) = state.overlay.mic_error {
+                    ui.colored_label(theme::WARNING_FG, error.message(lang));
                 }
 
                 ui.add_space(8.0);

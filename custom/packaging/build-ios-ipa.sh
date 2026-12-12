@@ -111,6 +111,15 @@ if [ ! -s "$APP_PATH/NotoSansSC-Regular.otf" ]; then
   exit 1
 fi
 
+# Check the app after Xcode expands build settings and bundles its privacy declarations.
+plist="$APP_PATH/Info.plist"
+for key in NSMicrophoneUsageDescription NSLocalNetworkUsageDescription NSBluetoothAlwaysUsageDescription; do
+  test -n "$(plutil -extract "$key" raw -o - "$plist")"
+done
+plutil -extract UIApplicationSceneManifest xml1 -o - "$plist" >/dev/null
+test "$(plutil -extract CFBundleShortVersionString raw -o - "$plist")" = "$IOS_SHORT_VERSION"
+test "$(plutil -extract CFBundleVersion raw -o - "$plist")" = "$BUILD_NUM"
+
 echo "==> 5/5 Packaging unsigned sideloadable .ipa..."
 PKG_DIR="$STAGE/ipa-work"
 rm -rf "$PKG_DIR"

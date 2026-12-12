@@ -33,6 +33,15 @@ pub unsafe extern "C" fn punktfunk_console_new(
 pub unsafe extern "C" fn punktfunk_console_free(_c: *mut PunktfunkConsole) {}
 
 #[unsafe(no_mangle)]
+pub extern "C" fn punktfunk_console_wants_frame(
+    _c: *const PunktfunkConsole,
+    _width: u32,
+    _height: u32,
+) -> bool {
+    false
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn punktfunk_console_frame(
     _c: *const PunktfunkConsole,
     _mtl_texture: *mut c_void,
