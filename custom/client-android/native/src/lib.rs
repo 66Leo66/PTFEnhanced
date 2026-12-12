@@ -9,14 +9,14 @@ use egui::{
     TouchDeviceId, TouchId, TouchPhase, ViewportId,
 };
 use pf_custom_client_core::{
-    AuthErrorKind, ClientStore, ConnectOutcome, ConnectProgress, ConnectTarget,
-    CredentialTtlChoice, EasyTierManager, FailoverOrchestrator, HostAddress, LiveNativeDialer,
-    MouseMode, PortForwardLease, ResolutionPref, StatsHudMode, StreamPrefs,
+    AuthErrorKind, ClientStore, ConnectOutcome, ConnectProgress, ConnectTarget, EasyTierManager,
+    FailoverOrchestrator, HostAddress, LiveNativeDialer, MouseMode, PortForwardLease,
+    ResolutionPref, StatsHudMode, StreamPrefs,
 };
 use pf_custom_client_ui::{
     apply_mobile_metrics, apply_ptfenhanced_theme, fonts, render_ui, AppUiState, AppUpdatePhase,
-    ConnectingModalState, DockEdge, PairingMethod, PairingModalState, PlatformKind, SafeInsets,
-    SpecialKeyCombo, StreamConnectStage, StreamHudTelemetry, UiAction,
+    ConnectingModalState, DockEdge, PairingCompletion, PairingMethod, PairingModalState,
+    PlatformKind, SafeInsets, SpecialKeyCombo, StreamConnectStage, StreamHudTelemetry, UiAction,
 };
 use punktfunk_core::config::Mode;
 use serde::Serialize;
@@ -116,6 +116,7 @@ enum BgEvent {
         easytier_lease: Option<PortForwardLease>,
     },
     ConnectNeedsAuth {
+        view_only_override: Option<bool>,
         host_id: String,
         host_name: String,
         address: HostAddress,
@@ -126,14 +127,7 @@ enum BgEvent {
         easytier_lease: Option<PortForwardLease>,
     },
     ConnectFailed(String),
-    PairSucceeded {
-        host_id: String,
-        address: HostAddress,
-        fp_hex: String,
-        expires_unix: Option<i64>,
-        ttl: CredentialTtlChoice,
-    },
-    PairFailed(String),
+    PairFinished(PairingCompletion),
     EasyTierDone(Option<String>),
 }
 
@@ -517,6 +511,7 @@ impl AndroidCustomRuntime {
                         });
                 }
                 BgEvent::ConnectNeedsAuth {
+                    view_only_override,
                     host_id,
                     host_name,
                     address,
@@ -550,7 +545,8 @@ impl AndroidCustomRuntime {
                         pin_input: String::new(),
                         reveal_password: false,
                         ttl_choice: prev_ttl,
-                        submitting: false,
+                        view_only_override,
+                        pending: None,
                         error_message: (!message.is_empty()).then_some(message),
                     });
                 }
@@ -558,30 +554,13 @@ impl AndroidCustomRuntime {
                     self.ui_state.connecting_modal = None;
                     self.ui_state.banner_error = Some(msg);
                 }
-                BgEvent::PairSucceeded {
-                    host_id,
-                    address,
-                    fp_hex,
-                    expires_unix,
-                    ttl,
-                } => {
-                    self.ui_state.pairing_modal = None;
-                    if let Some(h) = self.store.host_mut(&host_id) {
-                        h.pinned_fingerprint = Some(fp_hex);
-                        h.credential_expires_at = expires_unix;
-                        h.last_ttl_choice = ttl;
+                BgEvent::PairFinished(done) => {
+                    if let Some((host_id, target, view_only_override)) = self
+                        .ui_state
+                        .finish_pairing(done, &mut self.store.data_mut().hosts)
+                    {
                         let _ = self.store.save();
-                    }
-                    self.start_connect(
-                        host_id,
-                        ConnectTarget::SpecificAddress(address.id().to_string()),
-                        None,
-                    );
-                }
-                BgEvent::PairFailed(err) => {
-                    if let Some(modal) = self.ui_state.pairing_modal.as_mut() {
-                        modal.submitting = false;
-                        modal.error_message = Some(err);
+                        self.start_connect(host_id, target, view_only_override);
                     }
                 }
                 BgEvent::EasyTierDone(err) => {
@@ -710,6 +689,7 @@ impl AndroidCustomRuntime {
                         easytier_lease,
                     } => {
                         let _ = tx.send(BgEvent::ConnectNeedsAuth {
+                            view_only_override,
                             host_id: host.id,
                             host_name: host.name,
                             address,
@@ -806,7 +786,7 @@ impl AndroidCustomRuntime {
                 .ui_state
                 .pairing_modal
                 .as_ref()
-                .is_some_and(|m| m.submitting);
+                .is_some_and(|m| m.pending.is_some());
         if bg_busy {
             repaint_delay_ms = if repaint_delay_ms < 0 {
                 50
@@ -967,7 +947,8 @@ impl AndroidCustomRuntime {
                             pin_input: String::new(),
                             reveal_password: false,
                             ttl_choice: host.last_ttl_choice,
-                            submitting: false,
+                            view_only_override: None,
+                            pending: None,
                             error_message: None,
                         });
                     }
@@ -978,6 +959,7 @@ impl AndroidCustomRuntime {
                     }
                 }
                 UiAction::SubmitMasterPair {
+                    attempt,
                     host_id,
                     address,
                     password,
@@ -994,35 +976,28 @@ impl AndroidCustomRuntime {
                     std::thread::Builder::new()
                         .name("ptfenhanced-android-pair".into())
                         .spawn(move || {
-                            match orch.pair_with_master_password(
-                                &mut host,
-                                &address,
-                                &profiles,
-                                (&identity.0, &identity.1),
-                                &password,
-                                &device_name,
-                                ttl_choice,
-                                Duration::from_secs(12),
-                            ) {
-                                Ok(info) => {
-                                    let _ = tx.send(BgEvent::PairSucceeded {
-                                        host_id,
-                                        address,
-                                        fp_hex: info.host_fingerprint_hex,
-                                        expires_unix: info.expires_unix,
-                                        ttl: ttl_choice,
-                                    });
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(BgEvent::PairFailed(
-                                        pf_custom_client_core::format_concise_error(&e),
-                                    ));
-                                }
-                            }
+                            let result = orch
+                                .pair_with_master_password(
+                                    &mut host,
+                                    &address,
+                                    &profiles,
+                                    (&identity.0, &identity.1),
+                                    &password,
+                                    &device_name,
+                                    ttl_choice,
+                                    Duration::from_secs(12),
+                                )
+                                .map_err(|e| pf_custom_client_core::format_concise_error(&e));
+                            let _ = tx.send(BgEvent::PairFinished(PairingCompletion {
+                                attempt,
+                                ttl: ttl_choice,
+                                result,
+                            }));
                         })
                         .ok();
                 }
                 UiAction::SubmitPinPair {
+                    attempt,
                     host_id,
                     address,
                     pin,
@@ -1039,30 +1014,22 @@ impl AndroidCustomRuntime {
                     std::thread::Builder::new()
                         .name("ptfenhanced-android-pin-pair".into())
                         .spawn(move || {
-                            match orch.pair_with_pin(
-                                &mut host,
-                                &address,
-                                &profiles,
-                                (&identity.0, &identity.1),
-                                &pin,
-                                &device_name,
-                                Duration::from_secs(15),
-                            ) {
-                                Ok(info) => {
-                                    let _ = tx.send(BgEvent::PairSucceeded {
-                                        host_id,
-                                        address,
-                                        fp_hex: info.host_fingerprint_hex,
-                                        expires_unix: None,
-                                        ttl: prev_ttl,
-                                    });
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(BgEvent::PairFailed(
-                                        pf_custom_client_core::format_concise_error(&e),
-                                    ));
-                                }
-                            }
+                            let result = orch
+                                .pair_with_pin(
+                                    &mut host,
+                                    &address,
+                                    &profiles,
+                                    (&identity.0, &identity.1),
+                                    &pin,
+                                    &device_name,
+                                    Duration::from_secs(15),
+                                )
+                                .map_err(|e| pf_custom_client_core::format_concise_error(&e));
+                            let _ = tx.send(BgEvent::PairFinished(PairingCompletion {
+                                attempt,
+                                ttl: prev_ttl,
+                                result,
+                            }));
                         })
                         .ok();
                 }

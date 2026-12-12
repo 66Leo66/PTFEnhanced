@@ -3,6 +3,23 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val releaseName = providers.environmentVariable("PTF_VERSION").orElse(
+    providers.exec {
+        commandLine("git", "describe", "--tags", "--match", "v*-ptfenhanced*", "--abbrev=0")
+        isIgnoreExitValue = true
+    }.standardOutput.asText.map { it.trim().removePrefix("v").ifBlank { "0.0.0-dev" } }
+).get()
+
+// Reserve three digits for the fork revision so a new upstream patch outranks every
+// revision of the previous patch. CI snapshots keep their commit in the version name.
+val versionParts = requireNotNull(
+    Regex("""(\d{1,2})\.(\d{1,3})\.(\d{1,2})(?:-ptfenhanced(?:\.(\d{1,3}))?|-ci-[0-9a-f]+|-dev)?""")
+        .matchEntire(releaseName)
+) { "invalid Android release version $releaseName" }.groupValues
+val (major, minor, patch, revision) = versionParts.drop(1).map { it.ifEmpty { "0" }.toLong() }
+val releaseCode = ((major * 1000 + minor) * 100 + patch) * 1000 + revision + 1
+require(releaseCode <= 2_100_000_000) { "Android version code out of range for $releaseName" }
+
 android {
     namespace = "io.unom.punktfunk.custom"
     compileSdk = 35
@@ -11,8 +28,8 @@ android {
         applicationId = "io.unom.punktfunk.custom"
         minSdk = 29 // Android 10+
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.48.0-ptfenhanced.8"
+        versionCode = releaseCode.toInt()
+        versionName = releaseName
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -53,7 +70,23 @@ android {
     }
 }
 
+tasks.register("verifyReleaseVersion") {
+    dependsOn("assembleRelease")
+    val apk = layout.buildDirectory.file("outputs/apk/release/app-release.apk")
+    doLast {
+        fun manifest(field: String) = providers.exec {
+            commandLine("apkanalyzer", "manifest", field, apk.get().asFile)
+        }.standardOutput.asText.get().trim()
+        val name = manifest("version-name")
+        val code = manifest("version-code")
+        check(name == releaseName && code == releaseCode.toString()) {
+            "expected Android version $releaseName ($releaseCode), got $name ($code)"
+        }
+    }
+}
+
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-ktx:1.10.0")
     implementation("androidx.appcompat:appcompat:1.7.0")

@@ -9,7 +9,7 @@ use anyhow::{anyhow, Context, Result};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Live lifecycle status of one `ETNet` profile.
@@ -1075,16 +1075,18 @@ struct ManagedSlot {
 /// Manages on-demand startup, manual warmup/teardown, telemetry, and warm keepalive for `ETNet`s.
 pub struct EasyTierManager {
     backend: Arc<dyn EasyTierBackend>,
-    keepalive: Mutex<Duration>,
-    slots: Mutex<HashMap<String, ManagedSlot>>,
+    keepalive: Arc<Mutex<Duration>>,
+    slots: Arc<Mutex<HashMap<String, ManagedSlot>>>,
+    expiry: OnceLock<mpsc::SyncSender<()>>,
 }
 
 impl EasyTierManager {
     pub fn new(backend: Arc<dyn EasyTierBackend>, keepalive: Duration) -> Self {
         Self {
             backend,
-            keepalive: Mutex::new(keepalive),
-            slots: Mutex::new(HashMap::new()),
+            keepalive: Arc::new(Mutex::new(keepalive)),
+            slots: Arc::new(Mutex::new(HashMap::new())),
+            expiry: OnceLock::new(),
         }
     }
 
@@ -1094,6 +1096,9 @@ impl EasyTierManager {
 
     pub fn set_keepalive(&self, duration: Duration) {
         *self.keepalive.lock().unwrap() = duration;
+        if let Some(timer) = self.expiry.get() {
+            let _ = timer.try_send(());
+        }
     }
 
     /// Inspect current lifecycle status for an `ETNet`.
@@ -1397,50 +1402,83 @@ impl EasyTierManager {
         }
     }
 
-    /// Release an active stream session; keeps the `ETNet` warm for keepalive or while manually warmed.
+    /// The mobile launchers stop drawing when idle. One timer wakes at the next
+    /// expiry or when a release or keepalive change moves it.
     pub fn release_session(&self, et_net_id: &str) {
-        self.release_session_at(et_net_id, Instant::now());
-    }
-
-    fn release_session_at(&self, et_net_id: &str, now: Instant) {
-        let mut slots = self.slots.lock().unwrap();
-        if let Some(slot) = slots.get_mut(et_net_id) {
-            slot.active_sessions = slot.active_sessions.saturating_sub(1);
-            if slot.active_sessions == 0 && !slot.manual_warm {
-                slot.idle_since = Some(now);
-            }
+        if !self.release_session_at(et_net_id, Instant::now()) {
+            return;
         }
+        let timer = self.expiry.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let slots = self.slots.clone();
+            let keepalive = self.keepalive.clone();
+            std::thread::spawn(move || {
+                while rx.recv().is_ok() {
+                    while let (_, Some(delay)) = Self::expire(&slots, &keepalive, Instant::now()) {
+                        if rx.recv_timeout(delay) == Err(mpsc::RecvTimeoutError::Disconnected) {
+                            return;
+                        }
+                    }
+                }
+            });
+            tx
+        });
+        // A queued wake already covers every slot.
+        let _ = timer.try_send(());
     }
 
-    /// Shut down any warm `ETNet` instances whose keepalive window has elapsed.
+    fn release_session_at(&self, et_net_id: &str, now: Instant) -> bool {
+        let mut slots = self.slots.lock().unwrap();
+        let Some(slot) = slots.get_mut(et_net_id) else {
+            return false;
+        };
+        if slot.active_sessions == 0 {
+            return false;
+        }
+        slot.active_sessions -= 1;
+        if slot.active_sessions == 0 && !slot.manual_warm {
+            slot.idle_since = Some(now);
+            return true;
+        }
+        false
+    }
+
     pub fn reap_expired(&self) -> usize {
         self.reap_expired_at(Instant::now())
     }
 
     fn reap_expired_at(&self, now: Instant) -> usize {
-        let keepalive = *self.keepalive.lock().unwrap();
-        let mut slots = self.slots.lock().unwrap();
-        let expired: Vec<String> = slots
-            .iter()
-            .filter_map(|(id, slot)| {
-                if slot.active_sessions == 0 && !slot.manual_warm {
-                    if let Some(since) = slot.idle_since {
-                        if now.saturating_duration_since(since) >= keepalive {
-                            return Some(id.clone());
-                        }
-                    }
-                }
-                None
-            })
-            .collect();
-        let count = expired.len();
-        for id in expired {
-            if let Some(slot) = slots.remove(&id) {
+        Self::expire(&self.slots, &self.keepalive, now).0
+    }
+
+    /// Recheck ownership under the slot lock. A reconnect can claim an idle
+    /// network while the timer sleeps.
+    fn expire(
+        slots: &Mutex<HashMap<String, ManagedSlot>>,
+        keepalive: &Mutex<Duration>,
+        now: Instant,
+    ) -> (usize, Option<Duration>) {
+        let keepalive = *keepalive.lock().unwrap();
+        let mut slots = slots.lock().unwrap();
+        let before = slots.len();
+        let mut next: Option<Duration> = None;
+        slots.retain(|id, slot| {
+            let Some(since) = slot.idle_since else {
+                return true;
+            };
+            if slot.active_sessions != 0 || slot.manual_warm {
+                return true;
+            }
+            let remaining = keepalive.saturating_sub(now.saturating_duration_since(since));
+            if remaining.is_zero() {
                 slot.instance.stop();
                 tracing::info!(et_net_id = %id, "easytier warm keepalive expired");
+                return false;
             }
-        }
-        count
+            next = Some(next.map_or(remaining, |delay| delay.min(remaining)));
+            true
+        });
+        (before - slots.len(), next)
     }
 
     /// Force-stop all running EasyTier instances (e.g., on app exit).
@@ -1697,6 +1735,36 @@ disable_rpc_portal = true
         assert_eq!(mgr.reap_expired_at(t0 + Duration::from_secs(181)), 1);
         assert_eq!(mgr.status("et-1"), EasyTierStatus::Idle);
         assert!(backend.stopped_flags.lock().unwrap()[1].load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn idle_networks_expire_without_polling_the_launcher() {
+        let backend = Arc::new(MockBackend::new());
+        let mgr = EasyTierManager::new(backend.clone(), Duration::from_secs(240));
+        let profile = |id: &str| EasyTierNetworkProfile {
+            id: id.into(),
+            name: id.into(),
+            raw_toml: "[network_identity]\nnetwork_name = \"office\"\n".into(),
+        };
+        for id in ["reused", "idle"] {
+            mgr.acquire_forward(&profile(id), "10.126.126.2", 9777)
+                .unwrap();
+            mgr.release_session(id);
+        }
+        mgr.acquire_forward(&profile("reused"), "10.126.126.2", 9777)
+            .unwrap();
+        mgr.warmup(&profile("manual")).unwrap();
+        let stopped = backend.stopped_flags.lock().unwrap().clone();
+        mgr.set_keepalive(Duration::from_millis(25));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !stopped[1].load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(stopped[1].load(Ordering::SeqCst));
+        assert!(!stopped[0].load(Ordering::SeqCst));
+        assert!(!stopped[2].load(Ordering::SeqCst));
+        assert_eq!(mgr.status("reused"), EasyTierStatus::Active);
+        assert_eq!(mgr.status("manual"), EasyTierStatus::ManualWarm);
     }
 
     #[test]
