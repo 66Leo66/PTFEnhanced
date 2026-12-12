@@ -746,7 +746,7 @@ impl ControlTask {
                 if let Some(clean) = self.crisp_refresh_clean {
                     if clean + 1 >= 2 {
                         self.crisp_refresh_clean = None;
-                        let _ = self.task.ends.keyframe_tx.send(());
+                        let _ = self.task.ends.keyframe_tx.send(None);
                     } else {
                         self.crisp_refresh_clean = Some(clean + 1);
                     }

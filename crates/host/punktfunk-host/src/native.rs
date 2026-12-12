@@ -1124,7 +1124,8 @@ async fn serve_session(
             .await;
             anyhow::bail!("master-password pairing requires a client certificate");
         };
-        pairing::master_pair_ceremony(&conn, send, recv, init, &client_fp, host_fp, np).await?;
+        let served = if conn.on_mldsa87() { &host_pq } else { &host_fp };
+        pairing::master_pair_ceremony(&conn, send, recv, init, &client_fp, served, np).await?;
         return Ok(Served::Session);
     }
     let first = v2msg::decode::<ClientHello>(ty, &body)
