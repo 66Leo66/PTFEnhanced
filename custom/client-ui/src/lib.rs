@@ -565,7 +565,9 @@ mod tests {
             state.overlay.desktop_top_bar_height(PlatformKind::Desktop),
             0.0
         );
-        assert!(state.overlay.last_dock_rect.is_some());
+        let dock = state.overlay.last_dock_rect.unwrap();
+        assert_eq!(dock.right(), 1280.0);
+        assert!((dock.center().y - 754.0 / 4.0).abs() <= 1.0);
     }
 
     #[test]
@@ -639,7 +641,9 @@ mod tests {
         let _ = ctx.run(raw(), |c| {
             let _ = render_ui(c, &mut state, &data, &status_fn, &tel_fn);
         });
-        assert!(state.overlay.last_dock_rect.is_some());
+        let dock = state.overlay.last_dock_rect.unwrap();
+        assert_eq!(dock.right(), 1024.0);
+        assert_eq!(dock.center().y, 768.0 / 4.0);
 
         state.overlay.sidebar_open = true;
         let out = ctx.run(raw(), |c| {

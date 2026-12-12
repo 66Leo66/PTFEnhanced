@@ -101,6 +101,13 @@ public final class ClipboardSync: NSObject {
             defer { lock.unlock() }
             return value
         }
+        func whileClear(_ send: () -> Void) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !value else { return false }
+            send()
+            return true
+        }
         /// Read-and-clear, for the one-shot "check the pasteboard now" nudge.
         func take() -> Bool {
             lock.lock()
@@ -141,6 +148,12 @@ public final class ClipboardSync: NSObject {
         thread.name = "punktfunk-clipboard"
         thread.qualityOfService = .utility
         thread.start()
+    }
+
+    /// Block new offers and replies immediately on a mode change. Still call stop() off-main
+    /// to join the drain and release the pasteboard.
+    public func cancel() {
+        stopped.raise()
     }
 
     /// Disable sync and join the drain thread. Called off-main before `connection.close()` (the
@@ -207,8 +220,7 @@ public final class ClipboardSync: NSObject {
 
     // MARK: - Local copy → host (announce)
 
-    /// Announce the local pasteboard's format list when it changed, skipping our own writes and
-    /// concealed/transient pasteboards. Runs on the drain thread.
+    /// The pasteboard can change while a mode switch cancels this bridge. Check again at send.
     private func announceIfChanged() {
         let count = pasteboard.changeCount
         stateLock.lock()
@@ -231,7 +243,7 @@ public final class ClipboardSync: NSObject {
         let seq = offerSeq
         stateLock.unlock()
         // Empty = the pasteboard holds nothing we sync (or was cleared) — clears the host side.
-        connection.clipOffer(seq: seq, kinds: kinds)
+        _ = stopped.whileClear { connection.clipOffer(seq: seq, kinds: kinds) }
     }
 
     // MARK: - Event handling (drain thread)
@@ -405,13 +417,8 @@ public final class ClipboardSync: NSObject {
 
     // MARK: - Host paste of our data (serve)
 
-    /// Answer a host paste of our offered data from the live pasteboard. A stale `seq` (the local
-    /// clipboard changed since that announce) is cancelled — never serve mismatched bytes.
-    ///
-    /// Runs on `serves`, not the drain thread: reading the pasteboard can block on a user decision
-    /// (iOS's paste permission alert), and the drain thread has to stay live throughout. The
-    /// pasteboard and the session can both change under that wait, so both are checked again
-    /// once the read returns.
+    /// Read on the serve queue because paste permission can block. Check cancellation at each
+    /// enqueue so a mode change also stops an in-flight transfer.
     private func serveFetch(reqId: UInt32, seq: UInt32, mime: String) {
         stateLock.lock()
         let count = pasteboard.changeCount
@@ -428,15 +435,17 @@ public final class ClipboardSync: NSObject {
             return
         }
         var offset = 0
-        while offset < data.count {
+        repeat {
             let end = min(offset + Self.serveChunk, data.count)
-            connection.clipServe(
-                reqId: reqId, data: data.subdata(in: offset..<end), last: end == data.count)
+            let chunk = data.subdata(in: offset..<end)
+            guard stopped.whileClear({
+                connection.clipServe(reqId: reqId, data: chunk, last: end == data.count)
+            }) else {
+                connection.clipCancel(id: reqId)
+                return
+            }
             offset = end
-        }
-        if data.isEmpty {
-            connection.clipServe(reqId: reqId, data: Data(), last: true)
-        }
+        } while offset < data.count
     }
 }
 #endif

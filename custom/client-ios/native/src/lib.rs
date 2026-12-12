@@ -23,7 +23,7 @@ use pf_custom_client_ui::pfg1::{
 };
 use pf_custom_client_ui::{
     apply_mobile_metrics, apply_ptfenhanced_theme, fonts, render_ui, AppUiState,
-    ConnectingModalState, DockEdge, PairingCompletion, PairingMethod, PairingModalState,
+    ConnectingModalState, PairingCompletion, PairingMethod, PairingModalState,
     PlatformKind, SafeInsets, SpecialKeyCombo, StreamConnectStage, StreamHudTelemetry, UiAction,
 };
 use punktfunk_core::config::Mode;
@@ -216,8 +216,7 @@ impl IosCustomRuntime {
         self.ui_state.overlay.host_supports_stream_policy = supported;
     }
 
-    /// True if a touch or physical mouse event at `(x_pt, y_pt)` belongs to `egui` rather than
-    /// the underlying video stream.
+    /// Touch can open or dismiss the sidebar. Mouse events outside the panel pass through.
     pub fn overlay_consumes_pointer(&self, x_pt: f32, y_pt: f32, is_mouse: bool) -> bool {
         if !self.ui_state.in_stream {
             return true;
@@ -237,25 +236,12 @@ impl IosCustomRuntime {
             return true;
         }
         let halo = if is_mouse { 4.0 } else { 12.0 };
-        if let Some(rect) = self.ui_state.overlay.last_dock_rect {
-            return rect.expand(halo).contains(pos);
-        }
-        let (sw, sh) = self.last_screen_pt;
-        let insets = self.ui_state.safe_insets;
-        let pill_w = 78.0;
-        let pill_h = 38.0;
-        let edge_pad = 10.0;
-        let min_y = (32.0 + insets.top).max(16.0);
-        let max_y = (sh - pill_h - 32.0 - insets.bottom).max(min_y);
-        let py = (sh * self.ui_state.overlay.dock_y_ratio).clamp(min_y, max_y);
-        let px = match self.ui_state.overlay.dock_edge {
-            DockEdge::Left => edge_pad + insets.left,
-            DockEdge::Right => (sw - pill_w - edge_pad - insets.right).max(edge_pad),
-        };
-        x_pt >= px - halo
-            && x_pt <= px + pill_w + halo
-            && y_pt >= py - halo
-            && y_pt <= py + pill_h + halo
+        let overlay = &self.ui_state.overlay;
+        let rect = overlay.last_dock_rect.unwrap_or_else(|| {
+            let (w, h) = self.last_screen_pt;
+            overlay.dock_rect(egui::vec2(w, h), self.ui_state.safe_insets)
+        });
+        rect.expand(halo).contains(pos)
     }
 
     pub fn push_touch(
