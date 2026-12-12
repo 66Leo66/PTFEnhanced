@@ -20,6 +20,7 @@
 
 mod inbound;
 mod rate;
+mod scaling;
 
 use super::*;
 use crate::native::bitrate::{fec_pct, pyrowave_bounds_kbps, UnrecoveredRun, FEC_WHOLE_FRAME};
@@ -454,8 +455,7 @@ struct ControlTask {
     last_window: u32,
     last_ask: u32,
     retired: punktfunk_core::quic::v2::dgram::RetiredFeedback,
-    /// Downstream DRS + FPS step-down controller driven by existing ABR feedback.
-    drs: punktfunk_core::abr::drs::DrsController,
+    scaling: scaling::Scaling,
     /// Counts clean windows after a congestion burst before emitting one crisp IDR refresh.
     crisp_refresh_clean: Option<u8>,
 }
@@ -563,23 +563,11 @@ impl ControlTask {
             });
         let mut link_tick = tokio::time::interval(std::time::Duration::from_secs(60));
         link_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let native_mode = task.terms.intent.mode();
-        let mut drs = punktfunk_core::abr::drs::DrsController::new(
-            native_mode.width,
-            native_mode.height,
-            native_mode.refresh_hz,
-        );
-        if !task.terms.bitrate_auto() {
-            drs.apply_policy(
-                punktfunk_core::abr::drs::DrsMode::Auto,
-                punktfunk_core::abr::drs::BandwidthMode::Fixed(task.terms.hello.bitrate_kbps),
-                None,
-            );
-        }
         ControlTask {
             closed: Closed::default(),
             denied: crate::session_status::GrantDrops::new(task.plane),
             held: task.terms.intent,
+            scaling: scaling::Scaling::new(task.terms.intent),
             told_epoch: 0,
             asked_at: None,
             held_config: task.anchored.then_some(task.stream_config),
@@ -598,7 +586,6 @@ impl ControlTask {
             last_window: 0,
             last_ask: 0,
             retired: Default::default(),
-            drs,
             crisp_refresh_clean: None,
             task,
         }
@@ -737,8 +724,8 @@ impl ControlTask {
                 rtt_ms: 0,
                 congested,
             };
-            if let Some(next_drs) = self.drs.on_abr_window(sample) {
-                self.apply_drs_state(next_drs);
+            if self.scaling.on_window(sample) {
+                self.apply_drs_state();
             }
             if congested || lost_ppm >= punktfunk_core::abr::drs::ELEVATED_LOSS_PPM {
                 self.crisp_refresh_clean = Some(0);
@@ -1017,12 +1004,13 @@ impl ControlTask {
         self.send(&ack).await
     }
 
-    /// What an epoch delivers. Keeps the held intent truthful for later asks and refusal echoes
-    /// ([`held_after`]), an Automatic PyroWave session's bounds on the size it encodes, and the
-    /// codec a mode is checked for; then tells the client what it does not hold.
+    /// An epoch updates the capture and codec. Scaling retains the unscaled view.
     async fn on_delivered(&mut self, delivered: Option<super::wiring::Delivered>) -> Step {
         let d = delivered.ok_or(Ended)?;
         (self.held, self.asked_at) = held_after(self.held, self.asked_at, &d);
+        if self.asked_at.is_none() {
+            self.scaling.delivered(self.held);
+        }
         self.told_epoch = d.epoch;
         self.task.codec = crate::encode::codec_from_wire(d.format.codec);
         if self.pyrowave_pin.automatic {

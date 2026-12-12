@@ -89,10 +89,8 @@ impl ControlTask {
         }
     }
 
-    /// A `Reconfigure`, as [`reconfigure_ask`] reads it: a codec ask goes on as one; a mode
-    /// switch is acked at once with the mode the client now holds, then handed to the stream
-    /// thread with its view, after the size its picture has on the glass when that changed. A
-    /// refused switch hands nothing on; a joiner's is refused while its display is held.
+    /// Resolve the client's ask against the unscaled view, then apply the
+    /// current scale exactly once before sending it to the stream thread.
     async fn on_reconfigure(&mut self, req: Reconfigure) -> Step {
         let now = std::time::Instant::now();
         let too_soon = self
@@ -105,22 +103,16 @@ impl ControlTask {
         };
         let t = &self.task;
         let live = t.live_reconfig_ok && !t.held();
-        let accepted = match reconfigure_ask(&req, &self.held, t.codec, live, too_soon) {
+        let accepted = match reconfigure_ask(&req, &self.scaling.native, t.codec, live, too_soon) {
             Ask::Codec(exclude) => return self.on_codec_ask(exclude).await,
             Ask::Mode(asked) => Some(asked),
             Ask::Refused => None,
         };
         if let Some(asked) = accepted {
-            (self.held, self.asked_at) = (asked, Some(self.told_epoch));
+            self.scaling.set_native(asked);
+            let (target, fps_cap) = self.scaling.target(t.codec);
+            (self.held, self.asked_at) = (target, Some(self.told_epoch));
             self.last_accepted_switch = Some(now);
-            let m = asked.mode();
-            self.drs.set_native_mode(m.width, m.height, m.refresh_hz);
-            let st = self.drs.current();
-            let fps_cap = if st.fps_cap >= m.refresh_hz {
-                0
-            } else {
-                st.fps_cap
-            };
             self.task.shared.fps_cap.store(fps_cap, Ordering::Relaxed);
         }
         let ack = Reconfigured {
@@ -129,11 +121,11 @@ impl ControlTask {
             exclude_codecs: 0,
         };
         self.send(&ack).await?;
-        if let Some(asked) = accepted {
+        if accepted.is_some() {
             if let Some(mm) = req.display_mm.held() {
                 self.task.ends.display_mm_tx.send(mm)?;
             }
-            self.task.ends.reconfig_tx.send(asked)?;
+            self.task.ends.reconfig_tx.send(self.held)?;
         }
         Ok(())
     }
@@ -206,7 +198,6 @@ impl ControlTask {
         &mut self,
         policy: punktfunk_core::quic::StreamPolicy,
     ) -> Step {
-        use punktfunk_core::abr::drs::{BandwidthMode, DrsMode, DrsScale};
         if !policy.valid() {
             return Ok(());
         }
@@ -216,52 +207,24 @@ impl ControlTask {
         self.pyrowave_pin.automatic =
             automatic && self.task.codec == crate::encode::Codec::PyroWave;
 
-        let drs_mode = match policy.scale_pct {
-            0 => DrsMode::Auto,
-            pct => DrsScale::from_percent(pct)
-                .map(DrsMode::Manual)
-                .unwrap_or(DrsMode::Auto),
-        };
-        let bw_mode = policy
-            .fixed_kbps()
-            .map_or(BandwidthMode::Auto, BandwidthMode::Fixed);
-        let max_fps = (policy.max_fps > 0).then_some(policy.max_fps);
-        if self.drs.apply_policy(drs_mode, bw_mode, max_fps) {
-            let st = self.drs.current();
-            self.apply_drs_state(st);
+        if self.scaling.apply(policy) {
+            self.apply_drs_state();
         }
-        if let BandwidthMode::Fixed(kbps) = bw_mode {
+        if let Some(kbps) = policy.fixed_kbps() {
             self.on_set_bitrate(SetBitrate { bitrate_kbps: kbps })
                 .await?;
         }
         Ok(())
     }
 
-    /// Push a DRS resolution/FPS transition into the live encoder without touching `pf-vdisplay`.
-    pub(super) fn apply_drs_state(&mut self, st: punktfunk_core::abr::drs::DrsState) {
-        let mode = self.held.mode();
-        let fps_cap = if st.fps_cap >= mode.refresh_hz {
-            0
-        } else {
-            st.fps_cap
-        };
+    /// A scale change only reopens the encoder. The display keeps its mode.
+    pub(super) fn apply_drs_state(&mut self) {
+        let (next, fps_cap) = self.scaling.target(self.task.codec);
         self.task.shared.fps_cap.store(fps_cap, Ordering::Relaxed);
-
-        let want_view = if st.scale == punktfunk_core::abr::drs::DrsScale::Full {
-            (mode.width, mode.height)
-        } else {
-            st.encode_size
-        };
-        let next = self.held.ask(mode, Some(want_view), self.task.codec);
         if next != self.held {
-            tracing::info!(
-                scale_pct = st.scale.percent(),
-                encode_w = want_view.0,
-                encode_h = want_view.1,
-                fps_cap,
-                "applying pre-encode DRS state (display topology unchanged)"
-            );
+            tracing::info!(view = ?next.framing(), fps_cap, "applying encoder scale");
             self.held = next;
+            self.asked_at = Some(self.told_epoch);
             let _ = self.task.ends.reconfig_tx.send(next);
         }
     }

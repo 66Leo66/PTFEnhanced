@@ -62,14 +62,17 @@ impl DrsScale {
         }
     }
 
-    /// Compute even-aligned (multiple of 2) pre-encode dimensions for `native_w x native_h`.
+    /// The minimum size never enlarges a smaller negotiated view.
     pub const fn scaled_size(self, native_w: u32, native_h: u32) -> (u32, u32) {
         let pct = self.percent() as u32;
         let w = ((native_w.saturating_mul(pct)) / 100) & !1;
         let h = ((native_h.saturating_mul(pct)) / 100) & !1;
         let w = if w < 320 { 320 } else { w };
         let h = if h < 180 { 180 } else { h };
-        (w, h)
+        (
+            if w > native_w { native_w & !1 } else { w },
+            if h > native_h { native_h & !1 } else { h },
+        )
     }
 }
 
@@ -163,8 +166,8 @@ impl DrsController {
     pub fn new(native_width: u32, native_height: u32, native_fps: u32) -> Self {
         let native_fps = native_fps.max(30);
         Self {
-            native_width: native_width.max(320),
-            native_height: native_height.max(180),
+            native_width,
+            native_height,
             native_fps,
             user_max_fps: None,
             mode: DrsMode::Auto,
@@ -233,11 +236,11 @@ impl DrsController {
         self.current() != prev
     }
 
-    /// Update native mode when the session display genuinely changes.
+    /// Rebase on the encoding view the client requested at the new refresh rate.
     pub fn set_native_mode(&mut self, width: u32, height: u32, fps: u32) {
         let prev_ceiling = self.ceiling_fps();
-        self.native_width = width.max(320);
-        self.native_height = height.max(180);
+        self.native_width = width;
+        self.native_height = height;
         self.native_fps = fps.max(30);
         let next_ceiling = self.ceiling_fps();
         if self.fps_cap >= prev_ceiling || self.fps_cap > next_ceiling {
@@ -347,6 +350,15 @@ pub fn filter_codecs_for_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_view_remains_the_ceiling_after_a_resize() {
+        let mut ctrl = DrsController::new(256, 144, 60);
+        assert_eq!(ctrl.current().encode_size, (256, 144));
+        ctrl.set_native_mode(240, 136, 60);
+        ctrl.apply_policy(DrsMode::Manual(DrsScale::Half), BandwidthMode::Auto, None);
+        assert_eq!(ctrl.current().encode_size, (240, 136));
+    }
 
     #[test]
     fn drs_steps_down_scale_first_then_fps_and_recovers_with_hysteresis() {
