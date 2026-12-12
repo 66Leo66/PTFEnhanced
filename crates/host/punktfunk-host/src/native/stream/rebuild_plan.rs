@@ -197,12 +197,18 @@ pub(super) struct RebuildPlan {
     pub(super) rollback: Rollback,
 }
 
-/// The rebuild `ask` needs, or `None`: a switch to the compositor that runs, the live mode and
-/// view asked again (S5-6), on a shared display a size it already frames, a new mode on
-/// gamescope, a topology generation already followed or no IDD-push to follow. A joiner alone
-/// on its display builds its own.
+/// Choose the smallest rebuild that applies the ask. A mirrored view reports its
+/// source's actual size and rate but never asks the display to change either.
 pub(super) fn plan(ask: &RebuildAsk, f: &RebuildFacts) -> Option<RebuildPlan> {
     let live = f.intent;
+    let mirror;
+    let ask = match ask {
+        RebuildAsk::Mode(view) if f.tenure.mirrors() && view.framing().is_some() => {
+            mirror = RebuildAsk::Mode(view.delivered_at(live.mode()));
+            &mirror
+        }
+        _ => ask,
+    };
     // PyroWave pins each intent's picture at the session's bits per pixel, and an Automatic
     // session keeps its rate inside the new bounds. Another codec's rate stands.
     let priced = |intent: &Intent| match f.plan.codec {
@@ -492,6 +498,27 @@ mod tests {
             },
             ..at_live(SwapReason::ModeSwitch, Build::Encoder)?
         })
+    }
+
+    #[test]
+    fn a_mirrored_view_reopens_only_the_encoder_at_the_captured_rate() {
+        let mut f = facts();
+        f.tenure = Tenure::of(None, true);
+        f.plan.mirrored = true;
+        f.plan.capture = CaptureBackend::Wgc;
+        f.windows = true;
+        let native = Intent::at_hello(BIG, None, &f.tenure, f.plan.codec);
+        f.intent = native;
+        let captured = Mode::exact(BIG.width, BIG.height, 59_940);
+        for view in [native.scaled((1920, 1080), f.plan.codec), native] {
+            let ask = RebuildAsk::Mode(view.delivered_at(captured));
+            let next = plan(&ask, &f).expect("a new encoder view");
+            assert_eq!(next.build, Build::Encoder);
+            assert_eq!(next.display, None);
+            assert_eq!(next.intent, view);
+            f.intent = next.intent;
+            assert!(plan(&ask, &f).is_none());
+        }
     }
 
     /// The view a mode ask encodes: its own where the plan builds the asked mode, else the
