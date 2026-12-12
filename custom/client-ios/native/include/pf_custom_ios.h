@@ -78,6 +78,7 @@ void pf_custom_ios_import_toml(const char *stem, const char *content);
 
 // Sync live stream state, bring-up stage, host StreamPolicy capability, and errors.
 void pf_custom_ios_set_in_stream(bool in_stream, const char *host_name, const char *route_label);
+void pf_custom_ios_mic_failed(uint8_t reason);
 void pf_custom_ios_set_stream_stage(uint8_t stage_code);
 void pf_custom_ios_set_host_supports_stream_policy(bool supported);
 void pf_custom_ios_on_stream_ended(const char *error_msg);
