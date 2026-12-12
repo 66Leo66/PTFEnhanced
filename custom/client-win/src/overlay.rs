@@ -1,5 +1,6 @@
 //! `PtfEnhancedOverlay`: implements `pf_presenter::overlay::Overlay` using `custom/client-ui` + `custom/client-core`.
 
+use crate::input::{KeyChord, write_clipboard};
 use crate::raster::EguiRasterizer;
 use crate::vk_overlay::EguiVkSurface;
 use anyhow::Result;
@@ -95,6 +96,9 @@ pub struct PtfEnhancedOverlay {
     vk_surface: Option<EguiVkSurface>,
     pending_events: Vec<egui::Event>,
     modifiers: egui::Modifiers,
+    sidebar_hotkey: KeyChord,
+    held_hotkey: Option<sdl3::keyboard::Keycode>,
+    clipboard: Option<sdl3::clipboard::ClipboardUtil>,
     start_time: Instant,
     last_scale: f32,
     pending_actions: VecDeque<OverlayAction>,
@@ -126,6 +130,9 @@ impl PtfEnhancedOverlay {
         let mut ui_state = AppUiState::new(PlatformKind::Desktop);
         ui_state.system_locale = detect_os_locale();
         Self {
+            sidebar_hotkey: KeyChord::load(&store.data().settings.sidebar_hotkey),
+            held_hotkey: None,
+            clipboard: None,
             store,
             easytier,
             orchestrator,
@@ -186,7 +193,6 @@ impl PtfEnhancedOverlay {
                         launch: None,
                         title: spec.host_name.clone(),
                         preset: None,
-                        request_access: false,
                         profile: None,
                     };
                     *self.launch_mailbox.lock().unwrap() = Some(spec);
@@ -635,6 +641,7 @@ impl PtfEnhancedOverlay {
                 UiAction::SaveSettings(settings) => {
                     self.easytier
                         .set_keepalive(Duration::from_secs(settings.easytier_keepalive_secs));
+                    self.sidebar_hotkey = KeyChord::load(&settings.sidebar_hotkey);
                     self.store.data_mut().settings = settings;
                     let _ = self.store.save();
                 }
@@ -704,13 +711,14 @@ impl PtfEnhancedOverlay {
 impl Overlay for PtfEnhancedOverlay {
     fn init(&mut self, shared: &SharedDevice) -> Result<()> {
         self.vk_surface = Some(EguiVkSurface::new(shared)?);
+        self.clipboard = Some(sdl3::init()?.video()?.clipboard());
         self.needs_redraw = true;
         Ok(())
     }
 
     fn handle_event(&mut self, event: &sdl3::event::Event) -> bool {
         use sdl3::event::Event;
-        use sdl3::keyboard::{Keycode, Mod};
+        use sdl3::keyboard::Mod;
 
         let active = !self.ui_state.in_stream || self.ui_state.overlay.sidebar_open;
         match event {
@@ -735,14 +743,27 @@ impl Overlay for PtfEnhancedOverlay {
                     mac_cmd: false,
                     command: ctrl,
                 };
-                if self.ui_state.in_stream && ctrl && alt && shift && *code == Keycode::O && !repeat
-                {
-                    self.ui_state.overlay.toggle_sidebar();
-                    self.needs_redraw = true;
+                if *repeat && self.held_hotkey == Some(*code) {
+                    return true;
+                }
+                let chord = KeyChord::from_event(*code, *keymod);
+                if self.ui_state.in_stream && chord == self.sidebar_hotkey {
+                    if !repeat {
+                        self.held_hotkey = Some(*code);
+                        self.ui_state.overlay.toggle_sidebar();
+                        self.needs_redraw = true;
+                    }
                     return true;
                 }
                 if !active {
                     return false;
+                }
+                if self.text_input_active() {
+                    if let Some(event) = self.clipboard.as_ref().and_then(|c| chord.edit(c)) {
+                        self.pending_events.push(event);
+                        self.needs_redraw = true;
+                        return true;
+                    }
                 }
                 if let Some(key) = sdl_key_to_egui(*code) {
                     self.pending_events.push(egui::Event::Key {
@@ -771,6 +792,10 @@ impl Overlay for PtfEnhancedOverlay {
                     mac_cmd: false,
                     command: ctrl,
                 };
+                if self.held_hotkey == Some(*code) {
+                    self.held_hotkey = None;
+                    return true;
+                }
                 if !active {
                     return false;
                 }
@@ -894,16 +919,18 @@ impl Overlay for PtfEnhancedOverlay {
                     .overlay
                     .set_connecting_stage(Some(StreamConnectStage::WaitingFirstFrame));
             }
-            SessionPhase::Ended(_) | SessionPhase::Failed(_) => {
+            SessionPhase::Ended(outcome) => {
                 self.ui_state.in_stream = false;
+                self.held_hotkey = None;
                 self.ui_state.overlay.sidebar_open = false;
                 self.ui_state.overlay.set_connecting_stage(None);
                 if let Some(lease) = self.active_et_lease.take() {
                     self.easytier.release_session(&lease.et_net_id);
                 }
-                if let SessionPhase::Failed(msg) = phase {
-                    self.ui_state.banner_error = Some(msg.to_string());
-                }
+                self.ui_state.banner_error = outcome.console_banner(None);
+            }
+            SessionPhase::LaunchRefused(message) => {
+                self.ui_state.banner_error = Some(message.to_owned());
             }
             SessionPhase::AwaitingApproval | SessionPhase::Reconnecting(_) => {}
         }
@@ -1037,6 +1064,9 @@ impl Overlay for PtfEnhancedOverlay {
             );
         });
 
+        if let Some(clipboard) = &self.clipboard {
+            write_clipboard(clipboard, &out.platform_output);
+        }
         self.execute_actions(raised);
         self.rasterizer.apply_textures(&out.textures_delta);
         let primitives = self.egui_ctx.tessellate(out.shapes, out.pixels_per_point);
@@ -1106,3 +1136,6 @@ fn sdl_key_to_egui(code: sdl3::keyboard::Keycode) -> Option<egui::Key> {
         _ => return None,
     })
 }
+
+#[cfg(test)]
+mod tests;

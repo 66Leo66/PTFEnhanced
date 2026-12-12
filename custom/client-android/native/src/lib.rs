@@ -15,7 +15,7 @@ use pf_custom_client_core::{
 };
 use pf_custom_client_ui::{
     apply_mobile_metrics, apply_ptfenhanced_theme, fonts, render_ui, AppUiState, AppUpdatePhase,
-    ConnectingModalState, DockEdge, PairingCompletion, PairingMethod, PairingModalState,
+    ConnectingModalState, PairingCompletion, PairingMethod, PairingModalState,
     PlatformKind, SafeInsets, SpecialKeyCombo, StreamConnectStage, StreamHudTelemetry, UiAction,
 };
 use punktfunk_core::config::Mode;
@@ -265,12 +265,7 @@ impl AndroidCustomRuntime {
         upd.detail = (!dt.is_empty()).then(|| dt.to_string());
     }
 
-    /// True if a touch or physical mouse event at `(x_dp, y_dp)` should be handled by `egui`
-    /// rather than forwarded to the remote desktop stream.
-    ///
-    /// Touch interacts with the floating dock pill and closes an open sidebar on outside taps.
-    /// Physical mouse passes underneath the dock pill and passes outside an open sidebar straight
-    /// to the session without interfering with or closing the menu.
+    /// Touch can open or dismiss the sidebar. Mouse events outside the panel pass through.
     pub fn overlay_consumes_pointer(&self, x_dp: f32, y_dp: f32, is_mouse: bool) -> bool {
         if !self.ui_state.in_stream {
             return true;
@@ -293,25 +288,12 @@ impl AndroidCustomRuntime {
             return false;
         }
         let halo = 12.0;
-        if let Some(rect) = self.ui_state.overlay.last_dock_rect {
-            return rect.expand(halo).contains(pos);
-        }
-        let (sw, sh) = self.last_screen_dp;
-        let insets = self.ui_state.safe_insets;
-        let pill_w = 78.0;
-        let pill_h = 38.0;
-        let edge_pad = 10.0;
-        let min_y = (32.0 + insets.top).max(16.0);
-        let max_y = (sh - pill_h - 32.0 - insets.bottom).max(min_y);
-        let py = (sh * self.ui_state.overlay.dock_y_ratio).clamp(min_y, max_y);
-        let px = match self.ui_state.overlay.dock_edge {
-            DockEdge::Left => edge_pad + insets.left,
-            DockEdge::Right => (sw - pill_w - edge_pad - insets.right).max(edge_pad),
-        };
-        x_dp >= px - halo
-            && x_dp <= px + pill_w + halo
-            && y_dp >= py - halo
-            && y_dp <= py + pill_h + halo
+        let overlay = &self.ui_state.overlay;
+        let rect = overlay.last_dock_rect.unwrap_or_else(|| {
+            let (w, h) = self.last_screen_dp;
+            overlay.dock_rect(egui::vec2(w, h), self.ui_state.safe_insets)
+        });
+        rect.expand(halo).contains(pos)
     }
 
     pub fn overlay_consumes_touch(&self, x_dp: f32, y_dp: f32) -> bool {

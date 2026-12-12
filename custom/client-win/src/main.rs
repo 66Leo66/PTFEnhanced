@@ -4,6 +4,7 @@
 //! (`pf-presenter`), hardware decode (Vulkan Video / D3D11VA / software fallback), WASAPI/PipeWire,
 //! shared `custom/client-ui` (`egui`), and strict `no-tun` embedded EasyTier (`custom/client-core`).
 
+mod input;
 mod overlay;
 mod raster;
 mod vk_overlay;

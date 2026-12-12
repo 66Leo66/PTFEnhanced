@@ -123,8 +123,9 @@ internal class StreamMouseController(
     private var engageClickAt: Long = 0L
     private val heldButtons = mutableSetOf<Int>()
     private val scrollNorm = AndroidScrollNormalizer()
-    private var moveAccX = 0f
-    private var moveAccY = 0f
+    private val moveX = CapturedAxis(100f)
+    private val moveY = CapturedAxis(60f)
+    private var padId: Int? = null
     private var dragScroll = false
     private var dragX = 0f
     private var dragY = 0f
@@ -138,8 +139,9 @@ internal class StreamMouseController(
     fun resetForNewSession() {
         userReleased = false
         engageClickAt = 0L
-        moveAccX = 0f
-        moveAccY = 0f
+        moveX.reset()
+        moveY.reset()
+        padId = null
         dragScroll = false
         scrollNorm.reset()
         heldButtons.clear()
@@ -189,8 +191,9 @@ internal class StreamMouseController(
     fun teardown() {
         flushButtons()
         scrollNorm.reset()
-        moveAccX = 0f
-        moveAccY = 0f
+        moveX.reset()
+        moveY.reset()
+        padId = null
         userReleased = false
         if (captured) {
             onReleaseCapture()
@@ -204,7 +207,7 @@ internal class StreamMouseController(
         press(if (back) 4 else 5, down)
     }
 
-    /** Captured pointer events (`SOURCE_MOUSE_RELATIVE` or `SOURCE_TOUCHPAD`). */
+    /** Mouse deltas are raw counts. Captured touchpads report device units. */
     fun onCapturedPointer(ev: MotionEvent): Boolean {
         val h = handleProvider()
         if (h == 0L || isViewOnly()) return true
@@ -316,6 +319,15 @@ internal class StreamMouseController(
         NativeBridge.nativeSendPointerAbs(h, mapped[0], mapped[1], mapped[2], mapped[3])
     }
 
+    private fun calibratePad(ev: MotionEvent) {
+        val device = ev.device
+        val x = device?.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_TOUCHPAD)
+        val y = device?.getMotionRange(MotionEvent.AXIS_Y, InputDevice.SOURCE_TOUCHPAD)
+        moveX.calibrate(x?.range ?: 0f, x?.resolution ?: 0f)
+        moveY.calibrate(y?.range ?: 0f, y?.resolution ?: 0f)
+        padId = ev.deviceId
+    }
+
     private fun moveBy(h: Long, ev: MotionEvent, axisX: Int, axisY: Int, counts: Boolean) {
         var dx = ev.getAxisValue(axisX)
         var dy = ev.getAxisValue(axisY)
@@ -323,10 +335,9 @@ internal class StreamMouseController(
             dx += ev.getHistoricalAxisValue(axisX, i)
             dy += ev.getHistoricalAxisValue(axisY, i)
         }
-        moveAccX += dx
-        moveAccY += dy
-        val ox = moveAccX.toInt()
-        val oy = moveAccY.toInt()
+        if (!counts && padId != ev.deviceId) calibratePad(ev)
+        val ox = moveX.take(dx, counts)
+        val oy = moveY.take(dy, counts)
         if (ox != 0 || oy != 0) {
             if (counts) {
                 val us = if (Build.VERSION.SDK_INT >= 34) ev.eventTimeNanos / 1000L else ev.eventTime * 1000L
@@ -334,8 +345,6 @@ internal class StreamMouseController(
             } else {
                 NativeBridge.nativeSendPointerMove(h, ox, oy)
             }
-            moveAccX -= ox
-            moveAccY -= oy
         }
     }
 

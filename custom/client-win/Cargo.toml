@@ -30,10 +30,10 @@ hex = "0.4"
 rfd = "0.15"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-sdl3 = { version = "0.20", features = ["hidapi", "ash"] }
+sdl3 = { version = "0.23", features = ["hidapi", "ash"] }
 
 [target.'cfg(windows)'.dependencies]
-sdl3 = { version = "0.20", features = ["hidapi", "ash", "build-from-source"] }
+sdl3 = { version = "0.23", features = ["hidapi", "ash", "build-from-source"] }
 
 [lints]
 workspace = true

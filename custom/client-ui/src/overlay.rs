@@ -46,7 +46,7 @@ pub struct StreamHudTelemetry {
 pub struct StreamOverlayState {
     pub sidebar_open: bool,
     pub dock_edge: DockEdge,
-    /// Normalized vertical anchor (`0.08..=0.92`) along the anchored edge.
+    /// Normalized vertical center (`0.08..=0.92`) along the anchored edge.
     pub dock_y_ratio: f32,
     pub last_dock_interaction: Instant,
     pub live_prefs: StreamPrefs,
@@ -69,7 +69,7 @@ impl Default for StreamOverlayState {
         Self {
             sidebar_open: false,
             dock_edge: DockEdge::Right,
-            dock_y_ratio: 0.45,
+            dock_y_ratio: 0.25,
             last_dock_interaction: Instant::now(),
             live_prefs: StreamPrefs::default(),
             telemetry: StreamHudTelemetry {
@@ -87,6 +87,19 @@ impl Default for StreamOverlayState {
 }
 
 impl StreamOverlayState {
+    /// Drawing and hit testing share the same bounds, even before the first overlay frame.
+    pub fn dock_rect(&self, screen: Vec2, insets: crate::state::SafeInsets) -> Rect {
+        let size = Vec2::new(26.0, 48.0);
+        let min_y = 32.0 + insets.top;
+        let max_y = (screen.y - size.y - 32.0 - insets.bottom).max(min_y);
+        let y = (screen.y * self.dock_y_ratio - size.y / 2.0).clamp(min_y, max_y);
+        let x = match self.dock_edge {
+            DockEdge::Left => 0.0,
+            DockEdge::Right => (screen.x - size.x).max(0.0),
+        };
+        Rect::from_min_size(Pos2::new(x, y), size)
+    }
+
     pub fn toggle_sidebar(&mut self) -> bool {
         self.sidebar_open = !self.sidebar_open;
         self.last_dock_interaction = Instant::now();
@@ -429,15 +442,8 @@ fn render_assistive_dock(
     actions: &mut Vec<UiAction>,
 ) {
     let screen = ctx.screen_rect();
-    let insets = state.safe_insets;
-    let tab_size = Vec2::new(26.0, 48.0);
-    let min_y = (32.0 + insets.top).max(16.0);
-    let max_y = (screen.height() - tab_size.y - 32.0 - insets.bottom).max(min_y);
-    let y = (screen.height() * state.overlay.dock_y_ratio).clamp(min_y, max_y);
-    let x = match state.overlay.dock_edge {
-        DockEdge::Left => screen.left(),
-        DockEdge::Right => (screen.right() - tab_size.x).max(screen.left()),
-    };
+    let dock = state.overlay.dock_rect(screen.size(), state.safe_insets);
+    let tab_size = dock.size();
 
     let idle_secs = state.overlay.last_dock_interaction.elapsed().as_secs_f32();
     let alpha = if idle_secs >= DOCK_AUTO_DIM_SECS {
@@ -451,7 +457,7 @@ fn render_assistive_dock(
 
     egui::Area::new("ptfenhanced_assistive_dock".into())
         .order(Order::Foreground)
-        .fixed_pos(Pos2::new(x, y))
+        .fixed_pos(dock.min)
         .default_size(tab_size)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(tab_size, Sense::click_and_drag());
