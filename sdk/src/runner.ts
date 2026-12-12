@@ -24,9 +24,10 @@ import {
 	Exit,
 	Fiber,
 	Schedule,
-	type Scope,
+	Scope,
 } from "effect";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { PunktfunkHost } from "./client.js";
@@ -34,7 +35,15 @@ import { discoverUnits } from "./discover.js";
 import { layer as hostLayer } from "./effect.js";
 import { type ConnectOptions, configDir } from "./config.js";
 import { connect, type PluginDef, type Punktfunk } from "./index.js";
-import { grantedPorts, grantedRoots, type PluginManifest, sandboxProbe } from "./sandbox.js";
+import {
+	grantedPorts,
+	grantedRoots,
+	optionalBinds,
+	type PluginManifest,
+	readGrants,
+	sandboxProbe,
+} from "./sandbox.js";
+import { reapAll } from "./reaper-macos.js";
 import { pluginToken, runSandboxed } from "./runner-linux.js";
 import { defaultLog, type LogSink, type RunnerLogLevel } from "./runner-log.js";
 import { runSeatbelt } from "./runner-macos.js";
@@ -334,28 +343,24 @@ export const runOneUnit = (
 	);
 };
 
-type FileStamp = { mtimeMs: number; size: number } | undefined;
-
-/** The grants file's rename-safe polling stamp; absence is a stable state too. */
-const grantFileStamp = (config: string): FileStamp => {
-	try {
-		const stat = fs.statSync(path.join(config, "plugin-run", "plugin-grants.json"));
-		return { mtimeMs: stat.mtimeMs, size: stat.size };
-	} catch {
-		return undefined;
-	}
-};
-
-const sameStamp = (a: FileStamp, b: FileStamp): boolean =>
-	a === undefined ? b === undefined : b !== undefined && a.mtimeMs === b.mtimeMs && a.size === b.size;
-
-/** What the operator granted a unit: its folders, and its ports on this computer. */
-const grantKey = (config: string, unit: Unit): string => {
+/**
+ * What a unit's sandbox reaches: the folders the operator granted, its ports on this computer,
+ * and which of its optional folders exist ({@link optionalBinds}). `grants` is the grants file
+ * read once by the caller, so every unit of a tick reads one snapshot.
+ */
+const grantKey = (config: string, unit: Unit, grants: Record<string, unknown>): string => {
 	const id = unit.manifest?.id ?? unit.name;
-	return JSON.stringify([grantedRoots(config, id), grantedPorts(config, id)]);
+	const roots = grantedRoots(config, id, grants);
+	const paths = { home: os.homedir(), configDir: config };
+	const present = unit.manifest
+		? optionalBinds(unit.manifest, paths, roots)
+				.map((bind) => bind.path)
+				.filter((p) => fs.existsSync(p))
+		: [];
+	return JSON.stringify([roots, grantedPorts(config, id, grants), present]);
 };
 
-/** Poll effective grants and replace only the supervisor whose roots changed. */
+/** Poll what each unit's sandbox reaches and replace only the supervisor whose access changed. */
 const watchGrantChanges = (
 	config: string,
 	units: Unit[],
@@ -363,17 +368,15 @@ const watchGrantChanges = (
 	options: RunnerOptions & { sandbox: "on" | "off" },
 	log: LogSink,
 ) => {
-	const grantKeys = new Map(units.map((unit) => [unit.name, grantKey(config, unit)]));
-	let stamp = grantFileStamp(config);
+	const first = readGrants(config);
+	const grantKeys = new Map(units.map((unit) => [unit.name, grantKey(config, unit, first)]));
 	return Effect.forever(
 		Effect.sleep(options.grantPollInterval ?? "2 seconds").pipe(
 			Effect.andThen(
 				Effect.gen(function* () {
-					const nextStamp = grantFileStamp(config);
-					if (sameStamp(stamp, nextStamp)) return;
-					stamp = nextStamp;
+					const grants = readGrants(config);
 					for (const unit of units) {
-						const nextKey = grantKey(config, unit);
+						const nextKey = grantKey(config, unit, grants);
 						if (grantKeys.get(unit.name) === nextKey) continue;
 						const id = unit.manifest?.id ?? unit.name;
 						log(`[runner] ${id}: access changed — restarting`);
@@ -455,6 +458,10 @@ const sandboxRefusal = (
 	return new SandboxRefused(probe.reason);
 };
 
+/** `Effect.scoped`, with the scope's finalizers run at once rather than one after another. */
+const scopedParallel = <A, E, R>(self: Effect.Effect<A, E, R>) =>
+	Effect.flatMap(Scope.make("parallel"), (scope) => Scope.use(self, scope));
+
 /** The process exit status for how `runner` ended. */
 export const runnerExitStatus = (exit: Exit.Exit<void, SandboxRefused>): number =>
 	Exit.isFailure(exit) && Cause.squash(exit.cause) instanceof SandboxRefused
@@ -465,7 +472,8 @@ export const runnerExitStatus = (exit: Exit.Exit<void, SandboxRefused>): number 
  * Discover and supervise every unit until interrupted. Sandboxed units are tracked separately:
  * a grants-file poll compares their effective roots and restarts only the plugin whose roots
  * changed. Every supervisor and the poller share this scope, so shutdown interrupts all of them
- * and runs their finalizers.
+ * at once and runs their finalizers: one after another, each sandbox's stop grace would add up.
+ * On a Mac it first ends every process an earlier runner's sandboxes left running (`reapAll`).
  *
  * Fails with `SandboxRefused` before anything starts when a plugin is installed and this box
  * builds no sandbox. With no plugin installed there is nothing to refuse, and scripts run.
@@ -474,7 +482,7 @@ export const runner = (
 	options: RunnerOptions = {},
 ): Effect.Effect<void, SandboxRefused> => {
 	const log = options.log ?? defaultLog;
-	return Effect.scoped(
+	return scopedParallel(
 		Effect.gen(function* () {
 			// bwrap is the Linux sandbox, an AppContainer the Windows one, Seatbelt the macOS one.
 			const confines = ["linux", "win32", "darwin"].includes(process.platform);
@@ -486,6 +494,8 @@ export const runner = (
 				);
 			}
 			const config = options.configDir ?? configDir();
+			// A Mac plugin's processes can outlive its runner: an uninstalled one's too.
+			if (process.platform === "darwin") reapAll(config, log);
 			const found = discoverUnits(options, log);
 			const refused = sandbox === "on" ? sandboxRefusal(found, config, options, log) : undefined;
 			if (refused) return yield* Effect.fail(refused);

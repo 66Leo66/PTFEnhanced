@@ -4,7 +4,8 @@
 //! the frame is encoded, and reads the layout and range off the buffer itself. A CPU frame
 //! (packed RGB or NV12) is copied into a pixel buffer first. VideoToolbox writes NAL units
 //! behind lengths and keeps the parameter sets aside; `vt_au` turns that into the Annex-B the
-//! wire carries, parameter sets in-band on each keyframe.
+//! wire carries, parameter sets in-band on each keyframe. VideoToolbox's H.264 SPS states no
+//! reorder bound; `vt_au` restates it with reorder 0, true because the session never reorders.
 //!
 //! The session asks for speed: no frame reordering, no periodic keyframe (one comes only on
 //! request), and `RealTime` off, which on the media engine encodes each frame as fast as it can
@@ -17,7 +18,7 @@
 
 use crate::cpu_ingest::{CpuIngest, Target};
 use crate::stall::poll_budget_ms;
-use crate::vt_au::annex_b;
+use crate::vt_au::{annex_b, no_reorder_unit};
 use crate::{
     AuWake, ChromaFormat, Codec, CodecSupport, EncodedFrame, Encoder, EncoderCaps, OpenParams,
 };
@@ -58,7 +59,7 @@ use objc2_video_toolbox::{
 };
 use pf_frame::{CapturedFrame, FramePayload, HdrMeta, PixelFormat};
 use std::collections::VecDeque;
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -67,6 +68,13 @@ use std::time::Duration;
 /// list reports.
 const HEVC_MAIN_444: &str = "HEVC_Main444_AutoLevel";
 const HEVC_MAIN_444_10: &str = "HEVC_Main44410_AutoLevel";
+
+/// The session's `AllowFrameReordering`. The H.264 SPS states reorder 0 only while it is false.
+const ALLOW_FRAME_REORDERING: bool = false;
+
+/// The shortest window of HEVC's hard rate limit, in seconds. Under a shorter one the rate
+/// control holds QP 51 after a rate change, a keyframe or a scene cut, from 60 to 240 fps.
+const HEVC_LIMIT_WINDOW_S: f64 = 0.5;
 
 /// The profile a session opens at: H.264 High, HEVC Main, Main 10 or the 4:4:4 pair.
 fn profile(codec: Codec, ten_bit: bool, chroma: ChromaFormat) -> Result<CFRetained<CFString>> {
@@ -279,17 +287,18 @@ impl Session {
             };
             let yes: CFRetained<CFType> = CFBoolean::new(true).into();
             let no: CFRetained<CFType> = CFBoolean::new(false).into();
+            let reorder: CFRetained<CFType> = CFBoolean::new(ALLOW_FRAME_REORDERING).into();
             vec![
                 (
                     kVTCompressionPropertyKey_ProfileLevel,
                     profile.retain().into(),
                 ),
-                (kVTCompressionPropertyKey_RealTime, no.clone()),
+                (kVTCompressionPropertyKey_RealTime, no),
                 (
                     kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
                     yes,
                 ),
-                (kVTCompressionPropertyKey_AllowFrameReordering, no),
+                (kVTCompressionPropertyKey_AllowFrameReordering, reorder),
                 // The longest interval VideoToolbox takes: zero would let it pick its own.
                 (
                     kVTCompressionPropertyKey_MaxKeyFrameInterval,
@@ -321,10 +330,7 @@ impl Session {
             let status = set(&self.vt, key, value);
             ensure!(status == 0, "set {key}: OSStatus {status}");
         }
-        ensure!(
-            self.set_bitrate(cfg.bitrate_bps, cfg.fps),
-            "set the bitrate"
-        );
+        ensure!(self.set_bitrate(cfg, cfg.bitrate_bps), "set the bitrate");
         // SAFETY: a configured live session.
         let status = unsafe { self.vt.prepare_to_encode_frames() };
         ensure!(
@@ -334,11 +340,15 @@ impl Session {
         Ok(())
     }
 
-    /// The average at `bps`, and a peak of the same rate over the VBV window
-    /// ([`crate::vbv_frames_env`] frame intervals), so each frame fits its slot as the pacer
-    /// expects.
-    fn set_bitrate(&self, bps: u64, fps: u32) -> bool {
-        let window = crate::vbv_frames_env() / f64::from(fps.max(1));
+    /// The average at `bps`, and a hard limit of the same rate over a window. H.264's window is
+    /// the VBV window ([`crate::vbv_frames_env`] frame intervals): under a one-second window its
+    /// hardware encoder hangs on noise at 100 Mbit/s. HEVC's is [`HEVC_LIMIT_WINDOW_S`] or more.
+    fn set_bitrate(&self, cfg: &Config, bps: u64) -> bool {
+        let vbv = crate::vbv_frames_env() / f64::from(cfg.fps.max(1));
+        let window = match cfg.codec {
+            Codec::H265 => vbv.max(HEVC_LIMIT_WINDOW_S),
+            _ => vbv,
+        };
         let bytes = (bps as f64 / 8.0 * window).round().max(1.0) as i64;
         let limits = CFArray::<CFType>::from_retained_objects(&[
             number(bytes).into(),
@@ -396,7 +406,7 @@ pub(crate) struct VtEncoder {
     hdr_meta: Option<HdrMeta>,
     cpu: CpuIngest,
     staging: Option<Staging>,
-    /// The sample bytes of the AU being assembled, kept across frames.
+    /// A fragmented sample's bytes, gathered for the AU being assembled; kept across frames.
     scratch: Vec<u8>,
     /// The loop's AU wake ([`Encoder::set_au_wake`]), handed to every session a reset opens.
     au_wake: AuWake,
@@ -484,7 +494,8 @@ impl VtEncoder {
         Ok(buffer)
     }
 
-    /// The oldest output turned into the AU the wire carries.
+    /// The oldest output turned into the AU the wire carries, its H.264 SPS stating reorder 0
+    /// while the session reorders nothing.
     fn assemble(&mut self, meta: Pending, out: Output) -> Result<EncodedFrame> {
         ensure!(
             out.seq == meta.seq,
@@ -501,27 +512,48 @@ impl VtEncoder {
             bail!("VideoToolbox dropped frame {}", meta.seq);
         };
         // SAFETY: a complete sample buffer VideoToolbox handed over; each getter returns a
-        // retained object or `None`, and the copy writes exactly the length the buffer reports.
-        let (keyframe, format) = unsafe {
+        // retained object or `None`.
+        let (data, keyframe, format) = unsafe {
             let data = sample
                 .data_buffer()
                 .ok_or_else(|| anyhow!("sample has no data"))?;
-            let len = data.data_length();
-            self.scratch.resize(len, 0);
-            let dst = NonNull::new(self.scratch.as_mut_ptr().cast()).expect("vec pointer");
-            let status = data.copy_data_bytes(0, len, dst);
-            ensure!(status == 0, "CMBlockBufferCopyDataBytes: OSStatus {status}");
             let format = sample
                 .format_description()
                 .ok_or_else(|| anyhow!("sample has no format description"))?;
-            (is_sync(&sample), format)
+            (data, is_sync(&sample), format)
+        };
+        // A contiguous block buffer is read in place. A fragmented one is gathered into
+        // `scratch` first.
+        let (mut at, mut base) = (0usize, ptr::null_mut::<c_char>());
+        // SAFETY: `data` is retained; both out-pointers are live locals.
+        let (len, status) = unsafe {
+            let len = data.data_length();
+            let status = data.data_pointer(0, &mut at, ptr::null_mut(), &mut base);
+            (len, status)
+        };
+        let sample_bytes: &[u8] = if status == 0 && at == len && !base.is_null() {
+            // SAFETY: `base` addresses `len` contiguous bytes owned by `data`, which
+            // outlives this borrow.
+            unsafe { std::slice::from_raw_parts(base.cast::<u8>(), len) }
+        } else {
+            self.scratch.resize(len, 0);
+            let dst = NonNull::new(self.scratch.as_mut_ptr().cast()).expect("vec pointer");
+            // SAFETY: `dst` holds `len` writable bytes, the length the buffer reports.
+            let status = unsafe { data.copy_data_bytes(0, len, dst) };
+            ensure!(status == 0, "CMBlockBufferCopyDataBytes: OSStatus {status}");
+            &self.scratch
         };
         let mut head: Vec<Vec<u8>> = Vec::new();
+        let restate = self.cfg.codec == Codec::H264 && !ALLOW_FRAME_REORDERING;
         // SAFETY: `format` stays retained while its units are copied out.
         let len_size = unsafe {
             parameter_sets(self.cfg.codec, &format, &mut |nal| {
                 if keyframe {
-                    head.push(nal.to_vec());
+                    head.push(if restate {
+                        no_reorder_unit(nal)
+                    } else {
+                        nal.to_vec()
+                    });
                 }
             })?
         };
@@ -533,7 +565,7 @@ impl VtEncoder {
         }
         let head: Vec<&[u8]> = head.iter().map(Vec::as_slice).collect();
         Ok(EncodedFrame {
-            data: annex_b(&head, &self.scratch, len_size)?,
+            data: annex_b(&head, sample_bytes, len_size)?,
             pts_ns: meta.pts_ns,
             keyframe,
             recovery_anchor: false,
@@ -808,8 +840,8 @@ impl Encoder for VtEncoder {
     }
 
     fn reconfigure_bitrate(&mut self, bps: u64) -> bool {
-        if !self.session.set_bitrate(bps, self.cfg.fps) {
-            self.session.set_bitrate(self.cfg.bitrate_bps, self.cfg.fps);
+        if !self.session.set_bitrate(&self.cfg, bps) {
+            self.session.set_bitrate(&self.cfg, self.cfg.bitrate_bps);
             return false;
         }
         self.cfg.bitrate_bps = bps;
@@ -898,3 +930,11 @@ pub(crate) fn opens(codec: Codec, ten_bit: bool, chroma: ChromaFormat) -> bool {
 #[cfg(test)]
 #[path = "videotoolbox_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "videotoolbox_exp.rs"]
+mod exp;
+
+#[cfg(test)]
+#[path = "videotoolbox_real.rs"]
+mod real;

@@ -44,9 +44,6 @@ const CAP_HEADROOM_BYTES: usize = (SAMPLE_RATE as usize * 32 / 1000) * BLOCK_ALI
 /// sleep (a running WASAPI stream holds a power request). Longer than a talk
 /// pause; resume is one condvar wake + `IAudioClient::Start`.
 const IDLE_STOP_AFTER: Duration = Duration::from_secs(10);
-/// Condvar wait while idle-stopped; bounds how long a host-shutdown `stop` can
-/// sit unnoticed (same as the pump's `drain_sleep`).
-const IDLE_WAKE_CHECK: Duration = Duration::from_millis(250);
 
 /// Inject ring plus the idle-stop wake: `push` notifies empty→non-empty, which
 /// is when a stopped stream must resume.
@@ -124,8 +121,17 @@ impl WasapiVirtualMic {
 }
 
 impl Drop for WasapiVirtualMic {
+    /// Wakes an idle-stopped render thread, which parks without a timeout. The notify runs
+    /// under the queue lock, so it cannot fall between that thread's `stop` check and its wait.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        {
+            let (lock, wake) = &*self.queue;
+            let _q = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            wake.notify_all();
+        }
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -403,7 +409,7 @@ fn render_thread(
         let desired = WaveFormat::new(
             32,
             32,
-            &SampleType::Float,
+            SampleType::Float,
             SAMPLE_RATE as usize,
             CHANNELS as usize,
             None,
@@ -414,7 +420,7 @@ fn render_thread(
             buffer_duration_hns: default_period,
         };
         audio_client
-            .initialize_client(&desired, &Direction::Render, &mode)
+            .initialize_client(&desired, Direction::Render, mode, None)
             .context("initialize render client")?;
         let h_event = audio_client.set_get_eventhandle().context("event handle")?;
         let render_client = audio_client
@@ -422,7 +428,7 @@ fn render_thread(
             .context("IAudioRenderClient")?;
         // Silence-fill so the stream starts without a glitch.
         let buf_frames = audio_client.get_buffer_size().context("buffer size")? as usize;
-        let _ = render_client.write_to_device(buf_frames, &vec![0u8; buf_frames * BLOCK_ALIGN], None);
+        let _ = render_client.write_to_device(&vec![0u8; buf_frames * BLOCK_ALIGN], None);
         audio_client.start_stream().context("start render stream")?;
         Ok((audio_client, render_client, h_event, default_period, name, minted))
     })();
@@ -455,7 +461,7 @@ fn render_thread(
     let mut idle_mark: Option<(usize, Instant)> = None;
     'render: while !stop.load(Ordering::Relaxed) {
         if !running {
-            // Park until push notifies empty→non-empty; timeout keeps `stop` live.
+            // Park until push notifies empty→non-empty, or `Drop` notifies a stop.
             {
                 let (lock, wake) = &*queue;
                 let mut q = lock.lock().unwrap();
@@ -463,8 +469,7 @@ fn render_thread(
                     if stop.load(Ordering::Relaxed) {
                         break 'render;
                     }
-                    let (guard, _timed_out) = wake.wait_timeout(q, IDLE_WAKE_CHECK).unwrap();
-                    q = guard;
+                    q = wake.wait(q).unwrap();
                 }
             }
             // Endpoint died while stopped — same path as any death: exit, pump reopens.
@@ -541,7 +546,7 @@ fn render_thread(
             }
         }
         render_client
-            .write_to_device(space, &buf[..need], None)
+            .write_to_device(&buf[..need], None)
             .context("write_to_device")?;
     }
     audio_client.stop_stream().ok();

@@ -1,13 +1,18 @@
-//! Frames on the supervisor's named pipe or Unix socket, one request per connection.
+//! The supervisor's wire format: frames on its named pipe (Windows) or Unix socket (Linux), one
+//! request per connection.
 //!
-//! A frame is a four-byte big-endian length then JSON, capped at 64 KiB before allocation.
-//! Requests and responses carry a schema version; commands and results are tagged enums;
-//! errors have stable codes and a message. The pipe's DACL admits SYSTEM and Administrators
-//! only, and the socket checks its peer's credentials, so the request carries no credential of
-//! its own; an adopt, credential or unlock frame carries the account's password, which the
-//! supervisor seals (Windows) or checks once (Linux) and forgets. Both ends hold each frame in a buffer
-//! wiped when it drops. [`answer`] serves one request on any reader and writer, which keeps
-//! dispatch testable without a pipe.
+//! A frame is a four-byte big-endian length followed by JSON. A length over 64 KiB is refused
+//! before anything is allocated. Requests and responses carry a schema version. Commands and
+//! results are tagged enums. An error has a stable code and a message.
+//!
+//! A request carries no credential of its own, because the transport already knows the caller:
+//! the pipe's DACL admits only SYSTEM and Administrators, and the socket checks its peer's
+//! credentials. Three kinds of frame carry an account's password: adopt, credential and unlock.
+//! The supervisor seals that password (Windows) or checks it once (Linux), then forgets it. Both
+//! ends keep each frame in a buffer that is wiped when it is dropped.
+//!
+//! [`answer`] serves one request on any reader and writer, so dispatch can be tested without a
+//! pipe.
 
 use crate::backend::PlatformBackend;
 use crate::model::{CreateSeat, Seat, SeatId};
@@ -79,8 +84,8 @@ pub enum Command {
         id: SeatId,
         password: Secret,
     },
-    /// Linux: Flathub's app `id`, installed for every account on the box. The box owner may
-    /// send it too.
+    /// Linux: Flathub's app `id`, installed for every account on the box, or updated when it is
+    /// there. The box owner may send it too.
     InstallFlatpak {
         id: String,
     },
@@ -89,6 +94,16 @@ pub enum Command {
     RemoveFlatpak {
         id: String,
         purge: bool,
+    },
+    /// Linux: the catalog emulator `id`'s archive build, installed for every account on the
+    /// box, or updated when it is there. The box owner may send it too.
+    InstallEmulator {
+        id: String,
+    },
+    /// Linux: a box-wide emulator removed; each account's own data of it stays. The box owner
+    /// may send it too.
+    RemoveEmulator {
+        id: String,
     },
     /// Linux, a person's row: let `device` onto it with `proof`, starting the session when the
     /// proof may. Answers `unlocked` only while the session runs and the device is admitted.
@@ -134,6 +149,11 @@ pub enum Command {
     TakeBack {
         key: String,
     },
+    /// Linux: copy the owner's library into the box's library copy now, ahead of the
+    /// supervisor's own sync. Answers `synced` once the copy is written. `level_library` was
+    /// this command's first name: a door of an earlier version still sends it.
+    #[serde(alias = "level_library")]
+    SyncLibrary,
 }
 
 /// Who has a desk pad now.
@@ -262,6 +282,16 @@ pub fn valid_flatpak_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// A catalog emulator id the supervisor passes on as a word: `[a-z0-9-]`, 1 to 64 bytes, and
+/// no leading `-`, which a program would read as an option.
+pub fn valid_emulator_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub schema_version: u32,
@@ -310,6 +340,12 @@ pub enum CommandResult {
         #[serde(default)]
         version: Option<String>,
     },
+    /// A box-wide emulator change done: hermir's row for the copy as JSON, `None` once removed.
+    Emulator {
+        id: String,
+        #[serde(default)]
+        row: Option<String>,
+    },
     /// The device is admitted and the session runs; `started` when this unlock started it.
     Unlocked {
         seat: Seat,
@@ -330,6 +366,12 @@ pub enum CommandResult {
     },
     Pads {
         pads: Vec<DeskPad>,
+    },
+    /// The box's library copy matches the owner's library. `changed` says whether this sync
+    /// wrote anything. `leveled` was this answer's first name.
+    #[serde(alias = "leveled")]
+    Synced {
+        changed: bool,
     },
 }
 
@@ -366,6 +408,9 @@ impl Response {
 pub struct ApiError {
     pub code: ErrorCode,
     pub message: String,
+    /// A backend refusal's own code, such as `credential_wrong`; `message` leads with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
     /// A backend refusal's [`BackendError::said`](crate::BackendError::said).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<String>,
@@ -378,6 +423,7 @@ impl ApiError {
         Self {
             code,
             message: message.into(),
+            refusal: None,
             said: None,
             params: BTreeMap::new(),
         }
@@ -387,6 +433,28 @@ impl ApiError {
     pub fn said(mut self, code: &str) -> Self {
         self.said = Some(code.to_string());
         self
+    }
+
+    /// The code the backend refused with: `refusal`, else for a backend error the code
+    /// `message` leads with. `None` for any other error.
+    pub fn refusal_code(&self) -> Option<&str> {
+        if let Some(code) = &self.refusal {
+            return Some(code);
+        }
+        if self.code != ErrorCode::Backend {
+            return None;
+        }
+        // Reads an older peer's answer, which carries the code only in `message`.
+        let (code, _) = self.message.split_once(": ")?;
+        (!code.is_empty() && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+            .then_some(code)
+    }
+
+    /// `message` without the `<refusal>: ` it leads with.
+    pub fn sentence(&self) -> &str {
+        self.refusal_code()
+            .and_then(|code| self.message.strip_prefix(code)?.strip_prefix(": "))
+            .unwrap_or(&self.message)
     }
 }
 
@@ -918,6 +986,40 @@ mod tests {
         );
     }
 
+    /// The box-wide emulator commands and their answer as the box host and the supervisor
+    /// share them.
+    #[test]
+    fn the_emulator_frames_round_trip() {
+        for (command, wire) in [
+            (
+                Command::InstallEmulator { id: "rpcs3".into() },
+                r#"{"type":"install_emulator","id":"rpcs3"}"#,
+            ),
+            (
+                Command::RemoveEmulator {
+                    id: "xenia-canary".into(),
+                },
+                r#"{"type":"remove_emulator","id":"xenia-canary"}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&command).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<Command>(wire).unwrap(), command);
+        }
+        let removed: CommandResult =
+            serde_json::from_str(r#"{"kind":"emulator","id":"rpcs3"}"#).unwrap();
+        let none = CommandResult::Emulator {
+            id: "rpcs3".into(),
+            row: None,
+        };
+        assert_eq!(removed, none);
+        for good in ["rpcs3", "xenia-canary", "kytyps5"] {
+            assert!(valid_emulator_id(good), "{good}");
+        }
+        for bad in ["", "-rf", "RPCS3", "a/b", "../x", "a b", &"a".repeat(65)] {
+            assert!(!valid_emulator_id(bad), "{bad}");
+        }
+    }
+
     /// The Flatpak commands and their answer as the box host and the supervisor share them.
     #[test]
     fn the_flatpak_frames_round_trip() {
@@ -954,6 +1056,25 @@ mod tests {
                 version: None
             }
         );
+    }
+
+    /// The door's request to sync the library and its answer, as both ends spell them. Each
+    /// still reads under its first name, which an earlier version sends.
+    #[test]
+    fn the_sync_library_frames_round_trip() {
+        let wire = r#"{"type":"sync_library"}"#;
+        assert_eq!(serde_json::to_string(&Command::SyncLibrary).unwrap(), wire);
+        for spelled in [wire, r#"{"type":"level_library"}"#] {
+            let read = serde_json::from_str::<Command>(spelled).unwrap();
+            assert_eq!(read, Command::SyncLibrary);
+        }
+        let done = CommandResult::Synced { changed: true };
+        let wire = r#"{"kind":"synced","changed":true}"#;
+        assert_eq!(serde_json::to_string(&done).unwrap(), wire);
+        for spelled in [wire, r#"{"kind":"leveled","changed":true}"#] {
+            let read = serde_json::from_str::<CommandResult>(spelled).unwrap();
+            assert_eq!(read, done);
+        }
     }
 
     /// Only a reverse-DNS name reaches `flatpak`: nothing it reads as an option, a path, a
@@ -1046,11 +1167,7 @@ mod tests {
         ] {
             let error = refuse(command);
             assert_eq!(error.code, ErrorCode::Backend);
-            assert!(
-                error.message.starts_with("platform_unavailable"),
-                "{}",
-                error.message
-            );
+            assert_eq!(error.refusal_code(), Some("platform_unavailable"));
         }
         let error = refuse(Command::Disable {
             keep_accounts: false,
@@ -1113,5 +1230,61 @@ mod tests {
             panic!("no platform installs Flatpaks here")
         };
         assert_eq!(error.code, ErrorCode::Backend);
+    }
+
+    /// A backend refusal's code is a field of its own on the wire. An answer without the field
+    /// parses, and any other error leaves it out.
+    #[test]
+    fn a_refusal_s_code_travels_as_its_own_field() {
+        let error = ApiError::from(crate::BackendError::new("credential_wrong", "Wrong."));
+        assert_eq!(error.refusal.as_deref(), Some("credential_wrong"));
+        assert_eq!(error.message, "credential_wrong: Wrong.");
+        let json = serde_json::to_value(&error).unwrap();
+        assert_eq!(json["refusal"], "credential_wrong");
+        assert_eq!(serde_json::from_value::<ApiError>(json).unwrap(), error);
+
+        let other = serde_json::to_value(ApiError::new(ErrorCode::NotFound, "gone")).unwrap();
+        assert!(other.get("refusal").is_none());
+        let older = r#"{"code":"backend","message":"credential_wrong: Wrong."}"#;
+        let older: ApiError = serde_json::from_str(older).unwrap();
+        assert_eq!(older.refusal, None);
+    }
+
+    /// The code and the sentence come from the field, else for a backend error from the text
+    /// before the first `": "`. No other error has a code, and no other message loses a word.
+    #[test]
+    fn a_refusal_s_code_and_sentence_come_from_its_field_or_an_older_message() {
+        let backend = |code, sentence| ApiError::from(crate::BackendError::new(code, sentence));
+        let current = backend("account_taken", "Another profile.");
+        assert_eq!(current.refusal_code(), Some("account_taken"));
+        assert_eq!(current.sentence(), "Another profile.");
+        let nested = backend("pam_failed", "pam: bad");
+        assert_eq!(nested.sentence(), "pam: bad");
+
+        let older = ApiError::new(ErrorCode::Backend, "account_taken: Another profile.");
+        assert_eq!(older.refusal_code(), Some("account_taken"));
+        assert_eq!(older.sentence(), "Another profile.");
+
+        let elsewhere = ApiError::new(ErrorCode::Conflict, "account_taken: Another profile.");
+        assert_eq!(elsewhere.refusal_code(), None);
+        assert_eq!(elsewhere.sentence(), "account_taken: Another profile.");
+
+        for whole in [
+            "seats run on a Windows Server",
+            "Turn seats on: then try again",
+            "pf-seat: not a code",
+            ": no code",
+        ] {
+            let error = ApiError::new(ErrorCode::Backend, whole);
+            assert_eq!(error.refusal_code(), None, "{whole}");
+            assert_eq!(error.sentence(), whole);
+        }
+
+        let bare = ApiError {
+            refusal: Some("account_taken".into()),
+            ..ApiError::new(ErrorCode::Backend, "Another profile.")
+        };
+        assert_eq!(bare.refusal_code(), Some("account_taken"));
+        assert_eq!(bare.sentence(), "Another profile.");
     }
 }

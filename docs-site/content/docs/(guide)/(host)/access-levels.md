@@ -17,7 +17,7 @@ device's level and time left. Pairing a device again keeps its access.
 
 | Access level | The device can |
 |---|---|
-| **Full control** | Do everything: keyboard, mouse, controllers, clipboard, microphone, launching games, host power, managing games, choosing its screen. A plain **Approve** gives this. |
+| **Full control** | Do everything: keyboard, mouse, controllers, clipboard, microphone, launching games, host power, managing the host, choosing its screen. A plain **Approve** gives this. |
 | **Controller only** | Send controller input. Its pads appear as extra controllers, with rumble and pad audio. |
 | **View only** | Watch and listen, and send nothing. |
 
@@ -30,13 +30,13 @@ Under **Advanced** in the access dialog:
 | Grant | Covers |
 |---|---|
 | **Controller** | Buttons, sticks and motion, the host's virtual pads, rumble and pad audio. |
-| **Mouse, touch & pen** | Mouse, scroll, touch and pen input. |
+| **Mouse, touch and pen** | Mouse, scroll, touch and pen input. |
 | **Keyboard** | Key presses. |
 | **Clipboard** | The [shared clipboard](/docs/clipboard), when the host's own clipboard setting allows it too. Without it the client's clipboard control is greyed out. |
 | **Microphone** | Sending the client's microphone to the host. |
 | **Launch games** | Starting a title from the [library](/docs/game-library) when connecting. Without it, such a connect is refused with a message; the library stays visible. |
 | **Host power** | Sleep, restart and shut down the host from the client ([Host power](/docs/host-power)). |
-| **Manage games** | Pausing a title's download and removing a downloaded title from the client's library. **Launch games** already starts a download. |
+| **Manage host** | [Updating the host](/docs/updating#from-a-paired-client) from the client, pausing a title's download and removing a downloaded title from the client's library. **Launch games** already starts a download. Pairing, access, plugins and host settings stay in the console. |
 | **Choose its screen** | Picking the screen the device streams, in its own app ([Screen](/docs/client-settings#screen)). Without it the device gets what **Displays** or its **Display settings…** say. |
 
 **Controller only** leaves out **Launch games**, so you choose what runs. Tick it to let a guest
@@ -90,7 +90,7 @@ requests are never restricted; they shape only that device's own stream.
 > **A view-only guest still sees your whole desktop.** Access governs what a device sends in, not
 > what it sees. A guest on a shared desktop watches and hears everything, notifications included.
 
-- **Moonlight devices** always have full control. The console shows **Full (ungoverned)**.
+- **Moonlight devices** always have full control. The console shows **Always full control**.
 - **Older Punktfunk clients** are enforced the same way but can't explain it: no access chip, no
   expiry warnings, and an ungranted keyboard does nothing. If a guest says their keyboard is dead,
   check their access, then their client version.

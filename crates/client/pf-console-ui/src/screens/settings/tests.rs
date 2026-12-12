@@ -1,5 +1,6 @@
 use super::*;
 use pf_client_core::audio_format::AUDIO_FORMAT_OPUS;
+use pf_client_core::presets::SettingsOverlay;
 use pf_client_core::trust::Settings;
 
 /// The row shows the global; a host's bound preset outranks it at launch, and the
@@ -27,15 +28,14 @@ fn a_bound_preset_marks_the_row_it_overrides() {
         hosts: &hosts,
         ..Ctx::test(&mut settings, &library)
     };
-    let presets = vec![("p1".to_string(), "Living room".to_string())];
-    let overrides = std::collections::HashMap::from([(
-        "p1".to_string(),
-        SettingsOverlay {
+    let presets = vec![crate::store::PresetEntry {
+        overrides: SettingsOverlay {
             gamepad: Some("dualsense".into()),
             ..Default::default()
         },
-    )]);
-    let spec = row_spec(RowId::PadType, &ctx, &presets, &overrides);
+        ..crate::store::PresetEntry::named("p1", "Living room")
+    }];
+    let spec = row_spec(RowId::PadType, &ctx, &presets);
     assert!(spec.dot, "the overridden row carries the dot");
     assert_eq!(
         spec.value.as_deref(),
@@ -46,10 +46,56 @@ fn a_bound_preset_marks_the_row_it_overrides() {
         spec.note.as_deref(),
         Some("Preset \u{201c}Living room\u{201d} on Desk: DualSense")
     );
-    let spec = row_spec(RowId::Codec, &ctx, &presets, &overrides);
+    let spec = row_spec(RowId::Codec, &ctx, &presets);
     assert!(
         !spec.dot && spec.note.is_none(),
         "a row the preset leaves alone carries no marker"
+    );
+}
+
+/// A preset edited on its own screens marks the rows of every tab once Settings shows again,
+/// not only after Settings reopens.
+#[test]
+fn a_preset_edit_reaches_the_marks_on_the_other_tabs() {
+    let entry = |gamepad: Option<&str>| crate::store::PresetEntry {
+        id: "p1".into(),
+        name: "Living room".into(),
+        overrides: SettingsOverlay {
+            gamepad: gamepad.map(Into::into),
+            ..Default::default()
+        },
+    };
+    let store = crate::store::SnapshotStore::new(Settings::default(), vec![entry(None)]);
+    let mut settings = Settings::default();
+    let library = crate::library::LibraryShared::default();
+    let hosts = [crate::model::HostRow {
+        bound_preset: Some(crate::model::PresetChip {
+            id: "p1".into(),
+            name: "Living room".into(),
+            accent: None,
+            bitrate_kbps: None,
+            host_screen: None,
+        }),
+        ..crate::model::HostRow::fixture("bb", "Desk")
+    }];
+    let mut ctx = Ctx {
+        hosts: &hosts,
+        store: &store,
+        ..Ctx::test(&mut settings, &library)
+    };
+    let mut screen = SettingsScreen::new(&store);
+    screen.tab = TABS
+        .iter()
+        .position(|(_, rows)| rows.contains(&RowId::PadType))
+        .unwrap();
+    let marked = |s: &SettingsScreen, ctx: &Ctx| row_spec(RowId::PadType, ctx, &s.presets).dot;
+    assert!(!marked(&screen, &ctx));
+    store.set_presets(vec![entry(Some("dualsense"))]);
+    ctx.t = 1.0;
+    screen.sync_presets(&ctx);
+    assert!(
+        marked(&screen, &ctx),
+        "the edited preset now overrides the row"
     );
 }
 
@@ -67,21 +113,12 @@ fn a_host_game_override_marks_the_row_it_sets() {
             id: "steam:1091500".into(),
             title: "Cyberpunk 2077".into(),
             store: "steam".into(),
-            launcher: false,
-            icon: String::new(),
-            platform: None,
-            developer: None,
-            year: None,
-            genres: Vec::new(),
-            stats: None,
-            running: false,
-            endable: false,
-            install: None,
             overrides: Some(pf_client_core::library::GameOverrides {
                 lines: Some(1080),
                 hdr: Some(false),
                 ..Default::default()
             }),
+            ..Default::default()
         }],
     );
     let hosts = [crate::model::HostRow::fixture("bb", "Desk")];
@@ -89,22 +126,27 @@ fn a_host_game_override_marks_the_row_it_sets() {
         hosts: &hosts,
         ..Ctx::test(&mut settings, &library)
     };
-    let none = std::collections::HashMap::new();
-    let spec = row_spec(RowId::Resolution, &ctx, &[], &none);
+    let spec = row_spec(RowId::Resolution, &ctx, &[]);
     assert!(spec.dot);
     assert_eq!(
         spec.note.as_deref(),
         Some("Set by Desk for Cyberpunk 2077: 1080p")
     );
-    let spec = row_spec(RowId::Hdr, &ctx, &[], &none);
+    let spec = row_spec(RowId::Hdr, &ctx, &[]);
     assert_eq!(
         spec.note.as_deref(),
         Some("Set by Desk for Cyberpunk 2077: HDR off")
     );
     for id in [RowId::Refresh, RowId::PadType, RowId::Aspect, RowId::Codec] {
-        let spec = row_spec(id, &ctx, &[], &none);
+        let spec = row_spec(id, &ctx, &[]);
         assert!(!spec.dot && spec.note.is_none(), "{id:?} is the device's");
     }
+    // A new list without the override takes the note away.
+    let mut plain = library.shelf_for_test().1;
+    plain.retain(|g| g.id != crate::library::DESKTOP_ID);
+    plain[0].overrides = None;
+    library.set_games(&req, plain);
+    assert!(!row_spec(RowId::Resolution, &ctx, &[]).dot);
 }
 
 /// A preset's Aspect note names the pinned size's shape among this device's own, as the
@@ -136,16 +178,15 @@ fn a_preset_aspect_note_labels_against_the_devices_shapes() {
         device: &phone,
         ..Ctx::test(&mut settings, &library)
     };
-    let presets = vec![("p1".to_string(), "Living room".to_string())];
-    let overrides = std::collections::HashMap::from([(
-        "p1".to_string(),
-        SettingsOverlay {
+    let presets = vec![crate::store::PresetEntry {
+        overrides: SettingsOverlay {
             width: Some(3216),
             height: Some(1440),
             ..Default::default()
         },
-    )]);
-    let spec = row_spec(RowId::Aspect, &ctx, &presets, &overrides);
+        ..crate::store::PresetEntry::named("p1", "Living room")
+    }];
+    let spec = row_spec(RowId::Aspect, &ctx, &presets);
     assert_eq!(
         spec.note.as_deref(),
         Some("Preset \u{201c}Living room\u{201d} on Desk: Screen")
@@ -168,81 +209,10 @@ fn sections_match_the_shared_vectors() {
     assert_eq!(got, want, "the sections' names and order");
 }
 
-/// The shared setting a row edits, by its `settings-catalog.json` key. `None` for a row that
-/// only arranges others (Aspect ratio), navigates, or is one platform's variant (the Mac's
-/// three-way Fullscreen).
+/// The shared setting a row edits, by its `settings-catalog.json` key. Aspect ratio steps the
+/// resolution through one shape's sizes, and Resolution is that setting's row.
 fn catalog_key(id: RowId) -> Option<&'static str> {
-    Some(match id {
-        RowId::StartIn => "start_in",
-        RowId::AutoWake => "auto_wake",
-        RowId::Fullscreen => "fullscreen_on_stream",
-        RowId::BackgroundKeepAlive => "background_keep_alive",
-        RowId::BackgroundTimeout => "background_timeout_minutes",
-        RowId::Stats => "stats_verbosity",
-        RowId::GamepadUi => "gamepad_ui_enabled",
-        RowId::GamepadUiMode => "gamepad_ui_mode",
-        RowId::FollowOsTheme => "follow_os_theme",
-        RowId::Palette => "ui_palette",
-        RowId::ReduceMotion => "reduce_motion",
-        RowId::LibraryView => "library_view",
-        RowId::LibrarySections => "library_sections",
-        RowId::HostSort => "host_sort",
-        RowId::HostGrouping => "host_grouping",
-        RowId::ShowAdvanced => "show_advanced",
-        RowId::AdvancedStats => "advanced_stats",
-        RowId::StatsPosition => "hud_placement",
-        RowId::StatsSize => "stats_scale_pct",
-        RowId::ExitHint => "exit_hint",
-        RowId::ReduceUiResolution => "reduce_ui_resolution",
-        RowId::Resolution => "resolution",
-        RowId::Refresh => "refresh_hz",
-        RowId::Bitrate => "bitrate_kbps",
-        RowId::PyroWaveQuality => "pyrowave_bpp",
-        RowId::VideoFit => "video_fit",
-        RowId::Screens => "screens",
-        RowId::Hdr => "hdr_enabled",
-        RowId::PresentPriority => "present_priority",
-        RowId::SmoothBuffer => "smooth_buffer",
-        RowId::RenderScale => "render_scale",
-        RowId::Codec => "codec",
-        RowId::Chroma444 => "enable_444",
-        RowId::TenBitSdr => "ten_bit_sdr",
-        RowId::Vsync => "vsync",
-        RowId::AllowVrr => "allow_vrr",
-        RowId::Compositor => "compositor",
-        RowId::Decoder => "decoder",
-        RowId::LowLatency => "low_latency",
-        RowId::KeepAwake => "keep_awake",
-        RowId::SecondScreen => "second_screen",
-        RowId::Audio => "audio_channels",
-        RowId::Mic => "mic_enabled",
-        RowId::AudioFormat => "audio_format",
-        RowId::KeepHostAudio => "keep_host_audio",
-        RowId::EchoCancel => "echo_cancel",
-        RowId::AudioRoute => "audio_route",
-        RowId::Touch => "touch_mode",
-        RowId::Mouse => "mouse_mode",
-        RowId::InvertScroll => "invert_scroll",
-        RowId::InhibitShortcuts => "inhibit_shortcuts",
-        RowId::QuickActions => "overlay_actions",
-        RowId::ShortcutsPage => "shortcuts",
-        RowId::CursorGestures => "cursor_gestures",
-        RowId::GamePicture => "game_picture",
-        RowId::PadType => "gamepad",
-        RowId::PadRumble => "pad_rumble",
-        RowId::PhoneRumble => "rumble_on_phone",
-        RowId::SpatialAudio => "spatial_audio",
-        RowId::Screen => "screen",
-        RowId::PhoneGyro => "gyro_on_phone",
-        RowId::PadForward => "gamepad_forwarding",
-        RowId::Pad => "forward_pad",
-        RowId::SystemButtons => "system_buttons",
-        RowId::PadHaptics => "pad_haptics",
-        RowId::PadSpeaker => "pad_speaker",
-        RowId::Sc2Passthrough => "sc2_capture",
-        RowId::DsCapture => "ds_capture",
-        _ => return None,
-    })
+    id.facts().key.filter(|_| id != RowId::Aspect)
 }
 
 /// The catalogue's name for a platform, as `on` spells it.
@@ -337,7 +307,7 @@ fn rows_match_the_settings_catalog() {
                 .iter()
                 .find(|e| e["key"] == key)
                 .unwrap_or_else(|| panic!("{key} ({id:?}) is not in the catalogue"));
-            let spec = row_spec(id, &ctx, &[], &Default::default());
+            let spec = row_spec(id, &ctx, &[]);
             let label = match pf_l10n::get(&format!("player_{key}")) {
                 Some(m) => m.text(),
                 None => {
@@ -486,7 +456,8 @@ fn refresh_table_covers_every_rate_the_desktop_shells_write() {
 /// straight off it, and a test must not see the developer's own. Settings go through
 /// `store::file_store`, which in tests is per-thread and in memory.
 ///
-/// Points `trust::config_dir` at a throwaway directory.
+/// Points `trust::config_dir` at a throwaway directory, emptied first: the name carries the
+/// pid, and a recycled pid must not read an earlier run's hosts.
 /// One `OnceLock` for the binary — a second copy races the env write.
 /// A developer override is replaced, so these tests cannot see a real store.
 pub(crate) fn fake_home() {
@@ -494,6 +465,7 @@ pub(crate) fn fake_home() {
     static HOME: OnceLock<std::path::PathBuf> = OnceLock::new();
     HOME.get_or_init(|| {
         let dir = std::env::temp_dir().join(format!("pf-settings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let cfg = if cfg!(windows) {
             dir.join("punktfunk")
         } else {
@@ -774,7 +746,7 @@ fn android_resolution_row_carries_the_safe_area_mode() {
         device: &device,
         ..Ctx::test(&mut settings, &library)
     };
-    let value = |ctx: &Ctx| row_spec(RowId::Resolution, ctx, &[], &Default::default()).value;
+    let value = |ctx: &Ctx| row_spec(RowId::Resolution, ctx, &[]).value;
     let safe = |ctx: &Ctx| extra_bool(ctx.settings, device_keys::SAFE_AREA_MODE, false);
     assert_eq!(
         value(&ctx).as_deref(),
@@ -809,9 +781,7 @@ fn aspect_row_switches_family_at_nearest_height() {
     let mut ctx = Ctx::test(&mut settings, &library);
     let size = |ctx: &Ctx| (ctx.settings.width, ctx.settings.height);
     assert_eq!(
-        row_spec(RowId::Aspect, &ctx, &[], &Default::default())
-            .value
-            .as_deref(),
+        row_spec(RowId::Aspect, &ctx, &[]).value.as_deref(),
         Some("16:9"),
         "Native lists 16:9"
     );
@@ -852,11 +822,7 @@ fn a_phone_leads_the_aspect_row_with_its_own_shapes() {
         device: &device,
         ..Ctx::test(&mut settings, &library)
     };
-    let aspect = |ctx: &Ctx| {
-        row_spec(RowId::Aspect, ctx, &[], &Default::default())
-            .value
-            .unwrap_or_default()
-    };
+    let aspect = |ctx: &Ctx| row_spec(RowId::Aspect, ctx, &[]).value.unwrap_or_default();
     assert_eq!(aspect(&ctx), "Screen", "Native lists the screen");
     set_extra_bool(ctx.settings, device_keys::SAFE_AREA_MODE, true);
     assert_eq!(aspect(&ctx), "Safe area");
@@ -901,7 +867,7 @@ fn echo_cancellation_follows_the_microphone() {
     assert!(settings.echo_cancel, "it ships on");
     let library = crate::library::LibraryShared::default();
     let mut ctx = Ctx::test(&mut settings, &library);
-    assert!(!row_spec(RowId::EchoCancel, &ctx, &[], &Default::default()).enabled);
+    assert!(!row_spec(RowId::EchoCancel, &ctx, &[]).enabled);
     assert!(
         !adjust(RowId::EchoCancel, -1, false, &mut ctx),
         "mic off = thud"
@@ -910,7 +876,7 @@ fn echo_cancellation_follows_the_microphone() {
     assert!(ctx.settings.echo_cancel, "and nothing was written");
 
     ctx.settings.mic_enabled = true;
-    assert!(row_spec(RowId::EchoCancel, &ctx, &[], &Default::default()).enabled);
+    assert!(row_spec(RowId::EchoCancel, &ctx, &[]).enabled);
     assert!(adjust(RowId::EchoCancel, -1, false, &mut ctx));
     assert!(!ctx.settings.echo_cancel);
     assert!(adjust(RowId::EchoCancel, 1, true, &mut ctx));
@@ -967,19 +933,12 @@ fn pyrowave_reads_unsupported_where_the_gpu_cannot_decode_it() {
         device: &device,
         ..Ctx::test(&mut settings, &library)
     };
-    let value = row_spec(RowId::Codec, &ctx, &[], &Default::default())
-        .value
-        .unwrap();
+    let value = row_spec(RowId::Codec, &ctx, &[]).value.unwrap();
     assert_eq!(value, pf_l10n::client::player_codec_pyrowave_unsupported());
     assert!(detail(RowId::Codec, &ctx).contains("can't decode PyroWave"));
 
     ctx.settings.codec = "hevc".into();
-    assert_eq!(
-        row_spec(RowId::Codec, &ctx, &[], &Default::default())
-            .value
-            .unwrap(),
-        "HEVC"
-    );
+    assert_eq!(row_spec(RowId::Codec, &ctx, &[]).value.unwrap(), "HEVC");
     assert!(!detail(RowId::Codec, &ctx).contains("PyroWave"));
 
     ctx.settings.codec = "pyrowave".into();
@@ -992,9 +951,7 @@ fn pyrowave_reads_unsupported_where_the_gpu_cannot_decode_it() {
         ..ctx
     };
     assert_eq!(
-        row_spec(RowId::Codec, &ctx, &[], &Default::default())
-            .value
-            .unwrap(),
+        row_spec(RowId::Codec, &ctx, &[]).value.unwrap(),
         "PyroWave (wired LAN)"
     );
 }
@@ -1016,20 +973,13 @@ fn av1_reads_unsupported_without_a_hardware_decoder() {
         device: &device,
         ..Ctx::test(&mut settings, &library)
     };
-    let value = row_spec(RowId::Codec, &ctx, &[], &Default::default())
-        .value
-        .unwrap();
+    let value = row_spec(RowId::Codec, &ctx, &[]).value.unwrap();
     assert_eq!(value, pf_l10n::client::player_codec_av1_unsupported());
     assert!(detail(RowId::Codec, &ctx).contains("no hardware AV1 decoder"));
 
     // The other codecs keep the plain row and the plain line.
     ctx.settings.codec = "hevc".into();
-    assert_eq!(
-        row_spec(RowId::Codec, &ctx, &[], &Default::default())
-            .value
-            .unwrap(),
-        "HEVC"
-    );
+    assert_eq!(row_spec(RowId::Codec, &ctx, &[]).value.unwrap(), "HEVC");
     assert!(!detail(RowId::Codec, &ctx).contains("AV1"));
 
     ctx.settings.codec = "av1".into();
@@ -1038,12 +988,7 @@ fn av1_reads_unsupported_without_a_hardware_decoder() {
         device: &decodes,
         ..ctx
     };
-    assert_eq!(
-        row_spec(RowId::Codec, &ctx, &[], &Default::default())
-            .value
-            .unwrap(),
-        "AV1"
-    );
+    assert_eq!(row_spec(RowId::Codec, &ctx, &[]).value.unwrap(), "AV1");
 }
 
 /// Under PyroWave the quality stands in for Bitrate's rate, priced at the stream's mode, and
@@ -1063,14 +1008,14 @@ fn pyrowave_quality_takes_the_bitrate_rows_place() {
     let library = crate::library::LibraryShared::default();
     let mut ctx = Ctx::test(&mut settings, &library);
     assert!(row_applies(RowId::Bitrate, &ctx));
-    let spec = row_spec(RowId::Bitrate, &ctx, &[], &Default::default());
+    let spec = row_spec(RowId::Bitrate, &ctx, &[]);
     assert_eq!(spec.value.as_deref(), Some("Fixed"));
     assert!(row_applies(RowId::PyroWaveQuality, &ctx));
     assert!(
         changed(&[RowId::PyroWaveQuality], &ctx).is_empty(),
         "a size of its own is no changed quality"
     );
-    let spec = row_spec(RowId::PyroWaveQuality, &ctx, &[], &Default::default());
+    let spec = row_spec(RowId::PyroWaveQuality, &ctx, &[]);
     assert_eq!(
         spec.value.as_deref(),
         Some("1920\u{d7}1080 at 60 Hz: 199 Mbit/s")
@@ -1098,7 +1043,7 @@ fn pyrowave_quality_takes_the_bitrate_rows_place() {
     ctx.settings.codec = "pyrowave".into();
     assert!(adjust(RowId::Bitrate, -1, false, &mut ctx));
     assert_eq!(ctx.settings.bitrate_kbps, 0);
-    let spec = row_spec(RowId::Bitrate, &ctx, &[], &Default::default());
+    let spec = row_spec(RowId::Bitrate, &ctx, &[]);
     assert_eq!(spec.value.as_deref(), Some("Automatic"));
     assert!(
         !adjust(RowId::Bitrate, -1, false, &mut ctx),
@@ -1312,9 +1257,7 @@ fn a_typed_scale_is_stored_and_clamped() {
     assert!(!s.editing(), "Return closes it");
     assert_eq!(ctx.settings.render_scale, 1.1);
     assert_eq!(
-        row_spec(RowId::RenderScale, &ctx, &[], &Default::default())
-            .value
-            .as_deref(),
+        row_spec(RowId::RenderScale, &ctx, &[]).value.as_deref(),
         Some("1.1× (supersample)"),
         "and the row reads it back"
     );
@@ -1425,7 +1368,7 @@ fn a_typed_size_is_stored_through_the_shared_rule() {
         "even, and within H.264's 4096 a side"
     );
     assert!(!ctx.settings.match_window);
-    let spec = row_spec(RowId::Resolution, &ctx, &[], &Default::default());
+    let spec = row_spec(RowId::Resolution, &ctx, &[]);
     assert_eq!(spec.value.as_deref(), Some("Custom (4096 × 1600)"));
 
     assert!(
@@ -1438,6 +1381,42 @@ fn a_typed_size_is_stored_through_the_shared_rule() {
         (5120, 2880),
         "the largest listed size, not Native"
     );
+}
+
+/// The Custom size row sits under Resolution on every platform. Confirm on it, a remote's OK,
+/// types a width and a height, and the row then reads the stored size.
+#[test]
+fn confirm_on_custom_size_types_a_size() {
+    let mut settings = Settings::default();
+    let library = crate::library::LibraryShared::default();
+    let store = crate::store::SnapshotStore::new(settings.clone(), Vec::new());
+    let mut ctx = Ctx {
+        store: &store,
+        ..Ctx::test(&mut settings, &library)
+    };
+    let mut s = SettingsScreen::with_presets(Vec::new());
+    s.tab = tab_of(RowId::CustomSize);
+    let mut fx = Outbox::default();
+    let ids = s.row_ids(&ctx);
+    let at = |id| ids.iter().position(|r| *r == id).expect("the row");
+    assert_eq!(at(RowId::CustomSize), at(RowId::Resolution) + 1);
+    for p in crate::platform::Platform::ALL {
+        assert!(row_on(RowId::CustomSize, p), "{p:?}");
+    }
+    let spec = row_spec(RowId::CustomSize, &ctx, &[]);
+    assert_eq!((spec.label.as_str(), spec.value), ("Custom size", None));
+
+    s.list.cursor = at(RowId::CustomSize);
+    s.menu(MenuEvent::Confirm, &mut ctx, &mut fx);
+    assert_eq!(s.edit_field().expect("open").label, "Width in pixels");
+    s.text_input("800");
+    assert!(s.edit_key(crate::input::Key::Return, &mut ctx));
+    s.text_input("602");
+    assert!(s.edit_key(crate::input::Key::Return, &mut ctx));
+    assert!(!s.editing());
+    assert_eq!((ctx.settings.width, ctx.settings.height), (800, 602));
+    let spec = row_spec(RowId::CustomSize, &ctx, &[]);
+    assert_eq!(spec.value.as_deref(), Some("800 × 602"));
 }
 
 /// Advanced rows stay out of a tab until Show advanced; the codec is not one. A changed one
@@ -1502,14 +1481,14 @@ fn moved_rows_read_the_pseudo_language() {
     s.tab = tab_of(RowId::Chroma444);
     let pseudo = |t: &str| t.starts_with('[') && t.ends_with(']');
     pf_l10n::with_language("en-XA", || {
-        let size = row_spec(RowId::StatsSize, &ctx, &[], &Default::default()).label;
+        let size = row_spec(RowId::StatsSize, &ctx, &[]).label;
         assert!(pseudo(&size), "{size}");
         let hint = detail(RowId::StatsSize, &ctx);
         assert!(pseudo(&hint), "{hint}");
         let ids = s.row_ids(&ctx);
         let changed = s.spec(RowId::AdvancedChanged, &ids, &ctx).label;
         assert!(pseudo(&changed) && changed.contains('1'), "{changed}");
-        let stats = row_spec(RowId::Stats, &ctx, &[], &Default::default()).label;
+        let stats = row_spec(RowId::Stats, &ctx, &[]).label;
         assert!(pseudo(&stats), "{stats}");
         assert!(pseudo(Section::General.name()));
         let explained = detail(RowId::AdvancedChanged, &ctx);
@@ -1518,7 +1497,7 @@ fn moved_rows_read_the_pseudo_language() {
             "{explained}"
         );
         // A product name stays a literal.
-        let vsync = row_spec(RowId::Vsync, &ctx, &[], &Default::default()).label;
+        let vsync = row_spec(RowId::Vsync, &ctx, &[]).label;
         assert_eq!(vsync, "V-Sync");
     });
 }
@@ -1611,8 +1590,8 @@ fn preset_rows_navigate_instead_of_editing() {
         ..Ctx::test(&mut settings, &library)
     };
     let mut s = SettingsScreen::with_presets(vec![
-        ("p1".into(), "Work".into()),
-        ("p2".into(), "Game".into()),
+        crate::store::PresetEntry::named("p1", "Work"),
+        crate::store::PresetEntry::named("p2", "Game"),
     ]);
     s.tab = PRESETS_TAB;
     let ids = s.row_ids(&ctx);
@@ -1621,11 +1600,11 @@ fn preset_rows_navigate_instead_of_editing() {
         vec![RowId::Preset(0), RowId::Preset(1), RowId::NewPreset]
     );
 
-    let spec = row_spec(RowId::Preset(0), &ctx, &s.presets, &s.overrides);
+    let spec = row_spec(RowId::Preset(0), &ctx, &s.presets);
     assert_eq!(spec.header, None, "the tab pill names the section");
     assert_eq!(spec.label, "Work");
     assert_eq!(spec.value.as_deref(), Some("Pinned to 1 host"));
-    let spec = row_spec(RowId::Preset(1), &ctx, &s.presets, &s.overrides);
+    let spec = row_spec(RowId::Preset(1), &ctx, &s.presets);
     assert_eq!(spec.value.as_deref(), Some("Not pinned"));
 
     s.list.cursor = 0;
@@ -1657,7 +1636,7 @@ fn empty_catalog_offers_a_new_preset() {
     s.tab = PRESETS_TAB;
     let ids = s.row_ids(&ctx);
     assert_eq!(ids, vec![RowId::NewPreset]);
-    let spec = row_spec(RowId::NewPreset, &ctx, &s.presets, &s.overrides);
+    let spec = row_spec(RowId::NewPreset, &ctx, &s.presets);
     assert!(spec.enabled);
 
     s.list.cursor = ids.len() - 1;
@@ -1672,7 +1651,7 @@ fn the_quick_actions_row_opens_the_editor_and_steps_nothing() {
     let mut settings = Settings::default();
     let library = crate::library::LibraryShared::default();
     let mut ctx = Ctx::test(&mut settings, &library);
-    let row = row_spec(RowId::QuickActions, &ctx, &[], &Default::default());
+    let row = row_spec(RowId::QuickActions, &ctx, &[]);
     assert!(row.value.is_none(), "an action row");
     assert_eq!(row.label, "Quick actions");
     assert!(!adjust(RowId::QuickActions, 1, false, &mut ctx));
@@ -1685,6 +1664,8 @@ fn the_quick_actions_row_opens_the_editor_and_steps_nothing() {
         .any(|(tab, rows)| *tab == Section::Input && rows.contains(&RowId::QuickActions)));
 }
 
+/// Where the catalogue leaves a row's platforms to the console: a row it does not hold, or one an
+/// exception list excuses there. `rows_match_the_settings_catalog` pins every other row's.
 #[test]
 fn platform_row_split_hides_only_the_other_platforms_concepts() {
     use crate::platform::Platform;
@@ -1692,63 +1673,29 @@ fn platform_row_split_hides_only_the_other_platforms_concepts() {
         .iter()
         .flat_map(|(_, rows)| rows.iter().copied())
         .collect();
-    let off_desktop: Vec<RowId> = all
-        .iter()
-        .copied()
-        .filter(|id| !row_on(*id, Platform::Desktop))
-        .collect();
+    let off = |p: Platform| -> Vec<RowId> {
+        let excused = |key| {
+            OFFERED_NEVER_SHOWN.contains(&key) || NATIVE_ONLY.contains(&(key, platform_id(p)))
+        };
+        (all.iter().copied())
+            .filter(|id| catalog_key(*id).is_none_or(excused) && !row_on(*id, p))
+            .collect()
+    };
     assert_eq!(
-        off_desktop,
-        vec![
+        off(Platform::Desktop),
+        [
             RowId::FullscreenMode,
-            RowId::BackgroundKeepAlive,
-            RowId::BackgroundTimeout,
             RowId::GamepadUi,
             RowId::GamepadUiMode,
-            RowId::ReduceUiResolution,
-            RowId::Screen,
-            RowId::SecondScreen,
-            RowId::LowLatency,
-            RowId::GamePicture,
-            RowId::SpatialAudio,
-            RowId::AudioRoute,
-            RowId::CursorGestures,
             RowId::Controllers,
-            RowId::PhoneRumble,
-            RowId::PhoneGyro,
-            RowId::Sc2Passthrough,
-            RowId::DsCapture,
         ]
     );
-    let off_android: Vec<RowId> = all
-        .iter()
-        .copied()
-        .filter(|id| !row_on(*id, Platform::Android))
-        .collect();
     assert_eq!(
-        off_android,
-        vec![
+        off(Platform::Android),
+        [
             RowId::FullscreenMode,
-            RowId::Fullscreen,
             // The host app owns the store, and its own Settings resets it.
             RowId::ResetSettings,
-            RowId::Screens,
-            RowId::Screen,
-            RowId::Chroma444,
-            // TenBitSdr is NOT here: MediaCodec decodes Main10 from the SPS and the depth
-            // asks nothing of the panel, so Android obeys it.
-            RowId::Vsync,
-            RowId::AllowVrr,
-            RowId::Decoder,
-            RowId::GamePicture,
-            RowId::SpatialAudio,
-            RowId::AudioRoute,
-            RowId::InhibitShortcuts,
-            RowId::CursorGestures,
-            // Every controller already gets its own wire slot, so player 1 is not a choice.
-            RowId::Pad,
-            // A present Steam Controller 2 is captured; only Apple asks first.
-            RowId::Sc2Passthrough,
         ]
     );
     // Every row reaches at least one platform: a row listed in a tab and offered nowhere
@@ -1915,9 +1862,7 @@ fn spatial_rows_are_the_headsets_alone() {
     );
     assert!(row_applies(RowId::Screen, ctx));
     assert_eq!(
-        row_spec(RowId::Screen, ctx, &[], &Default::default())
-            .value
-            .as_deref(),
+        row_spec(RowId::Screen, ctx, &[]).value.as_deref(),
         Some("Flat")
     );
     assert!(adjust(RowId::Screen, 1, true, ctx));
@@ -2066,7 +2011,7 @@ fn every_row_has_exactly_one_tab() {
             seen.push(*id);
         }
     }
-    assert_eq!(seen.len(), 74, "{seen:?}");
+    assert_eq!(seen.len(), 75, "{seen:?}");
     assert!(
         !seen.contains(&RowId::AdvancedChanged),
         "built per tab, never listed"
@@ -2219,7 +2164,7 @@ fn audio_format_ships_off_and_steps_at_every_channel_count() {
     let limit = pf_l10n::client::player_audio_format_surround8_limit_hint();
     ctx.settings.audio_format = AUDIO_FORMAT_LOSSLESS_96.into();
     ctx.settings.audio_channels = 8;
-    assert!(row_spec(RowId::AudioFormat, &ctx, &[], &Default::default()).enabled);
+    assert!(row_spec(RowId::AudioFormat, &ctx, &[]).enabled);
     assert!(!detail(RowId::AudioFormat, &ctx).contains(limit));
     assert!(adjust(RowId::AudioFormat, 1, false, &mut ctx));
     assert_eq!(ctx.settings.audio_format, AUDIO_FORMAT_LOSSLESS_1764);
@@ -2228,13 +2173,10 @@ fn audio_format_ships_off_and_steps_at_every_channel_count() {
     assert!(!detail(RowId::AudioFormat, &ctx).contains(limit));
 
     ctx.settings.audio_format = AUDIO_FORMAT_OPUS.into();
-    let opus = row_spec(RowId::AudioFormat, &ctx, &[], &Default::default()).value;
+    let opus = row_spec(RowId::AudioFormat, &ctx, &[]).value;
     assert!(opus.is_some());
     ctx.settings.audio_format = "lossless192".into();
-    assert_eq!(
-        row_spec(RowId::AudioFormat, &ctx, &[], &Default::default()).value,
-        opus
-    );
+    assert_eq!(row_spec(RowId::AudioFormat, &ctx, &[]).value, opus);
 }
 
 #[test]
@@ -2244,9 +2186,7 @@ fn palette_row_names_the_pick_and_opens_the_cards() {
     let mut ctx = Ctx::test(&mut settings, &library);
     assert_eq!(ctx.settings.ui_palette, "violet", "the brand default ships");
     assert_eq!(
-        row_spec(RowId::Palette, &ctx, &[], &Default::default())
-            .value
-            .as_deref(),
+        row_spec(RowId::Palette, &ctx, &[]).value.as_deref(),
         Some("Violet")
     );
     assert!(
@@ -2256,9 +2196,7 @@ fn palette_row_names_the_pick_and_opens_the_cards() {
     assert_eq!(ctx.settings.ui_palette, "violet");
     ctx.settings.ui_palette = "chartreuse".into();
     assert_eq!(
-        row_spec(RowId::Palette, &ctx, &[], &Default::default())
-            .value
-            .as_deref(),
+        row_spec(RowId::Palette, &ctx, &[]).value.as_deref(),
         Some("Violet"),
         "an unknown palette reads as the default it actually draws"
     );
@@ -2330,11 +2268,7 @@ fn the_start_in_row_cycles_and_names_the_host() {
         store: store.as_ref(),
         ..Ctx::test(&mut settings, &library)
     };
-    let value = |ctx: &Ctx| {
-        row_spec(RowId::StartIn, ctx, &[], &Default::default())
-            .value
-            .unwrap()
-    };
+    let value = |ctx: &Ctx| row_spec(RowId::StartIn, ctx, &[]).value.unwrap();
 
     // The fresh default is the list by choice, so the row reads plainly, not as a fallback.
     assert_eq!(value(&ctx), "Host list");
@@ -2480,13 +2414,33 @@ fn every_extra_row_steps_the_value_it_shows() {
         };
         let library = crate::library::LibraryShared::default();
         let mut ctx = Ctx::test(&mut settings, &library);
-        let shown = |ctx: &Ctx| row_spec(id, ctx, &[], &Default::default()).value;
+        let shown = |ctx: &Ctx| row_spec(id, ctx, &[]).value;
         let before = shown(&ctx);
         assert!(adjust(id, 1, true, &mut ctx), "{id:?} steps");
         assert_ne!(shown(&ctx), before, "{id:?} shows what it stepped to");
         if let Some(Extra::Bool(key, _) | Extra::Choice(key, _, _)) = id.extra() {
             assert!(ctx.settings.extra.contains_key(key), "{id:?} writes {key}");
         }
+    }
+}
+
+/// A row that keeps its own value steps in its own arm of `adjust`: one missing it panics here.
+#[test]
+fn every_own_row_has_its_step() {
+    let ids = (TABS.iter().flat_map(|(_, rows)| rows.iter().copied()))
+        .chain([RowId::HostScreen])
+        .filter(|id| matches!(id.facts().store, Store::Own));
+    for id in ids {
+        // The switches that dim a row are on, so every row reaches its arm.
+        let mut settings = Settings {
+            mic_enabled: true,
+            gamepad_forwarding: true,
+            ..Settings::default()
+        };
+        let library = crate::library::LibraryShared::default();
+        let mut ctx = Ctx::test(&mut settings, &library);
+        adjust(id, 1, true, &mut ctx);
+        adjust(id, -1, false, &mut ctx);
     }
 }
 
@@ -2563,11 +2517,7 @@ fn hdr_asks_once_on_a_display_without_headroom() {
         store: &store,
         ..Ctx::test(&mut settings, &library)
     };
-    let value = |ctx: &Ctx| {
-        row_spec(RowId::Hdr, ctx, &[], &Default::default())
-            .value
-            .unwrap()
-    };
+    let value = |ctx: &Ctx| row_spec(RowId::Hdr, ctx, &[]).value.unwrap();
     assert!(ctx.settings.hdr_enabled, "the stored default is on");
     assert_eq!(value(&ctx), "Off");
     assert!(detail(RowId::Hdr, &ctx).contains("darker than SDR"));
@@ -2641,3 +2591,5 @@ fn a_presets_hdr_yes_leaves_the_device_off() {
         [crate::model::ConsoleCmd::SavePreset { .. }]
     ));
 }
+
+mod platforms;

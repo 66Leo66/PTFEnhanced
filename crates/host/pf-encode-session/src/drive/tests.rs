@@ -22,7 +22,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::core::PCWSTR;
 
-use super::{Drive, FrameSource, MAX_SUBMIT_FAILURES, Rates, Slot};
+use super::{Drive, FrameSource, MAX_SUBMIT_FAILURES, REPUBLISH_EVERY, Rates, Slot};
 use crate::section::{AuSection, Ctl, EncodeSession, SectionView};
 use crate::{Fail, lock};
 
@@ -136,6 +136,8 @@ enum Step {
     Frame,
     /// Queued for the loop to drain before the next frame.
     Ctl(Ctl),
+    /// A header cell stored, then an op queued, both before the same drain.
+    CellThen(usize, u64, Ctl),
 }
 
 #[derive(Default)]
@@ -156,6 +158,8 @@ struct ScriptedPool<'a> {
     stop: Event,
     /// The host frees each slot it has read; `false` leaves them published.
     frees: bool,
+    /// A stash to re-encode for a recovery ask.
+    stash: bool,
     state: Mutex<PoolState>,
 }
 
@@ -175,6 +179,12 @@ impl FrameSource for ScriptedPool<'_> {
                 signal(self.wake);
                 (None, 0)
             }
+            Some(Step::CellThen(off, cell, op)) => {
+                self.mem.words64[off / 8].store(cell, Ordering::Relaxed);
+                self.session.push_ctl(op);
+                signal(self.wake);
+                (None, 0)
+            }
             None => {
                 if st.owed == 0 {
                     signal(self.stop);
@@ -185,7 +195,7 @@ impl FrameSource for ScriptedPool<'_> {
     }
 
     fn republish(&self) -> Option<Slot> {
-        None
+        self.stash.then_some((0, 0, 0))
     }
 
     fn cursor_pending(&self) -> bool {
@@ -273,6 +283,7 @@ fn drive(
         wake: event(false),
         stop: event(true),
         frees,
+        stash: false,
         state: Mutex::new(PoolState {
             script: script.into(),
             ..PoolState::default()
@@ -336,6 +347,44 @@ fn a_loss_during_a_wave_is_published_as_a_queued_wave() {
     );
 }
 
+/// A floor the host stores in the header cell reaches the encoder with no ctl queued: the
+/// frames after the IDR reference the confirmed one. The session stamps that it reads the
+/// cells before any thread runs.
+#[test]
+fn a_floor_in_the_header_cell_reaches_the_encoder() {
+    let mem = Mem::new();
+    let session = session(&mem, 100);
+    assert_eq!(mem.word(offset_of!(AuHeader, reads_ack_cells)), 1);
+    let floor = au::ack_cell(Some((100, 0)));
+    mem.words64[offset_of!(AuHeader, reference_floor) / 8].store(floor, Ordering::Relaxed);
+    let (aus, _) = run(&mem, &session, FakeEncoder::new(WAVE), frames(3), true);
+    let acked = WHOLE | au::AU_RECOVERY_ANCHOR;
+    assert_eq!(aus, [(100, KEY), (101, acked), (102, acked)]);
+}
+
+/// An RFI picks its anchor against the floor stored before it, as the ctl path ordered them.
+/// This floor confirms none of the frames before the loss, so no anchor is left and a wave
+/// starts. Read after the RFI, the same floor would leave 102 as the anchor.
+#[test]
+fn an_rfi_sees_the_floor_stored_before_it() {
+    let mem = Mem::new();
+    let session = session(&mem, 100);
+    let mut script = frames(4);
+    script.push(Step::CellThen(
+        offset_of!(AuHeader, reference_floor),
+        au::ack_cell(Some((110, 0))),
+        Ctl::InvalidateRefFrames(103, 103),
+    ));
+    script.extend(frames(1));
+    let (aus, _) = run(&mem, &session, FakeEncoder::new(WAVE), script, true);
+    assert_eq!(aus.len(), 5);
+    assert_eq!(
+        aus[4],
+        (104, POINT),
+        "a wave, not an anchor the floor rules out"
+    );
+}
+
 /// A detached thread back from its wedge owns nothing: it leaves at the loop top, and the op
 /// queued meanwhile stays for the thread that replaced it.
 #[test]
@@ -362,6 +411,17 @@ fn a_detached_thread_drains_no_mailbox() {
 
 /// The host's reset: the thread stops, the session rebases, a fresh encoder starts. The old
 /// slots are freed and the next stream opens with an IDR on the new base.
+#[test]
+fn a_reset_reopens_at_the_rate_last_applied() {
+    let mem = Mem::new();
+    let mut s = session(&mem, 0);
+    s.request.bitrate_kbps = 16_000;
+    assert_eq!(s.open_request().bitrate_kbps, 16_000, "nothing applied yet");
+    s.section
+        .store_u32(offset_of!(AuHeader, applied_bitrate_kbps), 93_262);
+    assert_eq!(s.open_request().bitrate_kbps, 93_262);
+}
+
 #[test]
 fn a_reset_frees_the_slots_and_restamps_from_the_new_base() {
     let mem = Mem::new();
@@ -445,4 +505,41 @@ fn a_stream_takes_its_fraction_from_the_panel() {
             "{fps} {panel_mhz}"
         );
     }
+}
+
+/// A recovery ask re-encodes the stash at once. One more inside the window waits, stays owed,
+/// and the timer wakes the loop when the window ends.
+#[test]
+fn a_recovery_storm_republishes_once_a_window() {
+    let mem = Mem::new();
+    let session = session(&mem, 100);
+    let pool = ScriptedPool {
+        session: &session,
+        mem: mem.clone(),
+        wake: event(false),
+        stop: event(true),
+        frees: true,
+        stash: true,
+        state: Mutex::new(PoolState::default()),
+    };
+    let live = AtomicBool::new(true);
+    let rates = Rates::off_panel(1000, 1_000_000);
+    let enc = Box::new(FakeEncoder::new(WAVE));
+    let mut drive = Drive::new(enc, &pool, &session, raw(pool.stop), &live, rates, 0, None);
+    drive.want_republish = true;
+    assert!(
+        drive.take_next().is_some(),
+        "the first ask re-encodes the stash"
+    );
+    drive.want_republish = true;
+    assert!(drive.take_next().is_none(), "the second waits");
+    assert!(drive.want_republish, "and stays owed");
+    let due = drive.timer_due();
+    assert!(
+        due.is_some_and(|d| !d.is_zero() && d <= REPUBLISH_EVERY),
+        "{due:?}"
+    );
+    drop(drive);
+    close(pool.wake);
+    close(pool.stop);
 }

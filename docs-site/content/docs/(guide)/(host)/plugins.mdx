@@ -16,7 +16,7 @@ covers and details for all of them ([Art & Metadata](/docs/game-library#filling-
 | **Hydra Launcher** | Linux, Windows | The games in your Hydra library that are installed or downloading, started through Hydra. |
 | **Desktop entries** | Linux | Every Game-category menu entry, Flatpak included, that no other plugin lists. |
 | **Bottles** | Linux | The programs in each Bottle, launched through `bottles-cli`. |
-| **Epic Games Store** | Windows | Installed Epic titles. |
+| **Epic Games Store** | Linux, macOS, Windows | Installed Epic titles, from the classic Epic Games Launcher or the new one, and a tile that opens the launcher on Linux and Windows. |
 | **GOG** | Windows | Installed GOG games, launched directly without Galaxy. |
 | **Playnite** | Windows | Your whole [Playnite](https://playnite.link) library, launched through Playnite ([setup](/docs/plugin-setup#playnite)). |
 | **Ubisoft Connect** | Windows | Installed Ubisoft titles, launched through Ubisoft Connect. |
@@ -119,10 +119,12 @@ it declared plus the ones you allowed. It can change only its own library entrie
 sandbox needs `bubblewrap`, which the packages install, and unprivileged user namespaces. A plugin
 that uses the network also needs `passt`, which the packages install too; it reaches the internet
 and your LAN, and of this computer's own `localhost` only the ports you allowed. On **macOS** the
-sandbox is part of the system, and a plugin that uses the network reaches the same, plus servers on
-this computer that listen on its network address. On **Windows** it is an AppContainer under the `NT AUTHORITY\LocalService` account, which can read
-Program Files but not user profiles or other drives. Still, a plugin is code on your host: install
-only plugins you trust.
+sandbox is part of the system, but it doesn't keep a plugin away from programs on your Mac that
+listen on `localhost` or on the Mac's own network address. Any plugin can reach them, whether or
+not it uses the network. On **Windows** it is an AppContainer under the
+`NT AUTHORITY\LocalService` account, which can read Program Files but not user profiles or other
+drives. Still, a plugin is code on your host: install only plugins you trust, and on a Mac don't
+count on a service that listens only on `localhost` to keep a plugin out.
 
 Scripts you put in `~/.config/punktfunk/scripts/` are your own code; they run in the runner itself,
 not in a plugin sandbox.
@@ -150,17 +152,38 @@ On Windows, allowing a whole folder updates every file in it, which can take min
 game folder. The console and the CLI show how long it has been running. Plugins that ask for
 less, like Steam, land at once.
 
+### A folder on a network share (Windows)
+
+A drive you mapped to a share, such as `Z:`, exists only inside your own Windows sign-in. The host
+and the plugins run as other accounts, and neither has that drive. So the host opens a network
+folder as the person signed in on the host, with that person's access to the share, and a plugin
+reads and writes the folder through the host.
+
+Name the folder either way: `Z:\roms` or `\\server\share\roms`. The request in the console shows
+the share behind a drive letter. Allowing it checks the folder, so someone has to be signed in on
+the host and the share has to answer. The grant keeps that share: mapping the letter somewhere
+else later changes nothing.
+
+- While nobody is signed in on the host, the folder can't be read. A plugin built for network
+  folders keeps listing what it found there last.
+- A whole share (`\\server\share`), an administrative share (`C$`) and a share on the host
+  itself are refused. Name a folder inside the share.
+- If the share leads the folder somewhere else, such as another server, allowing it grants
+  nothing yet: the request comes back naming where it leads, for another yes.
+- A game starts as the person signed in, so it opens the folder the way you do.
+
 ## Let a plugin reach a server on this computer
 
 On Linux and macOS a plugin that uses the network reaches other machines, but not this computer's
 own `localhost`. On Linux this computer's address on your network doesn't lead back to it from
-inside a plugin either. A plugin that needs a server you run beside the host, such as RomM in Docker, asks for
+inside a plugin either. Its other addresses do, such as a Docker bridge's or a VPN's: a server that
+listens on every address answers a plugin there. A plugin that needs a server you run beside the host, such as RomM in Docker, asks for
 that server's port. The console shows the request with the port number and, on Linux, the
 program that listens there now. Choose **Allow** or **Don't allow**; allowing restarts the plugin, which then
 reaches the server at `127.0.0.1:<port>`.
 
 A plugin that doesn't ask yet can be given the port by hand: under **Plugins** → **Installed**,
-type the port into **Allow a port on this computer** on the plugin's row and choose **Allow**, or
+type the port into **Allow a port on the host computer** on the plugin's row and choose **Allow**, or
 run `punktfunk-host plugins grant <plugin> 127.0.0.1:<port>`. Then point the plugin at
 `http://127.0.0.1:<port>`.
 
@@ -225,7 +248,9 @@ console warns while it is set.
 ### A plugin can't read one of its folders
 
 Open **Library** → **Sources** and allow the folder there. The host refuses missing drives and
-protected paths outright; its log names each one (`plugin folder request refused`).
+protected paths outright; its log names each one (`plugin folder request refused`). A mapped
+drive on Windows is a [network folder](#a-folder-on-a-network-share-windows), not a missing
+drive: it can be asked for once someone is signed in on the host.
 
 ### Plugin interfaces are unavailable
 

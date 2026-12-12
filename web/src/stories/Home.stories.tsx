@@ -22,7 +22,6 @@ import { Routed } from "./lib/routed";
 const noop = () => {};
 const actions = {
 	onStop: noop,
-	onIdr: noop,
 	onMute: noop,
 	onAccess: noop,
 	onPlayer: noop,
@@ -66,7 +65,25 @@ const meta = {
 		status: loaded(statusActive),
 		live: true,
 		now: boxRows(statusActive),
-		sessions: <RecentSessionsCard sessions={[lastSession]} />,
+		sessions: (
+			<RecentSessionsCard
+				sessions={[lastSession]}
+				recordings={[
+					{
+						id: "2026-11-26T10-00-00Z_2560x1600",
+						client: lastSession.client,
+						started_unix_ms: lastSession.started_unix * 1000 + 800,
+						duration_ms: lastSession.duration_s * 1000,
+						kind: "native",
+						width: 2560,
+						height: 1600,
+						fps: 120,
+						codec: "av1",
+						sample_count: 2_500,
+					},
+				]}
+			/>
+		),
 	},
 } satisfies Meta<typeof HomeView>;
 
@@ -89,7 +106,7 @@ export const SessionsWithProfiles: Story = {
 						profile={leon}
 						occupant={leon.seat?.occupant}
 						facts="Own desktop"
-						action={{ label: "End session", onClick: noop, busy: false }}
+						action={{ label: "End stream", onClick: noop, busy: false }}
 					/>
 				)}
 				{mia && (
@@ -134,7 +151,7 @@ const PROBLEMS: HostCheck[] = [
 		id: "uinput_access",
 		status: "ok",
 		severity: "info",
-		summary: "The input device nodes are reachable.",
+		summary: "The host can create virtual controllers.",
 		impact: "",
 		params: {},
 		source: "startup",

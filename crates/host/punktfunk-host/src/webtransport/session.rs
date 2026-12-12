@@ -14,7 +14,7 @@
 //! thing this file must never grow back into.
 
 use super::{Serving, WebTransportPlane};
-use crate::https::{sha256, spki_p256_point};
+use crate::https::{sha256, DeviceKey, KeyAlgorithm};
 use crate::native::link::{CtlReader, CtlRecv, CtlSend, SessionLink, V2Session};
 use crate::native::{DataPlane, Served};
 use crate::native_pairing::Via;
@@ -22,7 +22,9 @@ use anyhow::{Context, Result};
 use punktfunk_core::quic::v2::hello::ClientHello;
 use punktfunk_core::quic::v2::io as v2io;
 use punktfunk_core::quic::v2::msg::decode;
-use punktfunk_core::quic::{auth_signed_message, AuthChallenge, AuthResponse, PairRequest};
+use punktfunk_core::quic::{
+    auth_signed_message, pair_signed_message, AuthChallenge, AuthResponse, PairRequest,
+};
 use punktfunk_core::reject::RejectReason;
 use rand::Rng;
 use std::sync::Arc;
@@ -189,8 +191,21 @@ async fn admit_session(
                 "this host requires pairing — no device signature",
             )
         })?;
-        let fp = verify(&auth, &nonce, serving)?;
-        let fp_hex = hex::encode(fp);
+        let (key, alg) = verify(&auth, &nonce, serving)?;
+        if serving.plane.pairing.refuses(Some(alg)) {
+            return Err(rejected(RejectReason::IdentityRequired));
+        }
+        // The session is keyed by the record's name, whichever key of the device signed. A key
+        // the device moved away from opens nothing; the browser pairs again.
+        let Some(fp_hex) = serving
+            .plane
+            .pairing
+            .device_hex(&hex::encode(key), Some(alg))
+        else {
+            return Err(rejected(RejectReason::IdentityRequired));
+        };
+        let fp = <[u8; 32] as hex::FromHex>::from_hex(&fp_hex)
+            .context("a paired device's name is not 32 hex bytes")?;
         // `effective`, not `list`: an expired record knocks like an unpaired device, and
         // re-approval is the re-grant.
         let now = crate::clock::unix_secs();
@@ -224,20 +239,24 @@ fn knock_label(first: &ClientHello, fp_hex: &str) -> String {
     crate::native_pairing::sanitize_device_name(name, fp_hex)
 }
 
-/// Does the device hold the key it names, signed over this nonce on this channel? Returns the
-/// fingerprint the session is keyed by.
+/// Does the device hold the key it names, signed over this nonce on this channel? Returns that
+/// key's fingerprint and algorithm. A P-256, P-384 or ML-DSA-87 key ([`DeviceKey`]).
 ///
 /// Checked before the pairing store is asked anything. A fingerprint is a public value anyone
 /// can replay, so an unproven one may neither stream nor knock under a paired device's name.
-fn verify(auth: &AuthResponse, nonce: &[u8; 32], serving: &Serving) -> Result<[u8; 32]> {
+fn verify(
+    auth: &AuthResponse,
+    nonce: &[u8; 32],
+    serving: &Serving,
+) -> Result<([u8; 32], KeyAlgorithm)> {
     let msg = auth_signed_message(&serving.cert_hash, nonce);
-    aws_lc_rs::signature::UnparsedPublicKey::new(
-        &aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1,
-        spki_p256_point(&auth.device_key).context("device key is not a P-256 SPKI")?,
-    )
-    .verify(&msg, &auth.signature)
-    .map_err(|_| anyhow::anyhow!("the device signature does not verify"))?;
-    Ok(sha256(&auth.device_key))
+    let key = DeviceKey::parse(&auth.device_key)
+        .context("device key is not a P-256, P-384 or ML-DSA-87 SPKI")?;
+    anyhow::ensure!(
+        key.verifies(&msg, &auth.signature),
+        "the device signature does not verify"
+    );
+    Ok((sha256(&auth.device_key), key.alg))
 }
 
 /// Pair a browser, then end the connection.
@@ -246,7 +265,8 @@ fn verify(auth: &AuthResponse, nonce: &[u8; 32], serving: &Serving) -> Result<[u
 /// is the SHA-256 of the device key it just sent, the host's is the hash of the certificate this
 /// endpoint presented — which the browser had to pin to connect at all, so a man in the middle
 /// cannot hold it without the host's private key. A relayed attempt, or one from an unfamiliar
-/// public page, is strict. A paired device keeps its page on its record.
+/// public page, is strict. A paired device keeps its page on its record. Only a request the
+/// device key signed pairs an existing record again; an unsigned one is told to update.
 async fn pair(
     conn: &Connection,
     tx: CtlSend,
@@ -255,10 +275,14 @@ async fn pair(
     serving: &Serving,
     via: &Arc<Via>,
 ) -> Result<()> {
-    anyhow::ensure!(
-        spki_p256_point(&req.device_key).is_some(),
-        "a browser must pair with a P-256 device key"
-    );
+    let key = DeviceKey::parse(&req.device_key)
+        .context("a browser must pair with a P-256, P-384 or ML-DSA-87 device key")?;
+    let alg = key.alg;
+    // A key this host admits nowhere is not paired: the PIN would be spent on a record that
+    // opens nothing. The page is an older one.
+    if serving.plane.pairing.refuses(Some(alg)) {
+        return Err(rejected(RejectReason::WireVersionMismatch));
+    }
     // The class picks the clock and tells the peer nothing. The charge comes before arming is
     // consulted, on every outcome: otherwise this plane answers "is pairing armed?" for free, to
     // anyone. A stranger's attempts hold only the strict clock.
@@ -270,6 +294,19 @@ async fn pair(
         ));
     }
     let client_fp = sha256(&req.device_key);
+    // Anyone can name a paired browser's public key, so only a signature over this request
+    // pairs its record again. An unsigned request still pairs a new browser.
+    let signed = pair_signed_message(&serving.cert_hash, &req.spake_a, &req.name);
+    if !req.device_sig.is_empty() && !key.verifies(&signed, &req.device_sig) {
+        return Err(refused(
+            punktfunk_core::reject::PAIR_DENIED_CLOSE_CODE,
+            "the device key's signature over the pairing request does not verify",
+        ));
+    }
+    let pairing = &serving.plane.pairing;
+    if req.device_sig.is_empty() && pairing.paired_as(&hex::encode(client_fp)).is_some() {
+        return Err(rejected(RejectReason::WireVersionMismatch));
+    }
     let pin = match serving
         .plane
         .pairing
@@ -307,16 +344,15 @@ async fn pair(
         crate::native::PairWire::V2 { send: tx, recv: rx },
         req,
         &client_fp,
-        &serving.cert_hash,
+        (&serving.cert_hash, crate::native::Tells::Nothing),
         &serving.plane.pairing,
         &pin,
     )
     .await?;
-    if let Some(origin) = &via.origin {
-        serving
-            .plane
-            .pairing
-            .remember_origin(&hex::encode(client_fp), origin);
+    // The record is named by the browser's first key, and lists the algorithm of this one.
+    let record = pairing.device_hex(&hex::encode(client_fp), Some(alg));
+    if let (Some(record), Some(origin)) = (record, &via.origin) {
+        pairing.remember_origin(&record, origin);
     }
     Ok(())
 }
@@ -371,9 +407,15 @@ mod tests {
         let auth = respond(&key, &s.cert_hash, &nonce);
         assert_eq!(
             verify(&auth, &nonce, &s).unwrap(),
-            sha256(&key.subject_public_key_info()),
+            (sha256(&key.subject_public_key_info()), KeyAlgorithm::P256),
             "the session is keyed by the device fingerprint"
         );
+        for alg in [&rcgen::PKCS_ECDSA_P384_SHA384, &rcgen::PKCS_ML_DSA_87] {
+            let key = KeyPair::generate_for(alg).unwrap();
+            let auth = respond(&key, &s.cert_hash, &nonce);
+            let (fp, _) = verify(&auth, &nonce, &s).unwrap();
+            assert_eq!(fp, sha256(&key.subject_public_key_info()));
+        }
 
         assert!(verify(&auth, &[0x78; 32], &s).is_err(), "replayed nonce");
         let mut elsewhere = serving(store("verify-elsewhere"));
@@ -429,6 +471,7 @@ mod tests {
             audio_bitstreams: 0,
         };
         ClientHello {
+            rollover: None,
             hello,
             client_label: None,
             abr_features: 0,
@@ -445,6 +488,8 @@ mod tests {
             screens: Vec::new(),
             view: None,
             screen_wish: None,
+            display_mm: None,
+            platform: None,
         }
     }
 
@@ -536,7 +581,14 @@ mod tests {
             name: "Safari on Mac".into(),
             spake_a: vec![0; 33],
             device_key: key.subject_public_key_info(),
+            rollover: None,
+            device_sig: Vec::new(),
         };
+        send_pair_request(s, relay, req).await
+    }
+
+    /// [`pair_over_loopback`] for a request the test built.
+    async fn send_pair_request(s: &Serving, relay: Relay, req: PairRequest) -> u32 {
         let (server, dial) = loopback();
         let browser = async {
             let (conn, mut tx, _rx) = dial.await;
@@ -577,6 +629,65 @@ mod tests {
         );
     }
 
+    /// A request naming a paired browser's key pairs that record again only with the key's
+    /// signature over the request. Unsigned, it is told to update; signed by another key or over
+    /// another name, it is denied. An unsigned request for a new key goes on as before. Pairing
+    /// is never armed here, so "not armed" means the request passed the signature check.
+    #[tokio::test]
+    async fn only_a_signed_request_pairs_a_browser_again() {
+        use punktfunk_core::reject::{PAIR_DENIED_CLOSE_CODE, PAIR_NOT_ARMED_CLOSE_CODE};
+        let np = store("repair");
+        let victim = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let name = hex::encode(sha256(&victim.subject_public_key_info()));
+        np.add("Enrico's browser", &name).unwrap();
+        // A fresh serving per attempt: each has its own pairing clock.
+        let attempt = |req| {
+            let s = serving(np.clone());
+            async move { send_pair_request(&s, Relay::Direct, req).await }
+        };
+        let binding = serving(np.clone()).cert_hash;
+        let sign = |key: &KeyPair, name: &str| {
+            key.sign(&pair_signed_message(&binding, &[7; 33], name))
+                .unwrap()
+        };
+        let request = |name: &str, device_sig| PairRequest {
+            name: name.into(),
+            spake_a: vec![7; 33],
+            device_key: victim.subject_public_key_info(),
+            rollover: None,
+            device_sig,
+        };
+
+        let too_old = RejectReason::WireVersionMismatch.close_code();
+        assert_eq!(attempt(request("Squat", Vec::new())).await, too_old);
+        let other = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let forged = request("Squat", sign(&other, "Squat"));
+        assert_eq!(attempt(forged).await, PAIR_DENIED_CLOSE_CODE);
+        let renamed = request("Squat", sign(&victim, "Enrico's browser"));
+        assert_eq!(attempt(renamed).await, PAIR_DENIED_CLOSE_CODE);
+        let signed = request("Enrico's browser", sign(&victim, "Enrico's browser"));
+        assert_eq!(attempt(signed).await, PAIR_NOT_ARMED_CLOSE_CODE);
+        let s = serving(np.clone());
+        assert_eq!(
+            pair_over_loopback(&s, Relay::Direct).await,
+            PAIR_NOT_ARMED_CLOSE_CODE
+        );
+        assert_eq!(np.list()[0].name, "Enrico's browser");
+    }
+
+    /// A host that admits no P-256 key pairs none: the page is told it is too old, before the
+    /// pairing clock is charged.
+    #[tokio::test]
+    async fn a_p256_key_is_not_paired_once_p256_is_refused() {
+        let np = store("refused-pair");
+        np.refuse_p256();
+        let s = serving(np);
+        let too_old = RejectReason::WireVersionMismatch.close_code();
+        for _ in 0..2 {
+            assert_eq!(pair_over_loopback(&s, Relay::Unnamed).await, too_old);
+        }
+    }
+
     /// An admitted browser is its device for the rest of the session, as a native client is its
     /// certificate. Over a real WebTransport connection, because the link is what carries it.
     #[tokio::test]
@@ -592,6 +703,80 @@ mod tests {
         assert!(admitted.link.is_web());
         assert_eq!(admitted.link.peer_fingerprint(), Some(fp));
         assert!(admitted.knock.is_none(), "a paired device streams at once");
+    }
+
+    /// A browser that registered a P-384 key is still its record when that key signs, and the
+    /// signature makes it the record's pin.
+    #[tokio::test]
+    async fn a_browser_on_its_next_key_is_keyed_by_its_record() {
+        let np = store("next-key");
+        let s = serving(np.clone());
+        let old = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let next = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let name = sha256(&old.subject_public_key_info());
+        let next_fp = sha256(&next.subject_public_key_info());
+        np.add("Enrico's browser", &hex::encode(name)).unwrap();
+        assert!(np.hold_pin(&name, &next_fp));
+
+        let first = hello("Safari on Mac", None);
+        let (_browser, _rx, admitted) = admit_over_loopback(&s, &next, &first, Via::DIRECT).await;
+        assert_eq!(admitted.link.peer_fingerprint(), Some(name));
+        assert!(admitted.knock.is_none());
+        let record = &np.list()[0];
+        assert_eq!(record.pin, Some(hex::encode(next_fp)));
+        assert_eq!(record.key_algorithm.as_deref(), Some("p384"));
+    }
+
+    /// Once P-256 is refused (1.0.0), a browser that signs in with a P-256 key is refused with
+    /// the code that says to pair. One on a P-384 key is admitted.
+    #[tokio::test]
+    async fn a_refused_p256_browser_key_is_told_to_pair() {
+        use punktfunk_core::quic::v2::{io, msg};
+        let np = store("refuse-p256");
+        np.refuse_p256();
+        let s = serving(np.clone());
+        let old = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let first = hello("Safari on Mac", None);
+        let (server, dial) = loopback();
+        let browser = async {
+            let (conn, mut tx, mut rx) = dial.await;
+            tx.write_all(&first).await.unwrap();
+            let (ty, body) = rx.read_frame().await.unwrap();
+            let nonce = msg::decode::<AuthChallenge>(ty, &body).unwrap().nonce;
+            io::send(&mut tx, &respond(&old, &s.cert_hash, &nonce))
+                .await
+                .unwrap();
+            conn
+        };
+        let host = async {
+            let conn = server.accept().await.await.unwrap().accept().await.unwrap();
+            let Err(e) = admit_session(&conn, &s, &Arc::new(Via::DIRECT)).await else {
+                panic!("a P-256 key must be refused");
+            };
+            e.downcast_ref::<Refusal>().expect("a typed refusal").code
+        };
+        let code = tokio::join!(browser, host).1;
+        assert_eq!(code, RejectReason::IdentityRequired.close_code());
+
+        let next = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let (_browser, _rx, admitted) = admit_over_loopback(&s, &next, &first, Via::DIRECT).await;
+        assert!(admitted.link.is_web());
+    }
+
+    /// An ML-DSA-87 key and its signature are far larger than ECDSA's, and still fit the one
+    /// frame a browser proves its key in.
+    #[tokio::test]
+    async fn a_browser_on_an_mldsa87_key_is_admitted() {
+        let np = store("mldsa87");
+        let s = serving(np.clone());
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
+        let fp = sha256(&key.subject_public_key_info());
+        np.add("Enrico's browser", &hex::encode(fp)).unwrap();
+
+        let first = hello("Chrome on Linux", None);
+        let (_browser, _rx, admitted) = admit_over_loopback(&s, &key, &first, Via::DIRECT).await;
+        assert_eq!(admitted.link.peer_fingerprint(), Some(fp));
+        assert_eq!(np.list()[0].key_algorithm.as_deref(), Some("mldsa87"));
     }
 
     /// A page is familiar on a private address, under a local name, as a local file, in the
@@ -914,6 +1099,10 @@ mod tests {
         assert_eq!(said.code, why.close_code());
         assert_eq!(said.reason, why.to_string());
         assert_eq!(said.reason_id, "reject_launch_not_permitted");
+        // Refused or not, the device connected: its hello names no platform, its plane does.
+        let record = &np.list()[0];
+        assert_eq!(record.platform.as_deref(), Some("web"));
+        assert!(record.last_seen_unix.is_some());
     }
 
     /// A browser never opens a profile on a person's own Linux account, and the supervisor is
@@ -971,7 +1160,10 @@ mod tests {
         let (ended, said) = tokio::join!(session, read);
         assert!(ended.is_err(), "the session is refused");
         assert_eq!(said.code, RejectReason::SeatUnavailable.close_code());
-        assert_eq!(said.reason, "Open this profile from the Punktfunk app.");
+        assert_eq!(
+            said.reason,
+            "This profile can't be opened in a browser. Open it in the Punktfunk app."
+        );
         assert_eq!(said.reason_id, "close_unlock_from_browser");
         assert!(sup.asked().is_empty(), "nothing asked of the supervisor");
     }
@@ -988,6 +1180,7 @@ mod tests {
         let (browser, mut rx, admitted) = admit_over_loopback(&s, &key, &first, Via::DIRECT).await;
         let Admitted { link, mut tx, .. } = admitted;
         let to = Redirect {
+            rollover: String::new(),
             addr: "192.168.1.20".into(),
             port: 9778,
             profile: "9a3f1c2b7e40".into(),

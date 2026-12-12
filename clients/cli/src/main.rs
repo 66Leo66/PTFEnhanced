@@ -24,7 +24,7 @@ mod cli {
     use pf_client_core::deeplink::{self, DeepLink, HostResolution};
     use pf_client_core::display_targets::{self, BoundPreset, Pick, RowKind, Targets};
     use pf_client_core::orchestrate::{
-        self, ConnectOutcome, ConnectPlan, PlanOutcome, SessionEvent, WakeOutcome, WakeTick,
+        self, ConnectOutcome, ConnectPlan, HostTarget, PlanOutcome, SessionEvent, Woken,
         WAKE_TIMEOUT_SECS,
     };
     use pf_client_core::presets::PresetsFile;
@@ -653,6 +653,8 @@ from the config directory for a true factory reset."
                         "addr": d.addr,
                         "port": d.port,
                         "fp": d.fp_hex,
+                        // The host's ML-DSA-87 fingerprint; "" from an older host.
+                        "pq": d.pq_hex,
                         "pair": d.pair,
                         "id": d.advertised_id(),
                         // 0 = not advertised, which is what a consumer's own "no mgmt port"
@@ -749,7 +751,8 @@ from the config directory for a true factory reset."
             }
         };
         let name = value(args, "--name").unwrap_or_else(trust::device_name);
-        let paired = trust::pair_and_save(&addr, port, &identity, &pin, &name, &addr, &[]);
+        let host = HostTarget::typed(addr.clone(), addr.clone(), port);
+        let paired = trust::pair_and_save(&[host], &identity, &pin, &name);
         report_paired(
             &addr,
             port,
@@ -802,8 +805,8 @@ from the config directory for a true factory reset."
         if let Some(code) = trust::device_code(&identity) {
             eprintln!("device code: {code}");
         }
-        let paired = trust::request_access_to_host(addr, port, &identity, pin, &name, None)
-            .map(|fp| trust::save_paired(addr, addr, port, fp, &[]));
+        let host = HostTarget::typed(addr.into(), addr.into(), port).dialing(&trust::hex(&pin));
+        let paired = trust::request_access_and_save(&host, &identity, &name, None);
         report_paired(
             addr,
             port,
@@ -966,6 +969,8 @@ from the config directory for a true factory reset."
             "addr": h.addr,
             "port": h.port,
             "fp_hex": h.fp_hex,
+            // The host's ML-DSA-87 pin once a connect learned it; "" before.
+            "pq_pin": h.pq_pin,
             "paired": h.paired,
             "mac": h.mac,
             "os": h.os,
@@ -1074,8 +1079,8 @@ from the config directory for a true factory reset."
     }
 
     /// `wake <host-ref> [--wait]` — a magic packet, and with `--wait` the bounded wake-and-wait
-    /// the console runs (`orchestrate::wake_by_probe`: a packet every `WAKE_RESEND_SECS`, a probe
-    /// every second, `WAKE_TIMEOUT_SECS` budget).
+    /// every front-end runs (`orchestrate::wake_and_wait`: a packet every `WAKE_RESEND_SECS`, a
+    /// reading every second, `WAKE_TIMEOUT_SECS` budget).
     fn wake(args: &[String]) -> u8 {
         let Some(reference) = positional(args, 0) else {
             eprintln!("usage: punktfunk wake <host-ref> [--wait]");
@@ -1097,14 +1102,13 @@ from the config directory for a true factory reset."
             println!("sent a wake packet to {}", shown(&host.name));
             return OK;
         }
-        let last =
-            orchestrate::wake_by_probe(&host.addr, host.port, &host.fp_hex, &host.mac, |_| true);
-        match last {
-            Some(WakeTick {
-                outcome: Some(WakeOutcome::Online),
-                seconds,
-                ..
-            }) => {
+        let mut seconds = 0;
+        let woken = orchestrate::wake_and_wait(&host.into(), |tick| {
+            seconds = tick.seconds;
+            true
+        });
+        match woken {
+            Woken::At(_) => {
                 println!("{} is up after {seconds}s", shown(&host.name));
                 OK
             }
@@ -1766,15 +1770,16 @@ from the config directory for a true factory reset."
         }
     }
 
-    /// Wake if needed, then run the session — supervising it, or becoming it under `--exec`.
+    /// Wake if needed, then run the session where the host answered — supervising it, or
+    /// becoming it under `--exec`.
     ///
     /// `persist_paired` records the host as *paired* when the child reports ready. Only
     /// `launch --request-access` passes true: there, the host parked the connect until an
     /// operator approved this device, so `Ready` IS the approval arriving. Every other launch
     /// records nothing, which is correct: a plain connect proves reachability, not a new trust
     /// decision.
-    fn run_plan(plan: ConnectPlan, exec: bool, persist_paired: bool) -> u8 {
-        let Some(fp) = plan.host.pin() else {
+    fn run_plan(mut plan: ConnectPlan, exec: bool, persist_paired: bool) -> u8 {
+        let Some(fp) = plan.host.pin().map(str::to_string) else {
             eprintln!(
                 "{} has no pinned fingerprint — punktfunk pair {}",
                 shown(&plan.host.name),
@@ -1787,21 +1792,17 @@ from the config directory for a true factory reset."
             && !trust::probe_one(
                 &plan.host.addr,
                 plan.host.port,
-                fp,
+                &fp,
                 Duration::from_millis(900),
             )
         {
             eprintln!("waking {}…", shown(&plan.host.name));
-            let last = orchestrate::wake_by_probe(
-                &plan.host.addr,
-                plan.host.port,
-                fp,
-                &plan.host.mac,
-                |_| true,
-            );
-            if last.and_then(|t| t.outcome) != Some(WakeOutcome::Online) {
-                eprintln!("{} didn't come online", shown(&plan.host.name));
-                return CONNECT_FAILED;
+            match orchestrate::wake_and_wait(&plan.host, |_| true) {
+                Woken::At(host) => plan.host = host,
+                _ => {
+                    eprintln!("{} didn't come online", shown(&plan.host.name));
+                    return CONNECT_FAILED;
+                }
             }
         }
         if let Some(p) = &plan.preset {
@@ -1832,7 +1833,7 @@ from the config directory for a true factory reset."
                     // is what we are about to rewrite, and the session proved the host holds
                     // exactly this identity by completing a pinned handshake against it.
                     if persist_paired {
-                        if let Err(e) = orchestrate::persist_on_ready(&plan.host, fp, true) {
+                        if let Err(e) = orchestrate::persist_on_ready(&plan.host, &fp, true) {
                             eprintln!("couldn't save the host: {e:#}");
                         }
                     }
@@ -1926,10 +1927,16 @@ from the config directory for a true factory reset."
             refresh_hz: 60,
             refresh_mhz: 0,
         };
+        let pq = trust::pq_trust(&pin).map_err(|e| {
+            eprintln!("connect: {e:?}");
+            CONNECT_FAILED
+        })?;
         let params = punktfunk_core::client::ConnectParams {
             name: Some(punktfunk_core::client::device_name()),
             pin: Some(pin),
             identity: Some(identity),
+            // A host this device moved on takes only its ML-DSA-87 certificate.
+            pq,
             probe_only,
             ..punktfunk_core::client::ConnectParams::new(
                 &host.addr,
@@ -1938,10 +1945,16 @@ from the config directory for a true factory reset."
                 Duration::from_secs(15),
             )
         };
-        punktfunk_core::client::NativeClient::connect(params).map_err(|e| {
-            eprintln!("connect: {e:?}");
-            CONNECT_FAILED
-        })
+        punktfunk_core::client::NativeClient::connect(params)
+            .inspect(|c| {
+                if let Some(news) = c.pq_pin {
+                    trust::keep_pq_pin(&pin, news);
+                }
+            })
+            .map_err(|e| {
+                eprintln!("connect: {e:?}");
+                CONNECT_FAILED
+            })
     }
 
     /// `speed-test <host-ref>` — measure the real data plane and print what it recommends.
@@ -2279,6 +2292,7 @@ from the config directory for a true factory reset."
                 addr: "192.168.1.9".into(),
                 port: 9777,
                 fp_hex: "bb".into(),
+                pq_hex: String::new(),
                 pair: "required".into(),
                 mgmt_port: None,
                 mac: vec![],
@@ -2838,7 +2852,7 @@ from the config directory for a true factory reset."
                 (CONNECT_FAILED, decided)
             );
             let held = desk(serde_json::json!({"may_choose": false}));
-            let note = "This host decides the screen for this device.".to_string();
+            let note = "Only the host's owner can change the screen for this device.".to_string();
             assert_eq!(
                 screen_pick(&held, None, "only").unwrap_err(),
                 (CONNECT_FAILED, note)
@@ -2853,7 +2867,7 @@ from the config directory for a true factory reset."
                 screen_lines(&held, None),
                 [
                     "second\tSecond screen\t\tOne more screen beside the host's monitors.\t*",
-                    "This host decides the screen for this device.",
+                    "Only the host's owner can change the screen for this device.",
                 ]
             );
         }

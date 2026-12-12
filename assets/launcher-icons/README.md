@@ -15,6 +15,7 @@ field and every client resolves against the set it ships.
 | `gog` | GOG.com | punktfunk-plugin-gog | Simple Icons (CC0 1.0, slug `gogdotcom`) |
 | `xbox` | Xbox | punktfunk-plugin-xbox | Font Awesome Free brands (CC BY 4.0) |
 | `hydra` | Hydra Launcher | punktfunk-plugin-hydra | hydralauncher/hydra (MIT) |
+| `ubisoft` | Ubisoft Connect | punktfunk-plugin-ubisoft | Simple Icons (CC0 1.0, slug `ubisoft`) |
 
 The Epic, GOG and Xbox tiles, and Hydra Big Picture outside a deb, rpm or AUR install, need a
 host that knows their `launcher_ui` values; an older host drops the tile and still syncs the games.
@@ -48,7 +49,7 @@ letterbox rather than stretch** — a mark drawn to a square box is a squashed m
 ## Regenerating the per-client derivatives
 
 `bash scripts/gen-launcher-icons.sh [token ...]` turns a master into the three baked forms (GTK
-symbolic SVG, Windows PNG, Apple template PDF) and prints the path data for the three clients
+symbolic SVG, Windows SVG, Apple template PDF) and prints the path data for the three clients
 that inline it (web console, Android, the in-session console UI). Adding a **new** token also
 means adding it to each client's shipped-token list — the script prints that checklist too.
 

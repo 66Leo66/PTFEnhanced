@@ -111,6 +111,9 @@ interface RoundReport {
 	readonly failed: number;
 }
 
+/** How long a search waits for its candidates' covers before it answers without them. */
+const COVER_BUDGET_MS = 4_000;
+
 const Verdicts = Schema.Record(Schema.String, Verdict);
 const Pins = Schema.Record(Schema.String, Schema.String);
 
@@ -139,6 +142,18 @@ export const defineMetadataPlugin = <S extends Schema.Top>(
 		const body = yield* (yield* HostClient).request("GET", "/library");
 		return (Array.isArray(body) ? body : []) as ReadonlyArray<LibraryEntry>;
 	});
+
+	/** One entry by id, through the page route, which has taken `id` since host 0.41. */
+	const findEntry = (id: string) =>
+		Effect.gen(function* () {
+			const body = yield* (yield* HostClient).request(
+				"GET",
+				`/library/page?id=${encodeURIComponent(id)}&limit=1`,
+			);
+			const items = (body as { items?: ReadonlyArray<LibraryEntry> } | null)
+				?.items;
+			return Array.isArray(items) ? items.find((e) => e.id === id) : undefined;
+		});
 
 	/** The operator's "Use for every game" switch for this source. */
 	const readReplace = Effect.gen(function* () {
@@ -183,6 +198,18 @@ export const defineMetadataPlugin = <S extends Schema.Top>(
 			empty: {},
 			fileName: "verdicts.json",
 		});
+		// True from a verdicts write until it lands: after a failed write the Ref is ahead of the file.
+		let unsaved = false;
+		const saveVerdicts = (f: Parameters<typeof verdicts.update>[0]) => {
+			unsaved = true;
+			return verdicts.update(f).pipe(
+				Effect.tap(() =>
+					Effect.sync(() => {
+						unsaved = false;
+					}),
+				),
+			);
+		};
 		const pins = yield* makeCacheStore({
 			schema: Pins,
 			empty: {},
@@ -268,7 +295,12 @@ export const defineMetadataPlugin = <S extends Schema.Top>(
 					),
 				{ concurrency, discard: true },
 			);
-			yield* verdicts.update(() => next);
+			// A round that looked nothing up and dropped nothing leaves the file alone, unless the
+			// last write failed.
+			const unchanged =
+				Object.keys(next).length === Object.keys(cached).length &&
+				Object.entries(next).every(([id, v]) => cached[id] === v);
+			if (!unchanged || unsaved) yield* saveVerdicts(() => next);
 			const entries = want
 				.flatMap((e) => {
 					const found = next[e.id]?.found;
@@ -342,7 +374,7 @@ export const defineMetadataPlugin = <S extends Schema.Top>(
 		/** The entry, the config, and the verdict or a live match for it. */
 		const context = (entryId: string) =>
 			Effect.gen(function* () {
-				const entry = (yield* listLibrary).find((e) => e.id === entryId);
+				const entry = yield* findEntry(entryId);
 				if (!entry) return undefined;
 				const cfg = yield* cfgService.load;
 				const pin = (yield* pins.get)[entryId];
@@ -354,6 +386,36 @@ export const defineMetadataPlugin = <S extends Schema.Top>(
 						.pipe(Effect.orElseSucceed(() => null)));
 				return { entry, cfg, pin, verdict, match };
 			});
+
+		/**
+		 * A cover for each search candidate that came without one, in order: the first
+		 * image the source offers for it, as `images` lists them or `fetch` finds it.
+		 */
+		const coversOf = (
+			list: ReadonlyArray<Candidate>,
+			entry: LibraryEntry,
+			cfg: S["Type"],
+		) => {
+			const offered = def.offers.art ?? [];
+			const kind = (["portrait", "header"] as const).find((k) =>
+				offered.includes(k),
+			);
+			return Effect.forEach(
+				list,
+				(c) => {
+					if (!kind || isHttpUrl(c.thumb)) return Effect.succeed(undefined);
+					const first = def.images
+						? def
+								.images(c, kind, cfg)
+								.pipe(Effect.map((all) => all[0]?.thumb ?? all[0]?.url))
+						: def
+								.fetch(c, entry, cfg)
+								.pipe(Effect.map((got) => got.art?.[kind]));
+					return first.pipe(Effect.orElseSucceed(() => undefined));
+				},
+				{ concurrency },
+			);
+		};
 
 		const handler = async (req: Request): Promise<Response> => {
 			const url = new URL(req.url);
@@ -393,7 +455,7 @@ export const defineMetadataPlugin = <S extends Schema.Top>(
 					const v = await run(
 						resolve(entry, cfg, key ?? undefined, Date.now()),
 					);
-					await run(verdicts.update((all) => ({ ...all, [entryId]: v })));
+					await run(saveVerdicts((all) => ({ ...all, [entryId]: v })));
 					await run(resync("manual"));
 					return json({ match: v.match, pinned: key !== null });
 				}
@@ -409,12 +471,21 @@ export const defineMetadataPlugin = <S extends Schema.Top>(
 						return json({ error: "term must be 1–200 characters" }, 400);
 					}
 					const out = await run(def.search(term.trim(), ownView(entry), cfg));
+					const found = out.slice(0, 20);
+					// A slow or broken cover lookup still answers the search without them.
+					const covers = await Promise.race([
+						run(coversOf(found, ownView(entry), cfg)).catch(() => undefined),
+						new Promise<undefined>((done) => setTimeout(done, COVER_BUDGET_MS)),
+					]);
 					return json({
-						candidates: out.slice(0, 20).map((c) => ({
-							key: c.key,
-							label: c.label,
-							thumb: isHttpUrl(c.thumb) ? c.thumb : null,
-						})),
+						candidates: found.map((c, i) => {
+							const thumb = isHttpUrl(c.thumb) ? c.thumb : covers?.[i];
+							return {
+								key: c.key,
+								label: c.label,
+								thumb: isHttpUrl(thumb) ? thumb : null,
+							};
+						}),
 					});
 				}
 				if (route === "images" && req.method === "GET") {
@@ -497,7 +568,7 @@ export const defineMetadataPlugin = <S extends Schema.Top>(
 			run: (argv) =>
 				Effect.gen(function* () {
 					const id = argv[0];
-					const entry = (yield* listLibrary).find((e) => e.id === id);
+					const entry = id === undefined ? undefined : yield* findEntry(id);
 					if (!entry) {
 						console.error(`no library entry ${id ?? "(none given)"}`);
 						process.exitCode = 2;

@@ -36,6 +36,9 @@ trait PadManager {
     fn heartbeat(&mut self, max_gap: std::time::Duration);
     /// A refresh of OS-slot pad `pad` that changed nothing: proof its client is alive.
     fn heard(&mut self, _pad: usize) {}
+    /// Rests OS-slot pad `pad` for a client that stopped playing it. A manager with no rich
+    /// plane or output dedup has nothing to clear.
+    fn rest(&mut self, _pad: usize) {}
 }
 
 impl<B: PadProto> PadManager for UhidManager<B> {
@@ -57,6 +60,9 @@ impl<B: PadProto> PadManager for UhidManager<B> {
     }
     fn heard(&mut self, pad: usize) {
         UhidManager::heard(self, pad);
+    }
+    fn rest(&mut self, pad: usize) {
+        UhidManager::rest(self, pad);
     }
 }
 
@@ -118,10 +124,11 @@ impl Default for PadBackends {
 }
 
 impl PadBackends {
-    /// Follows the session's pointer grant. On Linux, each [`POINTER_KINDS`] manager built under
-    /// the other answer is dropped, and its pads come back on their next frame: marked once the
-    /// grant goes, plain once it returns, so the touchpad moves the pointer again. No other OS
-    /// marks a pad, and none loses one here.
+    /// Follows whether the session may move the pointer: its pointer grant, and whose desk it
+    /// is. On Linux, each [`POINTER_KINDS`] manager built under the other answer is dropped, and
+    /// its pads come back on their next frame: marked once the pointer goes, plain once it
+    /// returns, so the touchpad moves the pointer again. No other OS marks a pad, and none
+    /// loses one here.
     pub(super) fn set_gamepad_only(&mut self, gamepad_only: bool) {
         if cfg!(target_os = "linux") && gamepad_only != self.gamepad_only {
             for (built, (kind, _)) in self.built.iter_mut().zip(os::MANAGERS) {
@@ -179,6 +186,13 @@ impl PadBackends {
     pub(super) fn heard(&mut self, kind: GamepadPref, slot: u8) {
         if let Some((Some(m), _)) = self.manager_for(kind) {
             m.heard(usize::from(slot));
+        }
+    }
+
+    /// Rests OS-slot pad `slot` of the manager of `kind`. No device: nothing to rest.
+    pub(super) fn rest(&mut self, kind: GamepadPref, slot: u8) {
+        if let Some((Some(m), _)) = self.manager_for(kind) {
+            m.rest(usize::from(slot));
         }
     }
 

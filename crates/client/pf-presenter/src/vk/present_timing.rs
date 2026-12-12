@@ -17,7 +17,7 @@
 //! `vkWaitForPresentKHR`, `vkAcquireNextImageKHR` and `vkQueuePresentKHR` each
 //! externally synchronize the swapchain. Every such call holds
 //! [`PresentTimer::swapchain_guard`]'s lock for one call of at most [`SLICE_NS`];
-//! the waiter waits in slices and lets a waiting presenter go first.
+//! the waiter waits in slices and starts none while a present holds a [`Turn`].
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -36,8 +36,19 @@ pub(crate) const SLICE_NS: u64 = 1_000_000;
 #[derive(Default)]
 struct SwapchainSync {
     lock: Mutex<()>,
-    /// The presenter is blocked on `lock`; the waiter backs off before its next slice.
-    presenter_waiting: AtomicBool,
+    /// A present is under way; the waiter backs off before its next slice.
+    presenting: AtomicBool,
+}
+
+/// One present's claim on the swapchain, from its fence wait to its present call. The
+/// waiter starts no wait until this drops, so the present's acquire and its present call
+/// each find the lock free instead of each waiting out a slice.
+pub(crate) struct Turn(Arc<SwapchainSync>);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.0.presenting.store(false, Ordering::Release);
+    }
 }
 
 pub(crate) struct PresentedSample {
@@ -98,6 +109,41 @@ const DISTRUST_AFTER: u32 = 8;
 /// successor's, and one poll returns both.
 const STASH: usize = 32;
 
+/// Whether display stamps are their presents on glass.
+///
+/// A present on the vblank grid is shown after its call returned. A tearing flip comes
+/// back stamped with the vblank before the flip, and most such stamps lie before the
+/// present call returned. After one that does, the next [`StampTrust::MEMORY`] stamps are
+/// not believed and the wake time stands in for each: a tearing stamp after its call is
+/// still up to the flip's delay early.
+pub(crate) struct StampTrust {
+    /// Stamps since the last one before its present call; saturates.
+    since: u32,
+}
+
+impl StampTrust {
+    /// 512 stamps ≈ 3.6 s at 144 fps. A tearing stream near the refresh rate presents
+    /// just before a vblank for seconds at a stretch, and those stamps are after their calls.
+    const MEMORY: u32 = 512;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            since: Self::MEMORY,
+        }
+    }
+
+    /// Note the stamp of a present whose call returned at `submitted_ns`; `true` when the
+    /// stamp is believed.
+    pub(crate) fn believes(&mut self, stamp_ns: u64, submitted_ns: u64) -> bool {
+        self.since = if stamp_ns < submitted_ns {
+            0
+        } else {
+            self.since.saturating_add(1)
+        };
+        self.since >= Self::MEMORY
+    }
+}
+
 /// Engine stamps read ahead of the jobs they belong to.
 struct Stamps {
     engine: Arc<Engine>,
@@ -105,11 +151,13 @@ struct Stamps {
     stash: VecDeque<Stamp>,
     /// Consecutive stamps that failed [`PLAUSIBLE_NS`].
     off_clock: u32,
+    trust: StampTrust,
 }
 
 impl Stamps {
     /// The engine's word on `job`: `Some(Some(ns))` shown then, `Some(None)` never shown,
-    /// `None` no word (not asked, not reported yet, or the stamps are distrusted).
+    /// `None` no word (not asked, not reported yet, or the stamps are distrusted or not
+    /// believed).
     fn of(&mut self, sync: &SwapchainSync, job: &Job, wake_ns: u64) -> Option<Option<u64>> {
         // Polled on every job while results are outstanding: a present without a request
         // of its own still drains the queue the earlier ones fill.
@@ -155,7 +203,9 @@ impl Stamps {
             return None;
         }
         self.off_clock = 0;
-        Some(Some(ns))
+        self.trust
+            .believes(ns, job.submitted_ns)
+            .then_some(Some(ns))
     }
 }
 
@@ -198,7 +248,7 @@ fn wait_sliced(wait_d: &Waiter, sync: &SwapchainSync, job: &Job) -> ash::prelude
     let deadline = Instant::now() + Duration::from_millis(250);
     loop {
         // Sleep, not spin: a boosted waiter could starve the presenter on a shared core.
-        while sync.presenter_waiting.load(Ordering::Acquire) {
+        while sync.presenting.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_micros(50));
         }
         let r = {
@@ -237,6 +287,7 @@ impl PresentTimer {
             offset: Offset::default(),
             stash: VecDeque::with_capacity(STASH),
             off_clock: 0,
+            trust: StampTrust::new(),
         });
         let join = std::thread::Builder::new()
             .name("pf-present-wait".into())
@@ -310,17 +361,24 @@ impl PresentTimer {
         self.unshown.swap(0, Ordering::Relaxed) as u32
     }
 
+    /// Claim the swapchain for one present. The waiter finishes the slice it is in.
+    pub(crate) fn turn(&self) -> Turn {
+        self.sync.presenting.store(true, Ordering::Release);
+        Turn(self.sync.clone())
+    }
+
+    /// End the present's [`Turn`] early: the present waits for an image, or for the waiter.
+    pub(crate) fn yield_turn(&self) {
+        self.sync.presenting.store(false, Ordering::Release);
+    }
+
     /// The swapchain's host sync on the presenter thread: hold it across one acquire or
-    /// present call. Waits out at most one [`SLICE_NS`] wait of the waiter.
+    /// present call, inside a [`Turn`]. Waits out at most one [`SLICE_NS`] wait of the waiter.
     pub(crate) fn swapchain_guard(&self) -> MutexGuard<'_, ()> {
-        self.sync.presenter_waiting.store(true, Ordering::Release);
-        let guard = self
-            .sync
+        self.sync
             .lock
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.sync.presenter_waiting.store(false, Ordering::Release);
-        guard
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn set_wake(&self, cb: Box<dyn Fn() + Send>) {
@@ -345,8 +403,10 @@ impl PresentTimer {
     /// Wait until no wait still names a swapchain. Required before
     /// `vkDestroySwapchainKHR` / `oldSwapchain` create. Each queued job ends within its two
     /// 250 ms waits. There is no deadline: giving up mid-wait would destroy the swapchain
-    /// under `vkWaitForPresentKHR`.
+    /// under `vkWaitForPresentKHR`. A present that drains gives up its [`Turn`]: the waiter
+    /// must run for this to return.
     pub(crate) fn drain(&self) {
+        self.yield_turn();
         while self.pending.load(Ordering::Acquire) > 0 {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -364,5 +424,35 @@ impl Drop for PresentTimer {
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A present that leaves early, by an error or a stale swapchain, still ends its turn:
+    /// a flag left set would park the waiter for good.
+    #[test]
+    fn a_dropped_turn_lets_the_waiter_back_in() {
+        let sync = Arc::new(SwapchainSync::default());
+        sync.presenting.store(true, Ordering::Release);
+        drop(Turn(sync.clone()));
+        assert!(!sync.presenting.load(Ordering::Acquire));
+    }
+
+    /// Stamps after their present call are believed. One before it stops that for the
+    /// stamps that follow, the ones after their present call included.
+    #[test]
+    fn a_stamp_before_its_present_call_is_not_believed() {
+        const SUBMITTED: u64 = 1_000_000_000;
+        let mut trust = StampTrust::new();
+        assert!(trust.believes(SUBMITTED + 6_000_000, SUBMITTED));
+        assert!(!trust.believes(SUBMITTED - 1, SUBMITTED));
+        for _ in 1..StampTrust::MEMORY {
+            assert!(!trust.believes(SUBMITTED + 1_000_000, SUBMITTED));
+        }
+        assert!(trust.believes(SUBMITTED + 1_000_000, SUBMITTED));
+        assert!(trust.believes(SUBMITTED, SUBMITTED), "on the call's return");
     }
 }

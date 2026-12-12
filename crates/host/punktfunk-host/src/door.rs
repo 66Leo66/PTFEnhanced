@@ -102,32 +102,33 @@ fn missing(kind: InstallKind) -> ApiError {
     match kind {
         InstallKind::Apt => package("sudo apt install punktfunk-seats"),
         InstallKind::Dnf => package("sudo dnf install punktfunk-seats"),
+        InstallKind::Zypper => package("sudo zypper install punktfunk-seats"),
         InstallKind::Pacman => package("sudo pacman -S punktfunk-seats"),
         InstallKind::RpmOstree => ApiError::coded(
             "door_missing_package_rpm_ostree",
-            "This install is missing the punktfunk-seats package. Update Punktfunk, then \
-             restart: sudo /usr/share/punktfunk/update-punktfunk.sh",
+            "This install is missing the punktfunk-seats package. Run sudo \
+             /usr/share/punktfunk/update-punktfunk.sh, then restart the host computer.",
         ),
         InstallKind::Sysext => ApiError::coded(
             "door_missing_sysext",
-            "This image doesn't include it yet. Update Punktfunk: sudo punktfunk-sysext update",
+            "This install doesn't support this setting yet. Update Punktfunk: sudo punktfunk-sysext update",
         ),
         InstallKind::Nix => ApiError::coded(
             "door_missing_nix",
-            "Turn it on in your NixOS configuration with services.punktfunk.seats.enable = \
-             true, then rebuild.",
+            "Set services.punktfunk.seats.enable = true in your NixOS configuration, then \
+             rebuild.",
         ),
         InstallKind::SteamosSource => ApiError::coded(
             "door_missing_steamos",
-            "This Deck hasn't set it up yet. Run bash ~/punktfunk/scripts/steamdeck/update.sh \
-             in Konsole and enter your password.",
+            "This setting isn't set up on this Deck yet. Run bash \
+             ~/punktfunk/scripts/steamdeck/update.sh in Konsole and enter your password.",
         ),
         InstallKind::Source
         | InstallKind::Flatpak
         | InstallKind::WindowsInstaller
         | InstallKind::MacApp => ApiError::coded(
             "door_missing_build",
-            "This build doesn't include it. Install Punktfunk from a package to use it.",
+            "This install doesn't support this setting. Install Punktfunk from a package to use it.",
         ),
     }
 }
@@ -297,9 +298,9 @@ mod linux {
                 StatusCode::CONFLICT,
                 ApiError::coded(
                     "door_deck_stale",
-                    "This Deck's seats are on an older build than its host. Run bash \
-                     ~/punktfunk/scripts/steamdeck/update.sh in Konsole and enter your password, \
-                     then turn this on.",
+                    "Seats on this Deck would use an older version of Punktfunk than the host \
+                     runs. Run bash ~/punktfunk/scripts/steamdeck/update.sh in Konsole and enter \
+                     your password, then turn this on.",
                 ),
             ));
         }
@@ -323,7 +324,7 @@ mod linux {
                     StatusCode::CONFLICT,
                     ApiError::coded(
                         "door_account_name",
-                        "This account's name can't be switched automatically.",
+                        "This setting needs an account with a lowercase Linux user name.",
                     ),
                 ),
                 "not_in_update_group" => (
@@ -340,7 +341,7 @@ mod linux {
                     StatusCode::CONFLICT,
                     ApiError::coded(
                         "door_account_not_switchable",
-                        "This account can't be switched automatically.",
+                        "This setting can't be changed for this account.",
                     ),
                 ),
             });
@@ -383,7 +384,7 @@ mod linux {
                 StatusCode::CONFLICT,
                 ApiError::coded(
                     "door_no_owner_account",
-                    "This host has no owner to hand its files back to.",
+                    "This host has no record of its owner's account to switch back to.",
                 ),
             )
         })
@@ -415,7 +416,7 @@ mod linux {
                     StatusCode::SERVICE_UNAVAILABLE,
                     ApiError::coded(
                         "door_switch_not_started",
-                        "Couldn't start the switch. Check that systemd is running.",
+                        "Couldn't change this setting. Check that systemd is running.",
                     ),
                 )
             })?;
@@ -433,7 +434,7 @@ mod linux {
                 StatusCode::FORBIDDEN,
                 ApiError::coded(
                     "door_switch_not_allowed",
-                    "This account isn't allowed to switch it. Add it to the punktfunk-update group, then try again.",
+                    "This account isn't allowed to change this setting. Add it to the punktfunk-update group, then try again.",
                 ),
             )
         } else {
@@ -441,7 +442,7 @@ mod linux {
                 StatusCode::SERVICE_UNAVAILABLE,
                 ApiError::coded(
                     "door_switch_failed",
-                    "Couldn't start the switch. Check the host log.",
+                    "Couldn't change this setting. Check the host log.",
                 ),
             )
         })
@@ -514,6 +515,7 @@ mod tests {
         for (kind, fix) in [
             (InstallKind::Apt, "sudo apt install punktfunk-seats"),
             (InstallKind::Dnf, "sudo dnf install punktfunk-seats"),
+            (InstallKind::Zypper, "sudo zypper install punktfunk-seats"),
             (InstallKind::Pacman, "sudo pacman -S punktfunk-seats"),
             (InstallKind::RpmOstree, "update-punktfunk.sh"),
             (InstallKind::Sysext, "sudo punktfunk-sysext update"),

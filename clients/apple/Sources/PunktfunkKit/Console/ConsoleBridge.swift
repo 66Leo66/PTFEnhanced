@@ -39,6 +39,10 @@ public final class ConsoleBridge {
         case profiles = 20
         case hidden = 21
         case hide = 22
+        case launchRefused = 23
+        case deviceCode = 24
+        case dialEnd = 25
+        case seatWake = 26
     }
 
     /// A discrete menu event, as the shell numbers them.
@@ -79,7 +83,8 @@ public final class ConsoleBridge {
     /// so a case here is a case it handles; a test holds this list to the shared vectors.
     public enum Command: String, CaseIterable {
         case fetchLibrary = "FetchLibrary", refreshRunning = "RefreshRunning"
-        case pair = "Pair", requestAccess = "RequestAccess", sendLogs = "SendLogs"
+        case pair = "Pair", requestAccess = "RequestAccess", cancelPair = "CancelPair"
+        case sendLogs = "SendLogs"
         case speedTest = "SpeedTest", saveHost = "SaveHost", updateHost = "UpdateHost"
         case forgetHost = "ForgetHost", wake = "Wake", cancelWake = "CancelWake"
         case probe = "Probe", setPin = "SetPin", fetchProfiles = "FetchProfiles"
@@ -93,11 +98,11 @@ public final class ConsoleBridge {
         case setHidden = "SetHidden", fetchHidden = "FetchHidden"
     }
 
-    /// Where the session the console asked for stands. `profileLocked` is a failure the host
-    /// closed with `profile-locked`, its message the host's sentence: the console's prompt opens.
+    /// Where the session the console asked for stands. A refusal the host typed goes as the
+    /// `dialEnd` push instead of `failed`.
     public enum Phase: UInt8 {
         case connecting = 0, streaming = 1, failed = 2, ended = 3, reconnecting = 4
-        case awaitingApproval = 6, profileLocked = 7
+        case awaitingApproval = 6
     }
 
     /// `nil` when the options JSON or Skia's Metal context fails; the log says which.
@@ -122,6 +127,12 @@ public final class ConsoleBridge {
         punktfunk_console_frame(
             handle, Unmanaged.passUnretained(texture).toOpaque(), UInt32(width), UInt32(height),
             insets, scale)
+    }
+
+    /// Whether `frame` at this size would draw now. `false` while an idle console holds its
+    /// last frame: the tick then takes no drawable.
+    public func wantsFrame(width: Int, height: Int) -> Bool {
+        punktfunk_console_wants_frame(handle, UInt32(width), UInt32(height))
     }
 
     /// Whether a Back would leave the console rather than pop a screen. A TV host binds the
@@ -193,9 +204,9 @@ public final class ConsoleBridge {
         return String(cString: raw)
     }
 
-    /// Every `ConsoleCmd` queued since the last call, as a JSON array.
-    public func drainCmds() -> String {
-        guard let raw = punktfunk_console_drain_cmds(handle) else { return "[]" }
+    /// Every `ConsoleCmd` queued since the last call, as a JSON array, or nil when none.
+    public func drainCmds() -> String? {
+        guard let raw = punktfunk_console_drain_cmds(handle) else { return nil }
         defer { punktfunk_console_string_free(raw) }
         return String(cString: raw)
     }

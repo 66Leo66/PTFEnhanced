@@ -13,10 +13,10 @@
 
 use super::nvenc_core::{
     apply_low_latency_config, build_init_params, cached_ceiling, cached_split_verdict, encode_cap,
-    force_frame_mode, open_split_mode, plan_range_recovery, prefix_diverged, preset_guid,
-    resolve_slices, resolve_split_subframe, resolve_subframe, seed_config, seed_pic_params,
-    seed_preset_config, session_wave_cycle, slice_offsets_len, slice_ready, store_ceiling,
-    store_split_verdict, subframe_env_forced, ArbAction, BitstreamLock, CeilingKey, EncodeApi,
+    force_frame_mode, open_split_mode, plan_range_recovery, preset_guid, resolve_slices,
+    resolve_split_subframe, resolve_subframe, seed_config, seed_pic_params, seed_preset_config,
+    session_wave_cycle, slice_offsets_len, slice_ready, store_ceiling, store_split_verdict,
+    subframe_env_forced, unsent_tail, ArbAction, BitstreamLock, CeilingKey, EncodeApi,
     LowLatencyConfig, NvStatusExt, RangePlan, SplitArbiter, SplitKey,
 };
 use super::nvenc_status;
@@ -134,7 +134,7 @@ pub unsafe fn lock_copy(
 ) -> std::result::Result<(Vec<u8>, bool), String> {
     // SAFETY: per the contract; the guard copies the bytes, then unlocks on drop.
     match unsafe { BitstreamLock::new(api, enc as *mut c_void, bs as *mut c_void, false, None) } {
-        Ok(lock) => Ok((lock.bytes().to_vec(), lock.keyframe())),
+        Ok(lock) => Ok((crate::au_pool::copied(lock.bytes()), lock.keyframe())),
         Err(e) => Err(format!(
             "lock_bitstream (retrieve thread): {e:?} — {}",
             nvenc_status::explain(e)
@@ -429,9 +429,10 @@ pub struct Live {
     pub wave_queued: bool,
     /// Last invalidated ref range. Dedupes the client's resends of one loss.
     pub last_rfi_range: Option<(i64, i64)>,
-    /// `distrust_references` latched: a resident reference may predict from a hole the
-    /// client decoded against, so RFI declines until an IDR flushes the DPB.
-    pub distrusted: bool,
+    /// `distrust_references` latched, at this wire index: a resident reference may predict
+    /// from a hole the client decoded against. No picture anchors a loss until an IDR
+    /// flushes the DPB or the client confirms a frame from that index on.
+    pub distrusted: Option<i64>,
     /// Wire index each long-term slot holds; an IDR or an invalidation empties it.
     ltr_slots: Vec<Option<i64>>,
     ltr_next: usize,
@@ -464,7 +465,7 @@ impl Default for Live {
             wave_spoiled: false,
             wave_queued: false,
             last_rfi_range: None,
-            distrusted: false,
+            distrusted: None,
             ltr_slots: Vec::new(),
             ltr_next: 0,
             kept: crate::rfi::Kept::default(),
@@ -1390,7 +1391,7 @@ impl NvSession {
         self.frame_idx = ts + 1;
         self.pending_anchor = false;
         if std::mem::take(&mut self.force_kf) {
-            self.distrusted = false;
+            self.distrusted = None;
             self.wave_span = self.wave_span.map(|(s, close)| (s, close.min(ts)));
         }
         if let Some(w) = plan.wave.filter(|w| w.index == 0) {
@@ -1594,7 +1595,7 @@ impl NvSession {
                 return Err(nvenc_status::call_err("lock_bitstream", e));
             }
         };
-        let data = lock.bytes().to_vec();
+        let data = crate::au_pool::copied(lock.bytes());
         let keyframe = lock.keyframe();
         let unlocked = lock.unlock();
         // SAFETY: the mapping for this retired encode, unmapped once.
@@ -1644,8 +1645,9 @@ impl NvSession {
         // The most bytes this call's samples showed. An earlier call's ended in a chunk, which
         // `emitted` covers.
         let mut seen = 0;
-        // The sample that showed every slice. R620 hands a complete AU out once, to that sample.
-        let mut complete: Option<Vec<u8>> = None;
+        // The sample that showed every slice, as [`unsent_tail`] judges it. R620 hands a complete
+        // AU out once, to that sample.
+        let mut complete: Option<(usize, Option<Vec<u8>>)> = None;
         loop {
             let emitted = self.chunk.as_ref().map_or(0, |c| c.emitted);
             let slices_out = self.chunk.as_ref().map_or(0, |c| c.slices_out);
@@ -1668,13 +1670,14 @@ impl NvSession {
                 if n >= self.slices {
                     // Every slice readable: finish through the blocking lock (`numSlices`
                     // alone is not trusted across driver branches), with this read in hand.
-                    complete = Some(lock.bytes().to_vec());
+                    let shadow = self.chunk.as_ref().map_or(&[][..], |c| &c.shadow[..]);
+                    complete = Some(unsent_tail(shadow, emitted, seen, lock.bytes()));
                     drop(lock);
                     break;
                 }
                 if bytes > emitted && slice_ready(n, slices_out, &lock.bytes()[emitted..]) {
                     // New slice(s): cut `[emitted..bytes)`, contiguous Annex-B on a NAL boundary.
-                    let data = lock.bytes()[emitted..].to_vec();
+                    let data = crate::au_pool::copied(&lock.bytes()[emitted..]);
                     lock.unlock()
                         .map_err(|e| nvenc_status::call_err("unlock_bitstream (chunk)", e))?;
                     let cs = self.chunk.get_or_insert_with(ChunkState::new);
@@ -1717,15 +1720,20 @@ impl NvSession {
             }
         };
         // An empty finish after a sample saw the AU complete: that sample took it.
-        let full = match (lock.bytes(), complete.as_deref()) {
+        let (total, tail) = match (lock.bytes(), complete) {
             ([], Some(sampled)) => sampled,
-            (full, _) => full,
+            (full, sampled) => {
+                // The finish has the bytes: the sample's tail goes back unused.
+                if let Some((_, Some(spare))) = sampled {
+                    crate::au_pool::give(spare);
+                }
+                unsent_tail(&cs.shadow, cs.emitted, seen, full)
+            }
         };
-        let total = full.len();
         // The finished AU must start with the emitted bytes and must not be empty after a sample
         // saw bytes, or the wire carries undetectable corruption. Latch sub-frame off and bail
         // into stall recovery (rebuild without sub-frame, IDR).
-        if prefix_diverged(&cs.shadow, cs.emitted, seen, full) {
+        let Some(data) = tail else {
             drop(lock);
             // SAFETY: the mapping for this retired encode, unmapped once.
             unsafe { self.unmap(p.map) };
@@ -1744,8 +1752,7 @@ impl NvSession {
                 cs.emitted,
                 total
             );
-        }
-        let data = full[cs.emitted..].to_vec();
+        };
         let keyframe = lock.keyframe();
         let unlocked = lock.unlock();
         // SAFETY: the mapping for this retired encode, unmapped once.
@@ -1775,17 +1782,32 @@ impl NvSession {
         }))
     }
 
-    /// Range RFI ([`plan_range_recovery`]) with the wave as the no-anchor answer. `false` = the
-    /// caller forces an IDR: no session, no GPU support, or distrusted references.
+    /// The loop withdrew its trust in every resident reference
+    /// ([`crate::codec::Encoder::distrust_references`]).
+    pub fn distrust(&mut self) {
+        self.distrusted = Some(self.frame_idx);
+    }
+
+    /// Range RFI ([`plan_range_recovery`]) with the wave as the no-anchor answer: distrusted
+    /// references anchor nothing, and a wave needs no anchor. `false` = the caller forces an
+    /// IDR: no session, no GPU support, or no wave either.
     pub fn invalidate_ref_frames(&mut self, first: i64, last: i64) -> bool {
-        if self.encoder.is_null() || !self.rfi_supported || self.distrusted {
+        if self.encoder.is_null() || !self.rfi_supported {
             return false;
         }
         self.taint_ltr_from(first);
+        // A frame coded since the distrust decoded clean at the client: its chain is whole.
+        if self
+            .distrusted
+            .zip(self.confirmed)
+            .is_some_and(|(at, c)| c.last >= at)
+        {
+            self.distrusted = None;
+        }
         // A sweep in flight answers every ask until it closes. The driver neither honours an
         // invalidation mid-sweep nor keeps sweeping after one, and an anchor tagged there
         // lifts the client onto damage that only the next IDR clears.
-        if self.wave.is_some() || super::nvenc_core::wave_always() {
+        if self.distrusted.is_some() || self.wave.is_some() || super::nvenc_core::wave_always() {
             return self.start_wave(first, last);
         }
         let short_term = super::nvenc_core::RFI_DPB.saturating_sub(self.ltr_held.count_ones());
@@ -2268,6 +2290,64 @@ mod recovery_tests {
         (nvenc(cycle).0, Session { s, floor: false })
     }
 
+    /// Losses `period` frames apart, `lost` frames each, against a client that acknowledges
+    /// what it decoded clean, the anchor that ended a loss included. Its feedback arrives
+    /// `delay` frames late. Returns the frames a wave or an IDR answered.
+    fn close_losses(period: i64, lost: i64, delay: i64) -> Vec<i64> {
+        let mut s = stub_session(Codec::H265, 128);
+        s.ltr_frames = crate::nvenc_core::LTR_FRAMES;
+        let (mut prev, mut clean, mut last, mut mask) = (None::<i64>, false, None::<i64>, 0u16);
+        let mut acks: Vec<(i64, Acked)> = Vec::new();
+        let mut asks: Vec<(i64, (i64, i64))> = Vec::new();
+        let mut fell = Vec::new();
+        for f in 0..120i64 {
+            if let Some(&(_, a)) = acks.iter().rev().find(|(at, _)| *at <= f) {
+                (s.confirmed, s.reference_floor) = (Some(a), Some(a));
+            }
+            for (_, (first, to)) in asks.iter().filter(|(at, _)| *at == f) {
+                if !s.invalidate_ref_frames(*first, *to) {
+                    s.force_kf = true;
+                }
+            }
+            let p = encode(&mut s).expect("the stub driver accepts every picture");
+            let fresh = p.idr_hint || p.anchor;
+            if f > 0 && (p.idr_hint || p.mark != WaveMark::None) {
+                fell.push(f);
+            }
+            if (40..100).contains(&f) && (f - 40) % period < lost {
+                continue;
+            }
+            let follows = prev.is_some_and(|p| p + 1 == f);
+            if let Some(p) = prev.filter(|_| !follows && !fresh) {
+                asks.push((f + delay, (p + 1, f - 1)));
+            }
+            prev = Some(f);
+            clean = fresh || (follows && clean);
+            if !clean {
+                continue;
+            }
+            mask = match last.map(|l| f - l) {
+                Some(d @ 1..=16) => ((u32::from(mask) << d) | 1 << (d - 1)) as u16,
+                _ => 0,
+            };
+            last = Some(f);
+            acks.push((f + delay, Acked { last: f, mask }));
+        }
+        fell
+    }
+
+    /// A second of losses a few frames apart heals on anchors alone: each loss still finds a
+    /// picture the client confirmed.
+    #[test]
+    fn a_run_of_close_losses_keeps_its_anchor() {
+        for delay in 1..=2 {
+            for (period, lost) in [(5, 2), (6, 2), (7, 2), (7, 3)] {
+                let fell = close_losses(period, lost, delay);
+                assert!(fell.is_empty(), "{period}/{lost} at {delay}: {fell:?}");
+            }
+        }
+    }
+
     /// A client no wave heals: a loss with no anchor arms no wave and is the caller's keyframe.
     #[test]
     fn a_client_no_wave_heals_gets_the_keyframe() {
@@ -2278,6 +2358,34 @@ mod recovery_tests {
         assert_eq!(s.wave, None);
         s.wave_heals = true;
         assert!(s.invalidate_ref_frames(0, 0), "a wave is armed");
+    }
+
+    /// Distrusted references anchor nothing, so a wave answers a loss, or the caller's
+    /// keyframe where no wave heals. A frame the client confirms from the distrust on ends it.
+    #[test]
+    fn distrust_ends_when_the_client_confirms_a_later_frame() {
+        let mut s = stub_session(Codec::H265, 128);
+        for _ in 0..4 {
+            encode(&mut s).expect("a frame");
+        }
+        s.distrust();
+        s.wave_heals = false;
+        assert!(!s.invalidate_ref_frames(3, 3), "no anchor and no wave");
+        s.wave_heals = true;
+        s.confirmed = Some(Acked { last: 3, mask: 0 });
+        assert!(s.invalidate_ref_frames(3, 3));
+        assert!(
+            s.wave.is_some() && !s.pending_anchor,
+            "a wave, not an anchor"
+        );
+        assert_eq!(
+            s.distrusted,
+            Some(4),
+            "frame 3 was coded before the distrust"
+        );
+        s.confirmed = Some(Acked { last: 4, mask: 0 });
+        s.invalidate_ref_frames(3, 3);
+        assert_eq!(s.distrusted, None);
     }
 
     /// A wave's start frame the driver refuses: the wave must not move on without its sweep,
@@ -2297,12 +2405,12 @@ mod recovery_tests {
 
         s.force_kf = true;
         s.pending_anchor = true;
-        s.distrusted = true;
+        s.distrust();
         REFUSE.set(1);
         assert!(encode(&mut s).is_err());
-        assert!(s.force_kf && s.pending_anchor && s.distrusted);
+        assert!(s.force_kf && s.pending_anchor && s.distrusted.is_some());
         assert!(encode(&mut s).expect("the retry").idr_hint);
-        assert!(!s.force_kf && !s.pending_anchor && !s.distrusted);
+        assert!(!s.force_kf && !s.pending_anchor && s.distrusted.is_none());
 
         // A plain frame under confirmed references marks a long-term slot.
         s.reference_floor = Some(Acked {
@@ -2434,13 +2542,13 @@ mod recovery_tests {
         encode(&mut s).expect("the opening IDR");
         assert!(s.invalidate_ref_frames(0, 0), "a wave is armed");
         encode(&mut s).expect("the wave's start");
-        (s.pending_anchor, s.distrusted, s.session_async) = (true, true, true);
+        (s.pending_anchor, s.distrusted, s.session_async) = (true, Some(1), true);
         (s.force_kf, s.subframe_broken) = (true, true);
         s.close(|_| ());
         assert!(s.handle().is_null() && !s.inited() && s.opening());
         assert!(s.pending().is_empty() && s.bitstreams().is_empty());
         assert!(s.wave.is_none() && s.wave_span.is_none() && s.ltr_slots.is_empty());
-        assert!(!s.pending_anchor && !s.distrusted && !s.session_async);
+        assert!(!s.pending_anchor && s.distrusted.is_none() && !s.session_async);
         assert_eq!(s.frame_idx, 2, "the next open continues the wire index");
         assert!(s.force_kf && s.subframe_broken);
     }

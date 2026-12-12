@@ -42,6 +42,8 @@ pub(crate) struct Asker<'a> {
     pub joins: bool,
     /// A browser: it lands on the seat's browser plane, not its native port.
     pub browser: bool,
+    /// It dialed the box's ML-DSA-87 certificate, so it gets the seat host's ML-DSA-87 pin.
+    pub pq: bool,
 }
 
 /// Whether a connect for `account` plays on the host that was asked, the box's own session,
@@ -163,10 +165,11 @@ fn watch_landing(seat: Seat) {
     }
 }
 
-/// `seat`'s browser plane as its host's `/webtransport` answers, `None` when it doesn't. Blocking.
+/// `seat`'s browser plane as its host's `/webtransport` answers, `None` when it doesn't within
+/// [`super::STATUS_TIMEOUT`]: the dial holds a session permit while it asks. Blocking.
 fn browser_plane(seat: &Seat) -> Option<serde_json::Value> {
     let call = crate::mgmt::owner::Forwarded::get("webtransport".into());
-    match super::forward(seat, call) {
+    match super::forward_within(seat, call, super::STATUS_TIMEOUT) {
         Some(crate::mgmt::owner::Answer::Reply(200, _, body)) => serde_json::from_slice(&body).ok(),
         _ => None,
     }
@@ -242,8 +245,12 @@ fn decide(
     let Some((seat, seat_no)) = seat else {
         return Placement::Refuse(RejectReason::SeatUnavailable);
     };
-    let Some(pin) = seat
-        .fingerprint
+    let pin = if asker.pq {
+        &seat.pq_fingerprint
+    } else {
+        &seat.fingerprint
+    };
+    let Some(pin) = pin
         .clone()
         .filter(|_| seat.runtime.state == RuntimeState::Running)
     else {
@@ -265,6 +272,7 @@ fn decide(
         seat.native_port
     };
     Placement::Redirect(Redirect {
+        rollover: String::new(),
         addr: String::new(),
         port,
         profile: profile_id.to_string(),
@@ -375,7 +383,33 @@ mod tests {
             follows_redirects: follows,
             joins,
             browser: false,
+            pq: false,
         }
+    }
+
+    /// A device that dialed the box on ML-DSA-87 is sent to the seat host's ML-DSA-87
+    /// certificate; a seat whose ML-DSA-87 pin isn't known yet can't take it.
+    #[test]
+    fn an_ml_dsa_dial_gets_the_seat_s_ml_dsa_pin() {
+        let pq = Asker {
+            pq: true,
+            ..asker(true, false)
+        };
+        let mut s = seat(RuntimeState::Running);
+        assert_eq!(
+            decide("kid", &pq, true, on(&s), &[], None),
+            Placement::Refuse(RejectReason::SeatUnavailable)
+        );
+        s.pq_fingerprint = Some("cd".repeat(32));
+        let Placement::Redirect(r) = decide("kid", &pq, true, on(&s), &[], None) else {
+            panic!("a running seat with both pins is redirected to");
+        };
+        assert_eq!(r.pin, "cd".repeat(32));
+        let p256 = asker(true, false);
+        let Placement::Redirect(r) = decide("kid", &p256, true, on(&s), &[], None) else {
+            panic!("a P-256 dial is redirected to");
+        };
+        assert_eq!(r.pin, PIN);
     }
 
     /// A browser lands on its seat's browser plane; a seat with no browser port has none to

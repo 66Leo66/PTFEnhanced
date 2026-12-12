@@ -49,10 +49,10 @@ pub(crate) use discovery::{
 };
 pub(crate) use heads::list_monitors;
 pub(crate) use splash::run as splash_run;
-pub(crate) use steam_launch::{is_steam_launch, launch_into_session};
+pub(crate) use steam_launch::{flatpak_with_args, is_steam_launch, launch_into_session};
 pub(crate) use takeover::{
-    cancel_pending_restore, held_takeover, preflight_takeover_privilege, release_autologin_mask,
-    release_takeover, restore_takeover_now, restore_takeover_on_startup,
+    box_left_idled_session, cancel_pending_restore, held_takeover, preflight_takeover_privilege,
+    release_autologin_mask, release_takeover, restore_takeover_now, restore_takeover_on_startup,
     schedule_restore_tv_session, start_restore_worker, takeover_privilege_verdict, HeldTakeover,
 };
 use {argv::*, bind::*, discovery::*, dropins::*, spawn::*, steam_launch::*, takeover::*, wsi::*};
@@ -78,6 +78,9 @@ pub struct GamescopeDisplay {
     cmd: Option<String>,
     /// Set before `create`. Gamescope cannot enable HDR live, so this is part of the reuse key.
     hdr: bool,
+    /// The size the picture has on the client's glass ([`VirtualDisplay::set_display_mm`]).
+    /// Not a reuse key: a running gamescope takes another size.
+    display_mm: Option<(u16, u16)>,
     /// `None` falls through to bare spawn. Must not be read from the process env.
     route: Option<crate::GamescopeRoute>,
     /// Bare-spawn only (`design/gamescope-multiuser.md`). Managed/attach stay shared-plane.
@@ -180,6 +183,10 @@ impl VirtualDisplay for GamescopeDisplay {
         self.hdr = on;
     }
 
+    fn set_display_mm(&mut self, mm: Option<(u16, u16)>) {
+        self.display_mm = mm;
+    }
+
     fn hdr(&self) -> bool {
         // Reuse key: a kept SDR spawn has no HDR flags; handing it to HDR would negotiate PQ over SDR.
         self.hdr
@@ -230,7 +237,7 @@ impl VirtualDisplay for GamescopeDisplay {
         self.ownership() == DisplayOwnership::Spawned
     }
 
-    fn kept_display_alive(&mut self, node_id: u32) -> bool {
+    fn kept_display_alive(&mut self, node_id: u32, _output_name: Option<&str>) -> bool {
         // Nested gamescope dies with its game. `false` makes the registry recreate instead of a ~10 s
         // first-frame retry on a dead node.
         gamescope_node_present(node_id)
@@ -242,7 +249,18 @@ impl VirtualDisplay for GamescopeDisplay {
     }
 
     fn resize_kept(&mut self, seat: Option<&str>, mode: Mode) -> bool {
-        self.can_resize_kept() && resize_kept_output(seat, mode)
+        if !self.can_resize_kept() {
+            return false;
+        }
+        stop_unwatched_session();
+        // The size first, so Steam fits its interface to the new mode on the new screen.
+        set_output_size(seat, self.display_mm);
+        resize_kept_output(seat, mode)
+    }
+
+    fn rejoin_kept(&mut self, seat: Option<&str>) {
+        stop_unwatched_session();
+        set_output_size(seat, self.display_mm);
     }
 
     fn set_join_live(&mut self, on: bool) {
@@ -264,8 +282,9 @@ impl VirtualDisplay for GamescopeDisplay {
         &mut self,
         _name: &str,
         node_id: u32,
-    ) -> Result<Option<crate::backend::SessionCastParts>> {
-        Ok(Some((node_id, None, Box::new(()))))
+    ) -> Result<Option<crate::backend::SessionCast>> {
+        let cast = (node_id, None, Box::new(()) as Box<dyn Send>);
+        Ok(Some(crate::backend::SessionCast::Live(cast)))
     }
 
     fn create(&mut self, mode: Mode) -> Result<VirtualOutput> {
@@ -284,9 +303,11 @@ impl VirtualDisplay for GamescopeDisplay {
                          and relaunching it would end the owner's stream"
                     );
                 }
-                let out = create_managed_session(&client, mode, self.hdr)?;
+                let out = create_managed_session(&client, mode, self.hdr, self.display_mm)?;
+                // A joiner looks at a session sized for its owner's screen.
                 if !self.join_live {
                     takeover().owner = self.client_fp;
+                    tell_box_session_size(self.display_mm);
                 }
                 // Idling autologin leaves the CRTC configured. The hold cannot ride
                 // `pending_restore`: this route is `SessionManaged`, so the registry never picks
@@ -294,7 +315,14 @@ impl VirtualDisplay for GamescopeDisplay {
                 managed_darken_acquire(exclusive);
                 Ok(out)
             }
-            Some(crate::GamescopeRoute::Attach { node }) => create_attach(&node, mode, self.hdr),
+            Some(crate::GamescopeRoute::Attach { node }) => {
+                let out = create_attach(&node, mode, self.hdr, self.display_mm)?;
+                // A node the operator named is not ours to describe.
+                if !self.join_live && attaches_box_session(&node) {
+                    tell_box_session_size(self.display_mm);
+                }
+                Ok(out)
+            }
             // No resolver on this path: bare spawn, the ladder default.
             Some(crate::GamescopeRoute::Spawn) | None => self.create_spawn(mode, exclusive),
         })
@@ -303,21 +331,25 @@ impl VirtualDisplay for GamescopeDisplay {
 
 impl GamescopeDisplay {
     /// Bare headless gamescope at `mode`, running [`VirtualDisplay::set_launch_command`]. The
-    /// output owns the process. `exclusive` is the topology `create` sampled.
+    /// output owns the process. `exclusive` is the topology `create` sampled. Our held managed
+    /// session stops first ([`stop_unwatched_session`]), which also frees Steam's one instance.
     fn create_spawn(&mut self, mode: Mode, exclusive: bool) -> Result<VirtualOutput> {
         // Diagnostic only: warns on known-deadlock-prone versions.
         check_gamescope_version();
+        stop_unwatched_session();
         // Resolve once before the gate and hand the same answer to [`spawn`]. Gating on `self.cmd`
         // alone while spawn fell back to `PUNKTFUNK_GAMESCOPE_APP` would pass `--steam` with no
         // instance free.
         let app = resolved_spawn_app(self.cmd.as_deref());
         let steam = app.as_deref().is_some_and(is_steam_launch);
+        // The desktop's Steam this launch asked to quit: the spawn's teardown starts it again.
+        let mut freed_desktop_steam = false;
         if steam {
             // No attach degrade here: a box without takeover privilege fails with the actionable error.
             stop_autologin_sessions()
                 .context("dedicated Steam launch needs the box's gaming session freed")?;
             // Desktop Steam holds the instance too; autologin stop cannot see it.
-            free_desktop_steam()?;
+            freed_desktop_steam = free_desktop_steam()?;
         } else if free_box_session_for_exclusive(steam, exclusive) {
             // Best-effort: on Game Mode the autologin session is DRM master, so Exclusive needs it
             // gone. A refusal costs the dark screen, not the game.
@@ -331,9 +363,22 @@ impl GamescopeDisplay {
         }
         let inst = SPAWN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let log = spawn_log_path(inst);
-        let child = spawn(mode, app, inst, self.hdr, self.isolation.as_ref())?;
+        let child = spawn(
+            mode,
+            app,
+            inst,
+            self.hdr,
+            self.display_mm,
+            self.isolation.as_ref(),
+        )
+        .inspect_err(|_| {
+            if freed_desktop_steam {
+                give_desktop_steam_back();
+            }
+        })?;
         let mut proc = GamescopeProc {
             child,
+            freed_desktop_steam,
             log: log.clone(),
             relay: self
                 .isolation
@@ -394,13 +439,30 @@ impl GamescopeDisplay {
     }
 }
 
+/// Whether an attach to `node` is to the box's own session, which the host may re-mode.
+fn attaches_box_session(node: &str) -> bool {
+    node.trim().eq_ignore_ascii_case("auto")
+}
+
+/// Tell the box's Game Mode session the size its picture has on the client's screen. A session
+/// the host just launched has it from its flags; one reused at its mode does not. A session
+/// on a real display keeps that display's size.
+fn tell_box_session_size(mm: Option<(u16, u16)>) {
+    set_output_size(seat_in(Scope::Box).as_deref(), mm);
+}
+
 /// Capture + inject an already-running gamescope; no lifecycle ownership. `auto` is the box's own
-/// session, set to `mode` first.
-fn create_attach(node: &str, mode: Mode, hdr: bool) -> Result<VirtualOutput> {
-    let auto = node.trim().eq_ignore_ascii_case("auto");
+/// session, set to `mode` first and told `mm`, the client's screen size.
+fn create_attach(
+    node: &str,
+    mode: Mode,
+    hdr: bool,
+    mm: Option<(u16, u16)>,
+) -> Result<VirtualOutput> {
+    let auto = attaches_box_session(node);
     let node_id: u32 = if auto {
         // Headless box: game-mode resolution is ours. Skip and the client gets the box default.
-        ensure_box_gamescope_mode(mode, hdr)?
+        ensure_box_gamescope_mode(mode, hdr, mm)?
     } else {
         node.parse()
             .context("PUNKTFUNK_GAMESCOPE_NODE must be a node id or 'auto'")?
@@ -440,17 +502,24 @@ fn attach_output(node_id: u32, mode: Mode, own: bool) -> VirtualOutput {
         input_output: None,
         seat: None,
         pid: None,
+        deferred_cast: None,
     }
 }
 
 /// Host-managed session at the client's mode, state in [`Takeover::managed`]. Reuse if mode and
-/// node are live; otherwise relaunch — a managed session is never resized in place.
-fn create_managed_session(client: &str, mode: Mode, hdr: bool) -> Result<VirtualOutput> {
+/// node are live; otherwise relaunch — a managed session is never resized in place. A launch
+/// is told `mm`, the client's screen size; another size alone never relaunches.
+fn create_managed_session(
+    client: &str,
+    mode: Mode,
+    hdr: bool,
+    mm: Option<(u16, u16)>,
+) -> Result<VirtualOutput> {
     // Not a bare clear: cancel also waits out a restore that already popped (`keep_alive=off` is
     // 0 s debounce).
     cancel_pending_restore();
     if steamos_session_present() {
-        return create_managed_session_steamos(mode, hdr);
+        return create_managed_session_steamos(mode, hdr, mm);
     }
     // Gated on the idled takeover, not an adopted DM stop: live takeovers leave the DM up, and the
     // idle drop-in is what armed this. Skip and capture loss relaunches game mode over the booting
@@ -504,7 +573,7 @@ fn create_managed_session(client: &str, mode: Mode, hdr: bool) -> Result<Virtual
             "gamescope: managed takeover unavailable — degrading to ATTACH (mirroring the box's \
              own game-mode session)"
         );
-        let node_id = ensure_box_gamescope_mode(mode, hdr)?;
+        let node_id = ensure_box_gamescope_mode(mode, hdr, mm)?;
         return Ok(attach_output(node_id, mode, true));
     }
     // Desktop Steam also holds the instance; SESSION_UNIT's own Steam is exempt via cgroup.
@@ -542,7 +611,7 @@ fn create_managed_session(client: &str, mode: Mode, hdr: bool) -> Result<Virtual
     }
     takeover().owe_once(TakeoverStep::StopSession);
     // Holding nothing: `launch_session` stops the old unit first, so discovery sees one node.
-    let node_id = match launch_session(client, SESSION_UNIT, mode, hdr) {
+    let node_id = match launch_session(client, SESSION_UNIT, mode, hdr, mm) {
         Ok(id) => id,
         Err(e) => {
             if !session_unit_running() {
@@ -581,7 +650,8 @@ fn managed_session_matches(mode: Mode, hdr: bool) -> bool {
 }
 
 /// Box-level session: restore is this module's (`schedule_restore_tv_session`), so
-/// [`DisplayOwnership::SessionManaged`] — the registry does not pool it.
+/// [`DisplayOwnership::SessionManaged`] — the registry does not pool it. Its keepalive counts
+/// the session as a [`ManagedViewer`].
 fn managed_output(node_id: u32, mode: Mode) -> VirtualOutput {
     VirtualOutput {
         node_id,
@@ -589,7 +659,7 @@ fn managed_output(node_id: u32, mode: Mode) -> VirtualOutput {
         preferred_mode: Some((mode.width, mode.height, mode.refresh_hz)),
         // The session's own launcher starts gamescope, with `-r` in whole hertz.
         refresh_mhz: Some(mode.refresh_hz.saturating_mul(1000)),
-        keepalive: Box::new(()),
+        keepalive: Box::new(ManagedViewer::new()),
         ownership: DisplayOwnership::SessionManaged,
         reused_gen: None,
         pool_gen: None,
@@ -598,6 +668,7 @@ fn managed_output(node_id: u32, mode: Mode) -> VirtualOutput {
         input_output: None,
         seat: None,
         pid: None,
+        deferred_cast: None,
     }
 }
 
@@ -665,7 +736,11 @@ fn home_free_mib() -> Option<u64> {
 
 /// SteamOS: PATH-shim + drop-in, restart `gamescope-session.target`. Restart kills any prior
 /// gamescope, so discovery sees one node. Same-mode reconnect reuses.
-fn create_managed_session_steamos(mode: Mode, hdr: bool) -> Result<VirtualOutput> {
+fn create_managed_session_steamos(
+    mode: Mode,
+    hdr: bool,
+    mm: Option<(u16, u16)>,
+) -> Result<VirtualOutput> {
     // One launch at a time, through the restart and the node wait: a second connect that
     // restarted the target meanwhile would kill this session and hand its own node to this wait.
     // The session-plus path takes the same guard.
@@ -697,7 +772,7 @@ fn create_managed_session_steamos(mode: Mode, hdr: bool) -> Result<VirtualOutput
     let shim_dir = write_headless_shim()?;
     // Owed before the drop-in exists: a crash from here on still owes the box its panel.
     let owed_here = t.owe_once(TakeoverStep::RestoreSteamos);
-    if let Err(e) = write_steamos_dropin(&shim_dir, mode, hdr) {
+    if let Err(e) = write_steamos_dropin(&shim_dir, mode, hdr, mm) {
         if owed_here {
             t.settle(|s| matches!(s, TakeoverStep::RestoreSteamos));
         }
@@ -815,7 +890,7 @@ fn await_steamos_node(
 /// the box's own autologin unit. Never spawn a competing one. Steam restarts only on a real change.
 /// A unit that exits after the restart ends the wait, as the 45 s deadline does. Each restart is
 /// the host's, so it never counts toward Game Mode's crash reset.
-fn ensure_box_gamescope_mode(mode: Mode, hdr: bool) -> Result<u32> {
+fn ensure_box_gamescope_mode(mode: Mode, hdr: bool, mm: Option<(u16, u16)>) -> Result<u32> {
     let target = (mode.width, mode.height);
     // Three-state: collapsing unknown with a known size would restart the box's session.
     let size = box_output_size(Scope::Box);
@@ -916,7 +991,7 @@ fn ensure_box_gamescope_mode(mode: Mode, hdr: bool) -> Result<u32> {
     // our patched gamescope.
     let owed_here = takeover().owe_once(TakeoverStep::RemoveSessionDropin);
     let mut bound = match write_gamescope_bin_wrapper()
-        .and_then(|w| write_session_plus_dropin(&w, mode, hdr, WsiPlan::resolve()))
+        .and_then(|w| write_session_plus_dropin(&w, mode, hdr, mm, WsiPlan::resolve()))
     {
         Ok(true) => {
             tracing::info!(
@@ -1007,21 +1082,15 @@ fn running_autologin_gamescope_unit() -> Option<String> {
         .map(|u| u.to_string())
 }
 
-/// Steam first, asked to quit: a SIGKILL mid-write loses `config.vdf` or `registry.vdf`. Then
-/// SIGKILL, not SIGTERM: on NVIDIA, gamescope's SIGTERM shutdown can leave every later
+/// Steam first, given `steam_wait` to quit ([`quit_steam_in`]) behind a paused session script.
+/// Then SIGKILL, not SIGTERM: on NVIDIA, gamescope's SIGTERM shutdown can leave every later
 /// `vkCreateDevice` failing until reboot, and SIGKILL does not. Then `stop` + `reset-failed` so
 /// relaunch is clean. The run it ends is the host's, so Game Mode's crash counters forget it.
-fn kill_unit(unit: &str) {
-    if let Some(pid) = steam_pid_in_unit(unit) {
-        if !shut_steam_down(pid, STEAM_STOP_WAIT) {
-            tracing::warn!(
-                unit,
-                pid,
-                secs = STEAM_STOP_WAIT.as_secs(),
-                "gamescope: Steam did not quit when asked — killing its session anyway"
-            );
-        }
-    }
+/// The shutdown restore has 20 s for all of it: only a takeover and a switch wait
+/// [`STEAM_SHUTDOWN_WAIT`].
+fn kill_unit(unit: &str, steam_wait: Duration) {
+    pause_session_script(unit);
+    quit_steam_in(unit, steam_wait);
     // All three budgeted: this runs on disconnect restore and on shutdown, where the whole
     // sequence has `SHUTDOWN_RESTORE_GRACE` (`native.rs`) before it gives up. Three unbounded
     // `systemctl` calls against a busy user manager spend that budget on their own.
@@ -1038,6 +1107,60 @@ fn kill_unit(unit: &str) {
         UNIT_VERB_BUDGET,
     );
     forget_host_short_sessions();
+}
+
+/// Swap a display manager's Game Mode unit for the loaded idle drop-in, inside its login. The
+/// login waits on the unit with `systemctl --wait start`, which returns once the unit is down
+/// with no job queued; the display manager then logs into its default session, the desktop after
+/// a one-off Game Mode. So nothing here may stop the unit outside a job: the session script is
+/// paused before Steam quits, and one restart job (the drop-in's SIGKILL) replaces it.
+/// `try-restart`, so a unit the box stopped meanwhile stays stopped. A host that dies in
+/// between leaves the script paused: the units are owed before this runs, and the hand-back
+/// restarts a paused one ([`takeover::runs_idle_placeholder`]).
+fn idle_unit(unit: &str) {
+    if !pause_session_script(unit) {
+        tracing::warn!(
+            unit,
+            "gamescope: the box's session script did not pause — its login ends if Steam quits \
+             before the restart"
+        );
+    }
+    quit_steam_in(unit, STEAM_SHUTDOWN_WAIT);
+    host_session_verb("try-restart", unit);
+}
+
+/// Pause `unit`'s session script: `SIGSTOP` to the main process. Left running, it reacts to
+/// Steam quitting: it SIGTERMs gamescope, counts a short run, and exits, which stops the unit
+/// outside any job. `false` when systemd signalled nothing. The stop that follows ends a paused
+/// script, and so does a hand-back's restart.
+fn pause_session_script(unit: &str) -> bool {
+    crate::proc::status_within(
+        Command::new("systemctl").args([
+            "--user",
+            "kill",
+            "--kill-who=main",
+            "--signal=SIGSTOP",
+            unit,
+        ]),
+        UNIT_VERB_BUDGET,
+    )
+    .is_ok_and(|s| s.success())
+}
+
+/// Ask the Steam in `unit` to quit and give it `wait`: a SIGKILL mid-write loses `config.vdf`
+/// or `registry.vdf`, and a running game its save.
+fn quit_steam_in(unit: &str, wait: Duration) {
+    let Some(pid) = steam_pid_in_unit(unit) else {
+        return;
+    };
+    if !shut_steam_down(pid, wait) {
+        tracing::warn!(
+            unit,
+            pid,
+            secs = wait.as_secs(),
+            "gamescope: Steam did not quit when asked — killing its session anyway"
+        );
+    }
 }
 
 /// Point the libei injector at the EIS socket of the gamescope in `scope` (it reads the relay
@@ -1163,11 +1286,18 @@ pub(crate) fn stream_existing_output(
         // the node either way — nothing to report.
         cursor_mode: None,
         keepalive: Box::new(()),
+        deferred: None,
     })
 }
 
 /// Transient `--user` unit at `mode`. Blocks until the PipeWire node appears; timeout stops the unit.
-fn launch_session(client: &str, unit_name: &str, mode: Mode, hdr: bool) -> Result<u32> {
+fn launch_session(
+    client: &str,
+    unit_name: &str,
+    mode: Mode,
+    hdr: bool,
+    mm: Option<(u16, u16)>,
+) -> Result<u32> {
     if !std::path::Path::new(SESSION_PLUS_BIN).exists() {
         anyhow::bail!(
             "{SESSION_PLUS_BIN} is missing — the host-managed session needs gamescope-session-plus \
@@ -1219,7 +1349,7 @@ fn launch_session(client: &str, unit_name: &str, mode: Mode, hdr: bool) -> Resul
             .chain(xkb_setenv_args())
             .chain(discovery::reaper_path_env().map(|path| format!("--setenv=PATH={path}")))
             .collect();
-        let flags = our_flags(hdr, game);
+        let flags = our_flags(hdr, game, mm);
         let mut cmd = Command::new("systemd-run");
         cmd.args(session_unit_args(
             unit_name, client, mode, game, &offered, &wrapper, &flags, env,
@@ -1354,7 +1484,12 @@ fn unit_gone(unit: &str) -> bool {
 }
 
 fn stop_session(unit_name: &str) {
-    kill_unit(unit_name);
+    stop_session_within(unit_name, STEAM_STOP_WAIT);
+}
+
+/// [`stop_session`], with `steam_wait` for Steam to quit ([`kill_unit`]).
+fn stop_session_within(unit_name: &str, steam_wait: Duration) {
+    kill_unit(unit_name, steam_wait);
     let _ = std::fs::remove_file(ei_socket_file());
     for sentinel in POWER_SENTINELS {
         let _ = std::fs::remove_file(sentinel);
@@ -1394,6 +1529,48 @@ mod tests {
             std::env::var("PATH").unwrap_or_default()
         );
         (fake, path)
+    }
+
+    /// Idling a display manager's Game Mode unit never stops it outside a job, or its login's
+    /// `systemctl --wait start` returns and the DM logs into its default session. `try-restart`
+    /// leaves a unit the box stopped meanwhile stopped.
+    #[test]
+    fn idling_a_dm_unit_pauses_its_script_then_restarts_it_in_one_job() {
+        let name = "idling_a_dm_unit_pauses_its_script_then_restarts_it_in_one_job";
+        let (fake, path) = fake_systemctl(name);
+        crate::fake::in_child(module_path!(), name, &[("PATH", &path)], || {
+            const UNIT: &str = "gamescope-session-plus@ogui-steam.service";
+            idle_unit(UNIT);
+            assert_eq!(
+                crate::fake::home_lines("systemctl-calls"),
+                [
+                    format!("--user kill --kill-who=main --signal=SIGSTOP {UNIT}"),
+                    format!("--user try-restart {UNIT}"),
+                ]
+            );
+        });
+        let _ = std::fs::remove_dir_all(&fake);
+    }
+
+    /// The session script is paused before anything else of a kill: running, it SIGTERMs
+    /// gamescope the moment Steam quits, ahead of the SIGKILL.
+    #[test]
+    fn a_kill_pauses_the_session_script_first() {
+        let name = "a_kill_pauses_the_session_script_first";
+        let (fake, path) = fake_systemctl(name);
+        crate::fake::in_child(module_path!(), name, &[("PATH", &path)], || {
+            kill_unit(SESSION_UNIT, STEAM_STOP_WAIT);
+            assert_eq!(
+                crate::fake::home_lines("systemctl-calls"),
+                [
+                    format!("--user kill --kill-who=main --signal=SIGSTOP {SESSION_UNIT}"),
+                    format!("--user kill --signal=SIGKILL {SESSION_UNIT}"),
+                    format!("--user stop {SESSION_UNIT}"),
+                    format!("--user reset-failed {SESSION_UNIT}"),
+                ]
+            );
+        });
+        let _ = std::fs::remove_dir_all(&fake);
     }
 
     /// A restart systemd refuses hands the box back at once with systemd's word, and no node

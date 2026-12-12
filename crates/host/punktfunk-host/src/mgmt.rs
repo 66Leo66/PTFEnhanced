@@ -44,6 +44,7 @@ mod gpu;
 mod hooks;
 mod host;
 mod library;
+mod library_changes;
 mod locks;
 mod native;
 mod own_account;
@@ -55,6 +56,7 @@ mod person_session;
 mod pipes;
 mod plugin_access;
 mod plugin_channel;
+mod plugin_net;
 mod plugins;
 mod profiles;
 mod scope;
@@ -268,10 +270,10 @@ pub async fn run(
         .token
         .filter(|t| !t.trim().is_empty())
         .context("management API has no token — internal error: prepare_serve must provide one")?;
-    // Native identity (the cert clients already pin). Client cert optional:
+    // Native identities, picked per client as on the QUIC plane. Client cert optional:
     // a paired client presents a fingerprint; a browser presents none and
     // uses the bearer. See `require_auth`.
-    let tls = crate::https::server_config_optional_client(&identity.cert_pem, &identity.key_pem)
+    let tls = crate::https::server_config_optional_client(identity.certs()?)
         .context("management API TLS config")?;
     tracing::info!(
         addr = %opts.bind,
@@ -560,6 +562,7 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
         .routes(routes!(steam::list_steam_entries, steam::set_steam_entries))
         .routes(routes!(library::get_library))
         .routes(routes!(library::get_library_page))
+        .routes(routes!(library_changes::stream_library_changes))
         .routes(routes!(library::list_library_scanners))
         .routes(routes!(library::set_library_scanner))
         .routes(routes!(library::set_library_entry_hidden))
@@ -632,7 +635,7 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
         .routes(routes!(plugin_channel::attach))
         .routes(routes!(plugins::ingest_plugin_logs))
         // GET and POST share the path — one `routes!` (same-path merge). The plugin lane
-        // reaches these two only; the overview and the decision stay admin by allowlist.
+        // reaches these two and `net/*`; the overview and the decision stay admin by allowlist.
         .routes(routes!(
             plugin_access::get_plugin_access_requests,
             plugin_access::request_plugin_access
@@ -640,6 +643,20 @@ fn api_router_parts() -> (Router<Arc<MgmtState>>, utoipa::openapi::OpenApi) {
         .routes(routes!(plugin_access::get_plugin_access))
         .routes(routes!(plugin_access::decide_plugin_access))
         .routes(routes!(plugin_access::release_plugin_access))
+        .routes(routes!(plugin_net::get_net_tree))
+        .routes(routes!(plugin_net::change_net))
+        // A chunk is up to 8 MiB, past axum's 2 MB default. Each plugin's pipe serves this same
+        // router, so the limit holds there too.
+        .merge(
+            OpenApiRouter::new()
+                .routes(routes!(
+                    plugin_net::read_net_file,
+                    plugin_net::write_net_file
+                ))
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::plugins::netfs::MAX_CHUNK,
+                )),
+        )
         .routes(routes!(emulators::get_emulators))
         .routes(routes!(emulators::get_emulator_registry))
         .routes(routes!(emulators::install_emulator))

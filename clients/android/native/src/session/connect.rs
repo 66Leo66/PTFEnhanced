@@ -87,13 +87,37 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeTakeLastErr
 /// persists it (Keystore-wrapped) and only calls this again when the store is genuinely empty.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeGenerateIdentity<'local>(
-    mut env: EnvUnowned<'local>,
+    env: EnvUnowned<'local>,
     _this: JObject<'local>,
 ) -> JString<'local> {
-    let out = match punktfunk_core::quic::endpoint::generate_identity() {
+    minted(env, punktfunk_core::quic::endpoint::generate_identity())
+}
+
+/// `NativeBridge.nativeGenerateIdentityMldsa87(): String` — mint this device's ML-DSA-87 identity,
+/// in [`Java_io_unom_punktfunk_kit_NativeBridge_nativeGenerateIdentity`]'s form. Kotlin keeps it
+/// beside the P-256 one and hands both to `nativeConnect`; pairing stays on the P-256 one.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeGenerateIdentityMldsa87<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+) -> JString<'local> {
+    minted(
+        env,
+        punktfunk_core::quic::endpoint::generate_identity_mldsa87(),
+    )
+}
+
+/// A minted identity as `"<certPem>\n-----PUNKTFUNK-KEY-----\n<keyPem>"`, or `""` (logged).
+fn minted<'local, E: std::fmt::Display>(
+    mut env: EnvUnowned<'local>,
+    identity: Result<(String, String), E>,
+) -> JString<'local> {
+    let out = match identity {
         Ok((cert, key)) => format!("{cert}\n-----PUNKTFUNK-KEY-----\n{key}"),
         Err(e) => {
-            log::error!("nativeGenerateIdentity failed: {e}");
+            log::error!("identity not minted: {e}");
             String::new()
         }
     };
@@ -303,6 +327,28 @@ fn device_label(name: Option<String>) -> Option<String> {
     non_empty(name.map(|s| s.trim().to_string()))
 }
 
+/// The ML-DSA-87 half of a request: `Some(None)` with no identity. `None` for a pin with no
+/// identity to dial it on, or one that is not 64 hex.
+fn pq_trust_of(
+    (cert, key): (String, String),
+    pin_hex: &str,
+    confirmed: bool,
+) -> Option<Option<punktfunk_core::client::PqTrust>> {
+    use punktfunk_core::client::{PqPin, PqTrust};
+    let held = match pin_hex {
+        "" => None,
+        hex => Some(parse_hex32(hex)?),
+    };
+    let host_pin = held.map(|p| match confirmed {
+        true => PqPin::Confirmed(p),
+        false => PqPin::Pending(p),
+    });
+    match identity_of(cert, key) {
+        Some(identity) => Some(Some(PqTrust { identity, host_pin })),
+        None => host_pin.is_none().then_some(None),
+    }
+}
+
 /// The persistent identity as `(cert, key)` PEMs; anonymous unless both are present.
 fn identity_of(cert: String, key: String) -> Option<(String, String)> {
     if cert.is_empty() || key.is_empty() {
@@ -391,6 +437,19 @@ struct ConnectRequest {
     /// Empty ⇒ TOFU; else 64-hex SHA-256 of the host cert (mismatch ⇒ 0).
     #[serde(default)]
     pin_hex: String,
+    /// This device's ML-DSA-87 identity, both or neither: a connect on `cert_pem` offers it,
+    /// and a host that takes the offer moves this device's pin to it (`nativePqPin`).
+    #[serde(default)]
+    pq_cert_pem: String,
+    #[serde(default)]
+    pq_key_pem: String,
+    /// The host's ML-DSA-87 pin as `nativePqPin` gave it, 64 hex, or empty. Dialed first, on
+    /// `pq_cert_pem`.
+    #[serde(default)]
+    pq_pin_hex: String,
+    /// The saved pin was confirmed: a connect on it that fails does not fall back to `pin_hex`.
+    #[serde(default)]
+    pq_pin_confirmed: bool,
     /// 0 = host default.
     #[serde(default)]
     bitrate_kbps: u32,
@@ -475,6 +534,12 @@ struct ConnectRequest {
     /// none.
     #[serde(default)]
     host_screen: String,
+    /// The size the picture has on the glass, in millimetres
+    /// ([`ConnectParams::display_mm`]); `0` on either side is unknown.
+    #[serde(default)]
+    display_width_mm: u16,
+    #[serde(default)]
+    display_height_mm: u16,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -681,6 +746,10 @@ fn connect(
         cert_pem: cert,
         key_pem: key,
         pin_hex,
+        pq_cert_pem,
+        pq_key_pem,
+        pq_pin_hex,
+        pq_pin_confirmed,
         bitrate_kbps,
         pyrowave_bpp_x100,
         compositor_pref,
@@ -710,6 +779,8 @@ fn connect(
         view_width,
         view_height,
         host_screen,
+        display_width_mm,
+        display_height_mm,
     } = req;
     // Which shell asked, for the host's `handshake complete` line. Set before the dial: core reads
     // it once the host says it parses the block.
@@ -721,6 +792,12 @@ fn connect(
     let profile = non_empty(profile);
     let device_name = device_label(device_name);
     let identity = identity_of(cert, key);
+    let Some(pq) = pq_trust_of((pq_cert_pem, pq_key_pem), &pq_pin_hex, pq_pin_confirmed) else {
+        log::error!("nativeConnect: an ML-DSA-87 pin with no identity, or not 64 hex");
+        // The saved pin can't be dialed, and a new pairing replaces it: say so, not "unreachable".
+        note_error(&punktfunk_core::error::PunktfunkError::Crypto);
+        return 0;
+    };
     // Slice-progressive parts, by decoder truth (Kotlin's FEATURE_PartialFrame probe), or forced
     // on by `debug.punktfunk.force_parts` for a decoder that may take BUFFER_FLAG_PARTIAL_FRAME
     // input without declaring the feature.
@@ -809,6 +886,7 @@ fn connect(
         name: device_name, // Kotlin's `deviceName()` — the host's approval-list / trust-store label
         pin,    // Some → Crypto on host-fp mismatch
         identity, // owned (cert, key) PEM, or None (anonymous)
+        pq,
         preset,
         profile,
         // An older Qualcomm display HAL (sm8150's `SelectCscType`) shows full-range BT.709 as
@@ -817,6 +895,8 @@ fn connect(
         studio_range,
         view: view_of(view_width.into(), view_height.into()),
         screen_wish: ScreenWish::parse(&host_screen),
+        display_mm: (display_width_mm > 0 && display_height_mm > 0)
+            .then_some((display_width_mm, display_height_mm)),
         // Handshake budget from Kotlin: `CONNECT_TIMEOUT_MS`, or `REQUEST_ACCESS_TIMEOUT_MS` for
         // "request access" (the host parks the connection until the operator approves the device).
         // No `cancel`: Kotlin drops the result (`HostServices.Ticket`) rather than abort the dial;
@@ -850,7 +930,7 @@ fn connect(
                 mic: Default::default(),
                 #[cfg(target_os = "android")]
                 pad_audio: Default::default(),
-                // A fresh session is never muted (mute is per-session UI state, not a setting).
+                // The app seeds the mute the player last left (`nativeSetMicMuted`) before the capture opens.
                 mic_muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 access_seq: std::sync::atomic::AtomicU32::new(0),
                 // Reported by Kotlin at `surfaceCreated` and on every resize after it.
@@ -964,6 +1044,28 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeHostFingerp
         .unwrap_or_default();
     env.with_env(|env| env.new_string(out))
         .resolve::<LogErrorAndDefault>()
+}
+
+/// `NativeBridge.nativePqPin(handle): ByteArray?` — the host's ML-DSA-87 pin this connect
+/// learned: 33 bytes, `1` (pending: the next connect dials it) or `2` (confirmed: this connect
+/// ran on it), then the pin. Save it beside the host. Null: nothing learned, keep what is saved.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativePqPin<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> JByteArray<'local> {
+    use punktfunk_core::client::PqPin;
+    let learned = SESSIONS.get(handle).and_then(|s| s.client.pq_pin);
+    let out = learned.map(|pin| match pin {
+        PqPin::Pending(fp) => (1u8, fp),
+        PqPin::Confirmed(fp) => (2u8, fp),
+    });
+    env.with_env(|env| match out {
+        Some((state, fp)) => env.byte_array_from_slice(&[&[state][..], &fp[..]].concat()),
+        None => Ok(JByteArray::default()),
+    })
+    .resolve::<LogErrorAndDefault>()
 }
 
 /// Report whether the keyed session started on a screen another device opened and sized.
@@ -1104,10 +1206,24 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSessionWake
     })
 }
 
-/// `NativeBridge.nativePair(host, port, certPem, keyPem, pin, name): String` — run the SPAKE2 PIN
-/// ceremony, presenting our persistent identity. On success returns the host's verified fingerprint
-/// (64-hex) to persist + pin; on any failure (wrong PIN / MITM / host reject / unreachable) returns
-/// `""` (logged). Blocking — Kotlin calls it off the UI thread.
+/// What a pairing gave, as the JNI pairing calls return it: the host's fingerprint, 64 hex.
+/// With the host's ML-DSA-87 pin, a space, `1` (pending) or `2` (confirmed) as `nativePqPin`
+/// says it, a space and the pin, 64 hex.
+fn paired_answer(paired: punktfunk_core::client::PairedHost) -> String {
+    use punktfunk_core::client::PqPin;
+    match paired.pq {
+        None => hex(&paired.host),
+        Some(PqPin::Pending(pin)) => format!("{} 1 {}", hex(&paired.host), hex(&pin)),
+        Some(PqPin::Confirmed(pin)) => format!("{} 2 {}", hex(&paired.host), hex(&pin)),
+    }
+}
+
+/// `NativeBridge.nativePair(host, port, certPem, keyPem, pqCertPem, pqKeyPem, pin, name): String`
+/// — run the SPAKE2 PIN ceremony, presenting our persistent identity and offering the
+/// ML-DSA-87 one when both its PEMs are given. Returns [`paired_answer`]: the host's verified
+/// fingerprint to persist and pin, and its ML-DSA-87 pin. `""` on any failure (wrong PIN,
+/// MITM, host reject, unreachable), with the cause in `nativeTakeLastError`. Blocking: Kotlin
+/// calls it off the UI thread.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativePair<'local>(
@@ -1117,6 +1233,8 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativePair<'local
     port: jint,
     cert_pem: JString<'local>,
     key_pem: JString<'local>,
+    pq_cert_pem: JString<'local>,
+    pq_key_pem: JString<'local>,
     pin: JString<'local>,
     name: JString<'local>,
 ) -> JString<'local> {
@@ -1127,6 +1245,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativePair<'local
         let host = g(env, &host);
         let cert = g(env, &cert_pem);
         let key = g(env, &key_pem);
+        let pq = identity_of(g(env, &pq_cert_pem), g(env, &pq_key_pem));
         let pin = g(env, &pin);
         let name = g(env, &name);
 
@@ -1138,11 +1257,12 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativePair<'local
                 &host,
                 port as u16,
                 (&cert, &key), // borrowed identity
+                pq.as_ref().map(|(cert, key)| (cert.as_str(), key.as_str())),
                 &pin,
                 &name,
                 Duration::from_secs(60),
             ) {
-                Ok(host_fp) => hex(&host_fp),
+                Ok(paired) => paired_answer(paired),
                 Err(e) => {
                     // Crypto error == wrong PIN / MITM; anything else == transport/host reject.
                     // The token lets Kotlin say WHICH (`nativeTakeLastError`).
@@ -1257,10 +1377,11 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeSetStreamPo
     })
 }
 
-/// `NativeBridge.nativeRequestAccess(host, port, certPem, keyPem, pinHex, name): String` — ask
-/// for access with no PIN and wait for the host's operator. `pinHex` is the advertised
-/// fingerprint, `""` to trust on first use. Returns the host fingerprint (64-hex) to persist as
-/// paired, or `""` with the cause in `nativeTakeLastError`. Never streams. Blocking.
+/// `NativeBridge.nativeRequestAccess(host, port, certPem, keyPem, pqCertPem, pqKeyPem, pinHex,
+/// name): String` — ask for access with no PIN and wait for the host's operator, offering the
+/// ML-DSA-87 identity when both its PEMs are given. `pinHex` is the advertised fingerprint.
+/// Returns [`paired_answer`] to persist as paired, or `""` with the cause in
+/// `nativeTakeLastError`. Never streams. Blocking.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRequestAccess<'local>(
@@ -1270,6 +1391,8 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRequestAcce
     port: jint,
     cert_pem: JString<'local>,
     key_pem: JString<'local>,
+    pq_cert_pem: JString<'local>,
+    pq_key_pem: JString<'local>,
     pin_hex: JString<'local>,
     name: JString<'local>,
 ) -> JString<'local> {
@@ -1280,6 +1403,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRequestAcce
         let host = g(env, &host);
         let cert = g(env, &cert_pem);
         let key = g(env, &key_pem);
+        let pq = identity_of(g(env, &pq_cert_pem), g(env, &pq_key_pem));
         let pin = punktfunk_core::fp::parse_hex32(&g(env, &pin_hex));
         let name = g(env, &name);
 
@@ -1291,12 +1415,13 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeRequestAcce
                 &host,
                 port as u16,
                 (&cert, &key),
+                pq.as_ref().map(|(cert, key)| (cert.as_str(), key.as_str())),
                 pin,
                 &name,
                 pf_client_core::trust::REQUEST_ACCESS_TIMEOUT,
                 None,
             ) {
-                Ok(host_fp) => hex(&host_fp),
+                Ok(paired) => paired_answer(paired),
                 Err(e) => {
                     log::error!("nativeRequestAccess to {host}:{port} failed: {e}");
                     note_error(&e);
@@ -1781,6 +1906,34 @@ mod decoder_tests {
         for (name, input, want) in rows {
             assert_eq!(device_label(input), want, "{name}");
         }
+    }
+
+    /// A saved ML-DSA-87 pin needs the identity it is dialed on, and 64 hex; the flag says
+    /// whether it was confirmed.
+    #[test]
+    fn an_ml_dsa_pin_needs_its_identity() {
+        use punktfunk_core::client::PqPin;
+        let pin = "ab".repeat(32);
+        let read = |c: &str, hex: &str, confirmed| {
+            let held = pq_trust_of((c.to_string(), c.to_string()), hex, confirmed);
+            held.map(|t| t.map(|t| t.host_pin))
+        };
+        assert_eq!(read("", "", false), Some(None), "none at all");
+        assert_eq!(
+            read("pem", "", false),
+            Some(Some(None)),
+            "an identity, no pin yet"
+        );
+        assert_eq!(
+            read("pem", &pin, false),
+            Some(Some(Some(PqPin::Pending([0xab; 32]))))
+        );
+        assert_eq!(
+            read("pem", &pin, true),
+            Some(Some(Some(PqPin::Confirmed([0xab; 32]))))
+        );
+        assert_eq!(read("", &pin, false), None, "a pin with no identity");
+        assert_eq!(read("pem", "abc", false), None, "not 64 hex");
     }
 
     #[test]

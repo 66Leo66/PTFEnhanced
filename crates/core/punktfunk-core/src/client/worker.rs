@@ -63,6 +63,8 @@ pub(crate) struct ClientShared {
     /// Re-picks the source address of the socket the session runs on after the device's path
     /// changed. Every dial replaces it: a redirect dials twice and keeps the second.
     pub(crate) reconnect: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Ends the data pump's wait between datagrams ([`Self::wake_pump`]). Every dial replaces it.
+    pub(crate) pump_wake: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// The host answered `Pending`: its operator is deciding about this device.
     pub(crate) pending: AtomicBool,
     /// Keyframe asks sent; the pump drains them per report window as the ABR recovery signal.
@@ -174,6 +176,7 @@ impl ClientShared {
             feedback: Mutex::default(),
             feedback_tx: std::sync::OnceLock::new(),
             reconnect: Mutex::new(None),
+            pump_wake: Mutex::new(None),
             pending: AtomicBool::new(false),
             recovery_kf: AtomicU32::new(0),
             starved_kf: AtomicU32::new(0),
@@ -226,27 +229,72 @@ impl ClientShared {
         }
     }
 
+    /// End the data pump's wait, so a timer armed on another thread runs on its 1 ms clock
+    /// from now: an ask's next copy, a freeze, a deferred RFI.
+    pub(crate) fn wake_pump(&self) {
+        if let Some(wake) = self.pump_wake.lock().unwrap().as_ref() {
+            wake();
+        }
+    }
+
+    /// Fold one recovery event under the lock and send what it asks for. A `report` makes the
+    /// driver's gate live from the first one; the pump's tick then asks for it. A step that
+    /// leaves the tick something to do by a deadline wakes the pump.
+    pub(crate) fn recovery_step(
+        &self,
+        ev: super::RecoveryEvent,
+        report: bool,
+    ) -> super::recovery::RecoveryStep {
+        use crate::packet::{FLAG_SOF, USER_FLAG_RECOVERY_ANCHOR as ANCHOR};
+        let restart = matches!(ev, super::RecoveryEvent::Decoded(d)
+            if d.keyframe || d.flags & (u32::from(FLAG_SOF) | ANCHOR) != 0);
+        let (step, armed, held) = {
+            let mut r = self.recovery.lock().unwrap();
+            if report {
+                r.engage(self.frames_dropped.load(Ordering::Relaxed));
+            }
+            let was = r.pending();
+            let held = r.holding();
+            let step = r.step(ev, Instant::now());
+            (step, !was && r.pending(), held)
+        };
+        if armed {
+            self.wake_pump();
+        }
+        // An IDR or an anchor that leaves the freeze up is one the decoder could not use.
+        if restart && held {
+            let ack = self.feedback.lock().unwrap().lifted(!step.hold);
+            if let Some(fb) = ack {
+                self.send_feedback(&fb);
+            }
+        }
+        super::send_recovery(self, step.ask);
+        step
+    }
+
     /// Ask for a keyframe, counted in `recovery_kf`. Every keyframe ask leaves here or through
-    /// [`Self::ask_starved_keyframe`], so these two count them.
-    pub(crate) fn ask_keyframe(&self) {
+    /// [`Self::ask_starved_keyframe`], so these two count them. `failed` names the anchor
+    /// that did not repair the decoder: the host reads it as no echo of that anchor's loss.
+    pub(crate) fn ask_keyframe(&self, failed: Option<u32>) {
         self.recovery_kf.fetch_add(1, Ordering::Relaxed);
-        self.send_keyframe_ask();
+        self.send_keyframe_ask(failed);
     }
 
     /// [`Self::ask_keyframe`] for an ask no lost frame stands behind, counted in `starved_kf`
     /// instead.
     pub(crate) fn ask_starved_keyframe(&self) {
         self.starved_kf.fetch_add(1, Ordering::Relaxed);
-        self.send_keyframe_ask();
+        self.send_keyframe_ask(None);
     }
 
-    fn send_keyframe_ask(&self) {
+    fn send_keyframe_ask(&self, failed: Option<u32>) {
         let fb = self
             .feedback
             .lock()
             .unwrap()
-            .ask(None, true, Instant::now());
+            .ask(failed.map(|a| (a, a)), true, Instant::now());
         self.send_feedback(&fb);
+        self.wake_pump();
     }
 
     /// Ask the host to send a frame's missing shards again.
@@ -255,16 +303,20 @@ impl ClientShared {
         self.send_feedback(&ask);
     }
 
-    /// The decoder took frame `index`. A whole AU decoded clean is acknowledged; an anchor
-    /// ends its gap without an ask.
+    /// The decoder took frame `index`. A whole AU decoded clean is acknowledged, unless the
+    /// freeze is up; an anchor ends its gap without an ask.
     pub(crate) fn decoder_took(&self, index: u32, flags: u32, whole: bool) {
-        if flags & crate::packet::USER_FLAG_RECOVERY_ANCHOR != 0 {
-            self.recovery.lock().unwrap().anchored(index);
-        }
+        let held = {
+            let mut r = self.recovery.lock().unwrap();
+            if flags & crate::packet::USER_FLAG_RECOVERY_ANCHOR != 0 {
+                r.anchored(index);
+            }
+            r.holding()
+        };
         if !whole {
             return;
         }
-        let ack = self.feedback.lock().unwrap().decoded(index, flags);
+        let ack = self.feedback.lock().unwrap().decoded(index, flags, held);
         if let Some(fb) = ack {
             self.send_feedback(&fb);
         }
@@ -279,6 +331,7 @@ impl ClientShared {
             .unwrap()
             .ask(Some((first, last)), false, Instant::now());
         self.send_feedback(&ask);
+        self.wake_pump();
     }
 }
 

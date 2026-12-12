@@ -172,6 +172,14 @@ impl AuSection {
         self.u64_at(off).store(v, Ordering::Relaxed);
     }
 
+    pub fn load_u32(&self, off: usize) -> u32 {
+        self.u32_at(off).load(Ordering::Relaxed)
+    }
+
+    pub fn load_u64(&self, off: usize) -> u64 {
+        self.u64_at(off).load(Ordering::Relaxed)
+    }
+
     pub fn add_u32(&self, off: usize, n: u32) -> u32 {
         self.u32_at(off).fetch_add(n, Ordering::Relaxed) + n
     }
@@ -257,6 +265,9 @@ impl EncodeSession {
         section.store_u32(offset_of!(AuHeader, generation), generation);
         section.store_u32(offset_of!(AuHeader, wire_seq_base), request.wire_seq_base);
         section.store_u32(offset_of!(AuHeader, encoder_state), au::ENCODER_CLOSED);
+        // Before the thread starts and the open reply goes, so the host never sends a floor op
+        // that the cells would then overtake.
+        section.store_u32(offset_of!(AuHeader, reads_ack_cells), 1);
         Self {
             request,
             section,
@@ -276,6 +287,22 @@ impl EncodeSession {
     /// Everything queued, in order.
     pub fn take_ctl(&self) -> Vec<Ctl> {
         lock(&self.ctl).drain(..).collect()
+    }
+
+    /// What a thread opens: the request, at the rate the section says is encoding. A reset
+    /// reopens here, and the request's own rate is stale once the host retargeted.
+    pub fn open_request(&self) -> SetEncodeRequest {
+        let applied = self
+            .section
+            .load_u32(offset_of!(AuHeader, applied_bitrate_kbps));
+        SetEncodeRequest {
+            bitrate_kbps: if applied == 0 {
+                self.request.bitrate_kbps
+            } else {
+                applied
+            },
+            ..self.request
+        }
     }
 
     /// Install the running thread; whatever it displaces is handed back to stop with no lock

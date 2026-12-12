@@ -19,9 +19,10 @@
 #   }
 #
 # The host is fundamentally a per-user, in-graphical-session service (it drives the live
-# compositor, PipeWire and the desktop portals), so it ships as a `systemd.user` unit. Enable it
-# for a session with `systemctl --user enable --now punktfunk-host` (or set `autoStart = true` for a
-# headless appliance with `users.users.<u>.linger = true`).
+# compositor, PipeWire and the desktop portals), so it ships as a `systemd.user` unit. The module
+# starts host and console together: at every desktop login with `desktopSession = true`, at every
+# login with `autoStart = true` (and `users.users.<u>.linger = true` for a headless appliance).
+# Otherwise run `systemctl --user enable --now punktfunk-host punktfunk-web`.
 self:
 {
   config,
@@ -186,6 +187,9 @@ in
 
           This is the declarative equivalent of the `scripts/punktfunk-host-desktop-session.conf`
           drop-in the deb/rpm document for the same route.
+
+          The web console starts with the host at every desktop login too (`web.enable`), but is
+          not bound to the session: it keeps running through a compositor restart.
         '';
       };
 
@@ -261,7 +265,7 @@ in
           Open the host's inbound ports. Native punktfunk always: UDP 9777 (QUIC control and
           media), 9778 (browser streaming) + 5353 (mDNS), TCP 47990 (mgmt API). With
           `gamestream = true` also TCP 47984/47989/48010 and UDP 47998/47999/48000. With
-          `services.punktfunk.seats.enable` also UDP 9779-9786, the seats a door redirects to and
+          `services.punktfunk.seats.enable` also UDP 9779-9794, the seats a door redirects to and
           their browser streaming.
         '';
       };
@@ -370,6 +374,9 @@ in
           Start the console automatically in every user's graphical session (adds it to the user
           `default.target`). Follows the host's `autoStart` by default — for a login-less appliance,
           enable lingering for the user as well.
+
+          Independent of this option, `host.desktopSession` starts the console at every desktop
+          login, so a host that starts by itself always has its console.
         '';
       };
     };
@@ -587,8 +594,8 @@ in
         source = "${cfg.host.package}/bin/punktfunk-encode-worker";
         capabilities = "cap_sys_nice=ep";
         owner = "root";
-        # The worker runs with AT_SECURE 0, so the GPU loaders read the caller's environment: only
-        # the host's users get it. `punktfunk` holds `host.users`; on a seats box `punktfunk-games`
+        # The store binary runs with AT_SECURE 0 and raises CPU and GPU queue priority: only the
+        # host's users get it. `punktfunk` holds `host.users`; on a seats box `punktfunk-games`
         # holds them and every seat user, and each seat's unit carries it for its own session.
         # Readable: the host pins the wrapper's inode by fd.
         group = if cfg.seats.enable then "punktfunk-games" else "punktfunk";
@@ -741,7 +748,11 @@ in
       systemd.user.services.punktfunk-web-init.unitConfig.ConditionUser = userScope;
       systemd.user.services.punktfunk-web = {
         unitConfig.ConditionUser = userScope;
-        wantedBy = optional cfg.web.autoStart "default.target";
+        # Wherever the module starts the host, it starts the console. Wanted only: it holds no
+        # compositor connection, so it is not `partOf` the session as the host is.
+        wantedBy =
+          optional cfg.web.autoStart "default.target"
+          ++ optional cfg.host.desktopSession "graphical-session.target";
         # Where both listeners bind (`web.bind`).
         environment.PUNKTFUNK_UI_BIND = cfg.web.bind;
         # The packaged list starts with host.env, where web-init.sh writes a PUNKTFUNK_UI_BIND that
@@ -808,7 +819,7 @@ in
 
       systemd.packages = [ cfg.seats.package ];
       systemd.tmpfiles.packages = [ cfg.seats.package ];
-      # The seats' pad fence; its helper resolves the seat user with getent.
+      # The udev rule for seat pads; its helper resolves the seat user with getent.
       services.udev.packages = [ cfg.seats.package ];
       services.udev.path = [ pkgs.getent ];
       # Each seat's /dev/uinput is a CUSE device the supervisor makes through /dev/cuse.
@@ -906,7 +917,7 @@ in
       networking.firewall.allowedUDPPortRanges = mkIf cfg.host.openFirewall [
         {
           from = 9779;
-          to = 9786;
+          to = 9794;
         }
       ];
     })

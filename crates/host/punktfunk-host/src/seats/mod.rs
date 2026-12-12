@@ -10,6 +10,7 @@ pub(crate) mod events;
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) mod lifecycle;
 pub(crate) mod placement;
+pub(crate) mod sent;
 #[cfg(target_os = "linux")]
 pub(crate) mod session_switch;
 
@@ -261,11 +262,32 @@ fn shared(
     snap
 }
 
-/// The next [`snapshot`] reads afresh: a seat was just started or stopped.
+/// The last [`recent_ledger`] read.
+static LEDGER: Mutex<Cache> = Mutex::new(Cache {
+    epoch: 0,
+    last: None,
+});
+
+/// Held while one caller reads the ledger afresh.
+static LISTING: Mutex<()> = Mutex::new(());
+
+/// The ledger, at most [`FRESH`] old, with no seat host asked: which host a call goes to. A
+/// burst shares one supervisor read, so it never meets the supervisor's connection limit.
+/// Blocking.
+pub(crate) fn recent_ledger() -> Arc<Snapshot> {
+    if !has_supervisor() {
+        return Arc::default();
+    }
+    shared(&LEDGER, &LISTING, ledger)
+}
+
+/// The next [`snapshot`] and [`recent_ledger`] read afresh: a seat was just started or stopped.
 pub(crate) fn invalidate() {
-    let mut cache = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    cache.epoch += 1;
-    cache.last = None;
+    for cache in [&LAST, &LEDGER] {
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.epoch += 1;
+        cache.last = None;
+    }
 }
 
 /// Each running seat's `/status`, `None` where its host didn't answer. The hosts are asked at
@@ -328,21 +350,57 @@ pub(crate) fn other_client_on_a_seat(fp_hex: &str) -> bool {
     any_on_a_seat(|o| !crate::session_status::is_client(&o.client, fp_hex)).unwrap_or(true)
 }
 
-/// Whether `fp_hex` streams on a seat; `None` when a seat can't say. Blocking, as [`snapshot`].
-pub(crate) fn plays_on_a_seat(fp_hex: &str) -> Option<bool> {
-    any_on_a_seat(|o| crate::session_status::is_client(&o.client, fp_hex))
-}
-
-/// [`plays_on_a_seat`], `None` once `deadline` has passed. A supervisor that accepts and never
-/// answers would hold a caller for minutes, and the startup sweep is one.
-pub(crate) fn plays_on_a_seat_by(fp_hex: &str, deadline: Instant) -> Option<bool> {
+/// Whether `fp_hex` streams on the seat `seat_id`, the one the door sent it to; `None` when that
+/// seat's host or the ledger can't say. No other seat is asked: the player on a seat controls
+/// that seat's host, and so what it lists. Blocking, as [`snapshot`].
+pub(crate) fn plays_on(seat_id: &str, fp_hex: &str) -> Option<bool> {
     if !in_play() {
         return Some(false);
     }
+    on_seat(&list().ok()?, seat_id, fp_hex, occupants)
+}
+
+/// Whether `ask` lists `fp_hex` on the seat `seat_id` of `seats`. A seat that is gone or not
+/// running has nobody on it.
+fn on_seat(
+    seats: &[pf_seats::Seat],
+    seat_id: &str,
+    fp_hex: &str,
+    ask: impl FnOnce(&pf_seats::Seat) -> Option<Vec<Occupant>>,
+) -> Option<bool> {
+    let running = seats
+        .iter()
+        .find(|s| s.id.as_str() == seat_id && s.runtime.state == pf_seats::RuntimeState::Running);
+    let Some(seat) = running else {
+        return Some(false);
+    };
+    let who = ask(seat)?;
+    Some(
+        who.iter()
+            .any(|o| crate::session_status::is_client(&o.client, fp_hex)),
+    )
+}
+
+/// The running seat whose host lists `fp_hex`, every seat asked; `None` when no seat that
+/// answered does. Only the startup sweep asks this, on a door with no redirect record file yet.
+/// Blocking, as [`snapshot`].
+fn listing_seat(fp_hex: &str) -> Option<String> {
+    ask_who(&list().ok()?).into_iter().find_map(|(id, who)| {
+        who?.iter()
+            .any(|o| crate::session_status::is_client(&o.client, fp_hex))
+            .then_some(id)
+    })
+}
+
+/// `ask`'s answer, `None` once `deadline` has passed. A supervisor that accepts and never
+/// answers would hold a caller for minutes, and the startup sweep is one.
+fn by<T: Send + 'static>(
+    deadline: Instant,
+    ask: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let fp = fp_hex.to_owned();
     std::thread::spawn(move || {
-        let _ = tx.send(plays_on_a_seat(&fp));
+        let _ = tx.send(ask());
     });
     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .ok()
@@ -476,20 +534,109 @@ fn stop_on(seat: &pf_seats::Seat, path: &str) -> bool {
         .is_ok()
 }
 
-/// `call` on `seat`'s host's API, for the door and the console's proxy. `None` when the seat
-/// host doesn't answer. A tail has no deadline: it ends when the caller lets go.
-pub(crate) fn forward(
+/// Calls one caller has on one seat host at once, each on a blocking thread.
+const TURNS: usize = 4;
+
+/// Who calls a seat host. Each caller has its own [`TURNS`] on each host.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Caller {
+    /// The operator's console, and the door's own calls for it.
+    Admin,
+    /// A paired device, by fingerprint.
+    Device(String),
+    /// A person session, by profile.
+    Person(String),
+    /// A plugin's own token by plugin id, `""` for the runner's shared token.
+    Plugin(String),
+    /// The box checking a person session's token on its seat host, by profile.
+    SessionCheck(String),
+}
+
+/// Each (host, caller)'s turns, kept while one is held or awaited.
+type Gates = BTreeMap<(crate::mgmt::owner::Target, Caller), Arc<tokio::sync::Semaphore>>;
+static GATES: Mutex<Gates> = Mutex::new(BTreeMap::new());
+
+/// One caller's place in one seat host's [`TURNS`]. The blocking closure that makes the call
+/// owns it, so a request that ends early frees no turn while its call still runs.
+pub(crate) struct Turn {
+    host: crate::mgmt::owner::Target,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// A turn for `caller` on `host`, after the calls ahead of it. `None` when every turn stays
+/// taken for [`PROXY_TIMEOUT`]: that host isn't answering. A call may wait that long for its
+/// turn, then as long again for its answer.
+pub(crate) async fn turn(host: crate::mgmt::owner::Target, caller: Caller) -> Option<Turn> {
+    turn_within(host, caller, PROXY_TIMEOUT).await
+}
+
+async fn turn_within(
+    host: crate::mgmt::owner::Target,
+    caller: Caller,
+    wait: Duration,
+) -> Option<Turn> {
+    let gate = {
+        let mut gates = GATES.lock().unwrap_or_else(|e| e.into_inner());
+        // A gate only the map holds has no turn taken and no caller waiting.
+        gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+        let gate = gates
+            .entry((host.clone(), caller))
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(TURNS)));
+        Arc::clone(gate)
+    };
+    let permit = tokio::time::timeout(wait, gate.acquire_owned())
+        .await
+        .ok()?
+        .ok()?;
+    Some(Turn {
+        host,
+        _permit: permit,
+    })
+}
+
+/// `call` on `seat`'s host's API, its answer read up to `limit` bytes: the door's and the
+/// console's calls. `None` when the seat host doesn't answer, or `seat` isn't `turn`'s host.
+pub(crate) fn forward_in(
+    seat: &pf_seats::Seat,
+    call: crate::mgmt::owner::Forwarded,
+    turn: &Turn,
+    limit: u64,
+) -> Option<crate::mgmt::owner::Answer> {
+    let holds = match &turn.host {
+        crate::mgmt::owner::Target::Owner => seat.kind.is_owner(),
+        crate::mgmt::owner::Target::Seat(id) => seat.id.as_str() == id,
+    };
+    if !holds {
+        return None;
+    }
+    send_to(seat, call, PROXY_TIMEOUT, limit)
+}
+
+/// [`forward_in`] with no turn, answered within `timeout`: for this module's own threads, one
+/// call at a time each, and for a placement's short question.
+fn forward_within(
+    seat: &pf_seats::Seat,
+    call: crate::mgmt::owner::Forwarded,
+    timeout: Duration,
+) -> Option<crate::mgmt::owner::Answer> {
+    send_to(seat, call, timeout, crate::ctl::client::RAW_BODY_LIMIT)
+}
+
+/// [`forward_within`], answered within [`PROXY_TIMEOUT`].
+fn forward(
     seat: &pf_seats::Seat,
     call: crate::mgmt::owner::Forwarded,
 ) -> Option<crate::mgmt::owner::Answer> {
     forward_within(seat, call, PROXY_TIMEOUT)
 }
 
-/// [`forward`], answered within `timeout` rather than [`PROXY_TIMEOUT`].
-pub(crate) fn forward_within(
+/// `call` on `seat`'s host. A tail's answer starts within the seat client's head deadline and
+/// then has none: it ends when the caller lets go.
+fn send_to(
     seat: &pf_seats::Seat,
     call: crate::mgmt::owner::Forwarded,
     timeout: Duration,
+    limit: u64,
 ) -> Option<crate::mgmt::owner::Answer> {
     use crate::mgmt::owner::Answer;
     let stream = call.stream;
@@ -501,7 +648,7 @@ pub(crate) fn forward_within(
     if stream {
         return Some(Answer::Stream(status, content_type, tail_body(body)));
     }
-    let bytes = crate::ctl::client::read_capped(body, crate::ctl::client::RAW_BODY_LIMIT).ok()?;
+    let bytes = crate::ctl::client::read_capped(body, limit).ok()?;
     Some(Answer::Reply(status, content_type, bytes))
 }
 
@@ -577,6 +724,32 @@ mod tests {
         assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 
+    /// A caller's calls to one host take four turns at most. The next waits and is refused while
+    /// all four stay taken. Another caller and another host have turns of their own, and a turn
+    /// handed back is free again.
+    #[tokio::test]
+    async fn a_caller_s_calls_past_its_turns_wait_and_are_refused() {
+        use super::{turn_within, Caller, TURNS};
+        use crate::mgmt::owner::Target;
+        let host = || Target::Seat("c0ffee0c0ffee0c0ffee0c0ffee0c0ff".into());
+        let me = || Caller::Device("c0ffee".into());
+        let wait = std::time::Duration::from_millis(20);
+        let mut held = Vec::new();
+        for _ in 0..TURNS {
+            held.push(turn_within(host(), me(), wait).await.expect("a free turn"));
+        }
+        assert!(turn_within(host(), me(), wait).await.is_none(), "all taken");
+        let admin = turn_within(host(), Caller::Admin, wait).await;
+        assert!(admin.is_some(), "another caller");
+        let owner = turn_within(Target::Owner, me(), wait).await;
+        assert!(owner.is_some(), "another host");
+        held.pop();
+        assert!(
+            turn_within(host(), me(), wait).await.is_some(),
+            "handed back"
+        );
+    }
+
     #[test]
     fn only_the_callers_own_seat_sessions_leave_the_box_free() {
         let fp = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
@@ -618,5 +791,40 @@ mod tests {
         assert_eq!(seen_on(&seats, mine), None, "seat-2 may have it");
         seats.insert("seat-1".to_string(), on);
         assert_eq!(seen_on(&seats, mine), Some(true), "seen on seat-1");
+    }
+
+    /// Only the seat the door sent a device to holds it. Another seat that lists the device is
+    /// never asked, and a sent seat that stopped has nobody.
+    #[test]
+    fn a_seat_the_device_was_not_sent_to_never_holds_it() {
+        let fp = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+        let (sent, other) = (
+            "0123456789abcdef0123456789abcdef",
+            "fedcba9876543210fedcba9876543210",
+        );
+        let row = |id: &str, state: &str| -> pf_seats::Seat {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "name": "Kid", "account": "pf_seat", "display_slot": 12,
+                "native_port": 9778, "mgmt_port": 47992, "runtime": { "state": state },
+            }))
+            .unwrap()
+        };
+        let lists = |seat: &pf_seats::Seat| {
+            let client = if seat.id.as_str() == other {
+                &fp[..12]
+            } else {
+                "112233445566"
+            };
+            Some(vec![Occupant {
+                client: client.into(),
+                name: None,
+            }])
+        };
+        let seats = [row(sent, "running"), row(other, "running")];
+        assert_eq!(super::on_seat(&seats, sent, fp, lists), Some(false));
+        assert_eq!(super::on_seat(&seats, other, fp, lists), Some(true));
+        assert_eq!(super::on_seat(&seats, sent, fp, |_| None), None, "silent");
+        let stopped = [row(sent, "stopped"), row(other, "running")];
+        assert_eq!(super::on_seat(&stopped, sent, fp, lists), Some(false));
     }
 }

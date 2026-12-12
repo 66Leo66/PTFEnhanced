@@ -1,6 +1,6 @@
 [package]
 name = "punktfunk-client-windows"
-description = "Native Windows punktfunk/1 client — WinUI 3 (windows-reactor) shell, SDL3 gamepads; streaming runs in the spawned punktfunk-session binary"
+description = "Native Windows punktfunk/2 client — WinUI 3 (windows-reactor) shell, SDL3 gamepads; streaming runs in the spawned punktfunk-session binary"
 version.workspace = true
 edition.workspace = true
 # Not workspace-inherited (1.85): windows-reactor at the pinned rev declares rust-version 1.95+
@@ -71,12 +71,16 @@ windows = { workspace = true, features = [
     "libloaderapi",
     "objbase",
     "objidl",
+    # IWICBitmapFrameEncode::Initialize's property bag (app/picture.rs).
+    "ocidl",
     # SetCurrentProcessExplicitAppUserModelID + ShellLink/IShellLinkW.
     "shobjidl_core",
     # SHGetKnownFolderPath: the Desktop the "Create shortcut" writer saves to.
     "shlobj_core",
     "synchapi",
     "winerror",
+    # WIC: profile pictures scaled to the pixels their disc covers (app/picture.rs).
+    "wincodec",
     # Windowing, messages, icons, and the deep-link receiver's message-only window + COPYDATASTRUCT.
     "winuser",
     # Windows Hello profile unlock keys (hello.rs): KeyCredentialManager, its byte buffers and

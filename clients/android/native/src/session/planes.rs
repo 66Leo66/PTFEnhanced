@@ -367,6 +367,29 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeVideoDecode
     })
 }
 
+/// A working decoder outputs its first frame within half a second. The decode loop asks for a
+/// keyframe every 500 ms it owes output (`NO_OUTPUT_PATIENCE`), so five seconds is ten asks: a
+/// lost first keyframe is replaced well before this.
+const NO_PICTURE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `NativeBridge.nativeVideoNoPicture(handle)` — whether the stream's current mode has shown no
+/// picture ([`crate::stats::VideoStats::no_picture`] at `NO_PICTURE_AFTER`): `0` shown or too
+/// soon, `1` frames but no output, `2` every decoder configuration refused. `0` on a `0` handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeVideoNoPicture(
+    _env: EnvUnowned,
+    _this: JObject,
+    handle: jlong,
+) -> jint {
+    jni_guard(crate::stats::PICTURE_SHOWN, || {
+        SESSIONS
+            .get(handle)
+            .map_or(crate::stats::PICTURE_SHOWN, |h| {
+                h.stats.no_picture(NO_PICTURE_AFTER)
+            })
+    })
+}
+
 /// `NativeBridge.nativeVideoDrain(handle, on)` — the background keep-alive's video drain.
 ///
 /// While the app is backgrounded the decode thread is down: its `Surface` was destroyed with the
@@ -852,9 +875,9 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeStopPadAudi
 /// relaxed load per frame there, and takes effect on the very next 10 ms boundary.
 ///
 /// Sticky for the SESSION (the flag lives on the handle, not on the capture), so the mic restart a
-/// surface recreate performs comes back muted with no window for an unmuted frame to escape; a
-/// fresh session always starts unmuted. No-op on `0`. Not android-gated — pure `jni` + an atomic
-/// store, so it links on the host build too.
+/// surface recreate performs comes back muted with no window for an unmuted frame to escape. The
+/// app seeds it at session start from the mute the player last left. No-op on `0`. Not
+/// android-gated — pure `jni` + an atomic store, so it links on the host build too.
 ///
 /// One honest consequence of keeping the stream open: the platform's own recording indicator stays
 /// lit while muted, because the mic really is still open. What stops is the encode and the send —
@@ -938,7 +961,7 @@ mod panel_tests {
     fn a_panel_below_the_stream_is_named() {
         assert_eq!(
             panel_warning(60.0, 120.0, 120, 60).as_deref(),
-            Some("⚠ app capped 60 Hz by the system")
+            Some("⚠ app capped at 60 Hz by the system")
         );
         assert_eq!(
             panel_warning(60.0, 60.0, 120, 60).as_deref(),

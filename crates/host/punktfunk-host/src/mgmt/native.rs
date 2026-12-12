@@ -154,6 +154,30 @@ pub(crate) struct NativeClient {
     // `value_type`: an `Option<u8>` alone generates as `never` in the SDK.
     #[schema(value_type = u32, required = false)]
     preferred_pad_slot: Option<u8>,
+    /// When the device last opened a session, unix seconds. `null` until its first session
+    /// on a host that records it.
+    last_seen_unix: Option<i64>,
+    /// The OS the device last said it runs, such as `macos`, `ios`, `android`, `windows`,
+    /// `linux`, or `web` for a browser. `null` until a client that states it connects.
+    #[schema(example = "android")]
+    platform: Option<String>,
+    /// The algorithm of the key the device proves itself with: `p256`, `p384` or `mldsa87`. A
+    /// device on `p256` moves off it on its next connect from an app or page of 0.49 or newer;
+    /// one that has not moved by 1.0.0 pairs again. Always sent; a host before 0.49 sends none.
+    // `value_type`: a client that decodes strictly still reads an id a newer host adds.
+    #[schema(value_type = String, required = false, example = "mldsa87")]
+    key_algorithm: crate::https::KeyAlgorithm,
+}
+
+/// The algorithm of the key `c`'s device proves itself with: the one it last proved, else
+/// ML-DSA-87 once it holds a pin, else P-256, which every device paired before 0.49 holds.
+fn key_algorithm(c: &PairedClient) -> crate::https::KeyAlgorithm {
+    use crate::https::KeyAlgorithm;
+    let proved = c.key_algorithm.as_deref().and_then(KeyAlgorithm::from_id);
+    proved.unwrap_or(match c.pin {
+        Some(_) => KeyAlgorithm::MlDsa87,
+        None => KeyAlgorithm::P256,
+    })
 }
 
 impl NativeClient {
@@ -162,6 +186,7 @@ impl NativeClient {
     fn from_record(c: PairedClient) -> NativeClient {
         let grants = c.grants.map(|_| stored_grants(&c));
         NativeClient {
+            key_algorithm: key_algorithm(&c),
             access_level: Some(access_level(grants).to_string()),
             name: c.name,
             fingerprint: c.fingerprint,
@@ -170,6 +195,8 @@ impl NativeClient {
             granted_unix: c.granted_unix,
             until_disconnect: c.until_disconnect,
             preferred_pad_slot: c.preferred_pad_slot,
+            last_seen_unix: c.last_seen_unix,
+            platform: c.platform,
         }
     }
 }
@@ -682,6 +709,12 @@ pub(crate) async fn update_native_client_access(
                     until_disconnect: access.until_disconnect,
                     preferred_pad_slot: current.preferred_pad_slot,
                     origin: current.origin,
+                    last_seen_unix: current.last_seen_unix,
+                    platform: current.platform,
+                    pin: current.pin,
+                    next_pin: current.next_pin,
+                    next_pin_proven: current.next_pin_proven,
+                    key_algorithm: current.key_algorithm,
                 });
             Json(NativeClient::from_record(stored)).into_response()
         }
@@ -855,7 +888,7 @@ pub(crate) async fn approve_pending_device(
             tracing::info!(name = %client.name, fingerprint = %client.fingerprint,
                 with_access = access.is_some(),
                 "management API: pending device approved (delegated pairing)");
-            Json(NativeClient::from_record(client)).into_response()
+            Json(NativeClient::from_record(*client)).into_response()
         }
         Ok(crate::native_pairing::ApproveOutcome::NotFound) => api_error_coded(
             StatusCode::NOT_FOUND,
@@ -869,9 +902,9 @@ pub(crate) async fn approve_pending_device(
             let (code, text) = if relayed {
                 (
                     "device_admit_relayed",
-                    "Couldn't admit this device: it came through the web client, where the name \
-                     it sent proves nothing. Arm a PIN bound to its fingerprint instead, then read \
-                     the PIN out to whoever is holding it.",
+                    "Couldn't approve this device — the request came through the web client, so \
+                     its name can't be trusted. Create a PIN for this device and give it to the \
+                     person using it.",
                 )
             } else if unfamiliar_origin {
                 (
@@ -883,9 +916,9 @@ pub(crate) async fn approve_pending_device(
             } else {
                 (
                     "device_admit_internet",
-                    "Couldn't admit this device: it knocked from the internet, where the name it \
-                     sent proves nothing. Arm a PIN bound to its fingerprint instead, then read \
-                     the PIN out to whoever is holding it.",
+                    "Couldn't approve this device — the request came from the internet, so its \
+                     name can't be trusted. Create a PIN for this device and give it to the \
+                     person using it.",
                 )
             };
             api_error_coded(StatusCode::CONFLICT, code, text)

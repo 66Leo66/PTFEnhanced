@@ -102,6 +102,17 @@ class Sc2Capture(
     var onUiKey: ((keyCode: Int, down: Boolean) -> Unit)? = null
 
     /**
+     * UI-mode sink for the input test, which draws every control: the menu pad's parsed state
+     * each time it changes, and whether it is a 2015 pad. A copy the sink may keep, handed over
+     * on the LINK thread.
+     */
+    @Volatile
+    var onUiState: ((state: Sc2Device.State, classic: Boolean) -> Unit)? = null
+
+    /** The state [onUiState] last saw; null re-arms it after the menu pad changes or drops. */
+    private var uiLast: Sc2Device.State? = null
+
+    /**
      * Fired (link thread) when the capture engages or drops — lets the app surface "SC2
      * connected" in the console-UI gate and the Controllers screen.
      */
@@ -257,7 +268,15 @@ class Sc2Capture(
         }
         if (router == null) {
             if (uiIface == NO_IFACE) uiIface = iface
-            if (iface == uiIface) mirrorUi(pad.state)
+            if (iface == uiIface) {
+                mirrorUi(pad.state)
+                val sink = onUiState
+                if (sink != null && pad.state != uiLast) {
+                    val seen = pad.state.copy()
+                    uiLast = seen
+                    sink(seen.copy(), classic)
+                }
+            }
             return
         }
         val wire = pad.wire ?: return claim(router, pad)
@@ -392,6 +411,7 @@ class Sc2Capture(
         uiHeld = HashSet()
         uiStickDir = 0
         uiIface = NO_IFACE
+        uiLast = null
     }
 
     private fun onLinkClosed() {
@@ -481,10 +501,15 @@ internal val TRITON_HELD_BACK = setOf(0x81, 0x85, 0x8E)
 
 /**
  * Why a host write must not reach the pad, or null to write it. [kind] 1 is a feature report; a
- * Steam Controller 2's command is its first byte from `0x80`, else its second. pf-client-core
- * `sc2_capture.rs` refuses the same (`clients/shared/pad-write-vectors.json`).
+ * Steam Controller 2's command is its first byte from `0x80`, else its second. Its output
+ * reports (kind 0) carry an id from `0x80` to `0x89`. pf-client-core `sc2_capture.rs` refuses
+ * the same (`clients/shared/pad-write-vectors.json`).
  */
 internal fun hostWriteRefused(classic: Boolean, kind: Int, data: ByteArray): String? {
+    if (kind == 0 && !classic) {
+        val id = data.firstOrNull()?.toInt()?.and(0xFF)
+        return if (id in 0x80..0x89) null else "not an output report the pad declares"
+    }
     if (kind != 1) return if (classic) "a 2015 pad takes feature reports only" else null
     val bytes = data.map { it.toInt() and 0xFF }
     if (classic) {

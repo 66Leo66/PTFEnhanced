@@ -11,18 +11,22 @@
 //!
 //! The rows are one virtualized list, so a library of thousands builds what is on screen.
 
-use super::connect::{initiate, initiate_launch, initiate_launch_waking, initiate_waking};
+use super::connect::initiate;
 use super::hosts::{self, CardPreset, MenuRows};
 use super::lucide;
 use super::style::*;
-use super::{AppCtx, AsyncSetState, Dest, Msg, Screen, Shell, Svc, Target};
+use super::{AppCtx, AsyncSetState, ConnectRequest, Dest, Msg, Shell, Svc};
 use pf_client_core::collate::{GroupBy, SortKey};
 use pf_client_core::hide;
-use pf_client_core::library::{self, initials, store_label, GameEntry, LibraryError, DESKTOP_ID};
+use pf_client_core::library::{
+    self, initials, store_label, GameEntry, LibraryError, ShelfStep, DESKTOP_ID,
+};
 use pf_client_core::library_layout as layout;
+pub(crate) use pf_client_core::library_layout::shelf_key;
 use pf_client_core::library_rows::{self as rows, Caption, Row, Tile};
 use pf_client_core::orchestrate::HostTarget;
-use pf_client_core::trust::{KnownHosts, Settings};
+use pf_client_core::presets::PresetsFile;
+use pf_client_core::trust::{FileStamp, KnownHosts, Settings};
 use pf_fluent::{Palette, Token};
 use pf_l10n::{client, common, desktop};
 use std::collections::{HashMap, VecDeque};
@@ -32,15 +36,25 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use windows_reactor::*;
 
-/// Poster metrics: the narrowest a grid column gets, a row tile's width, the gap, and the 2:3
-/// portrait ratio.
+/// Poster metrics: the narrowest a grid column gets, the gap, and the 2:3 portrait ratio.
 const POSTER_MIN_WIDTH: f64 = 150.0;
-const BAND_POSTER_WIDTH: f64 = 150.0;
 const POSTER_GAP: f64 = 14.0;
 const POSTER_RATIO: f64 = 1.5;
-/// A Desktops tile.
-const DESKTOP_WIDTH: f64 = 200.0;
-const DESKTOP_HEIGHT: f64 = 104.0;
+/// A Desktops tile: a host's card, narrower than the Hosts page lets one get.
+const DESKTOP_WIDTH: f64 = 260.0;
+/// A shelf chip's corners, half a button's height, and the room beside its label.
+const CHIP_RADIUS: f64 = 16.0;
+const CHIP_PAD: f64 = 14.0;
+/// The rows' entrance, in frames of `pf_fluent::motion::FRAME`: the rows that come in one
+/// after another, how far a row rises, the frames it takes, and the frames it waits on the
+/// row above it.
+const ENTER_ROWS: usize = 6;
+const ENTER_RISE: f64 = 18.0;
+const ENTER_FRAMES: f64 = 14.0;
+const ENTER_STEP: f64 = 3.0;
+/// The frames the whole entrance takes: the last staggered row's wait, then its own.
+pub(crate) const ROWS_ENTER_FRAMES: u32 =
+    (ENTER_FRAMES + ENTER_STEP * (ENTER_ROWS - 1) as f64) as u32;
 /// How long arriving posters gather before the shelf is told: about ten renders a second at
 /// most, however fast the workers stream.
 const ART_BATCH: std::time::Duration = std::time::Duration::from_millis(100);
@@ -50,26 +64,14 @@ const HIDDEN_OPACITY: f64 = 0.55;
 /// One shelf: a paired host's library, streamed with its binding or one of its pinned presets.
 #[derive(Clone)]
 pub(crate) struct Shelf {
-    /// The host's record, then `/preset id` for a pinned shelf: what `library_shelf` keeps.
+    /// What the shelf is kept under ([`shelf_key`]).
     pub(crate) key: String,
     /// "Desk", or "Desk · Work" for a pinned shelf.
     label: String,
     /// The host, with a pinned shelf's preset as the one-off its titles launch with.
-    pub(crate) target: Target,
+    pub(crate) target: ConnectRequest,
     /// The saved pick's id: the library is the one that profile plays.
     profile: Option<String>,
-}
-
-/// A shelf's key from its host and preset, the same wherever a shelf is named.
-pub(crate) fn shelf_key(host: &HostTarget, preset: Option<&str>) -> String {
-    let record = host.id.clone().unwrap_or_else(|| match &host.fp_hex {
-        Some(fp) if !fp.is_empty() => fp.clone(),
-        _ => format!("{}:{}", host.addr, host.port),
-    });
-    match preset.filter(|p| !p.is_empty()) {
-        Some(preset) => format!("{record}/{preset}"),
-        None => record,
-    }
 }
 
 /// Every shelf there is: each paired host, then each preset pinned to it that still exists.
@@ -86,9 +88,9 @@ pub(crate) fn shelves(known: &KnownHosts, presets: &[CardPreset]) -> Vec<Shelf> 
         out.push(Shelf {
             key: shelf_key(&host, None),
             label: k.name.clone(),
-            target: Target {
+            target: ConnectRequest {
                 host: host.clone(),
-                ..Target::default()
+                ..ConnectRequest::default()
             },
             profile: profile.clone(),
         });
@@ -99,10 +101,10 @@ pub(crate) fn shelves(known: &KnownHosts, presets: &[CardPreset]) -> Vec<Shelf> 
             out.push(Shelf {
                 key: shelf_key(&host, Some(id)),
                 label: format!("{} \u{b7} {}", k.name, p.name),
-                target: Target {
+                target: ConnectRequest {
                     host: host.clone(),
                     preset: Some(id.clone()),
-                    ..Target::default()
+                    ..ConnectRequest::default()
                 },
                 profile: profile.clone(),
             });
@@ -184,13 +186,13 @@ pub(crate) struct Hides {
     name: String,
 }
 
-/// Hide for me on the open shelf: what the host took since the shelf loaded, and the hidden
+/// Hide for me on the open shelf: what the host took since its last list landed, and the hidden
 /// titles while they show in its place. Another shelf starts it afresh.
 #[derive(Clone, Default)]
 pub(crate) struct HideUi {
-    /// Hidden from the shelf since it loaded.
+    /// Hidden from the shelf since the last list landed.
     gone: Vec<String>,
-    /// Shown again since it loaded, and not on the list it loaded.
+    /// Shown again since the last list landed.
     back: Vec<GameEntry>,
     view: Option<HiddenView>,
 }
@@ -235,16 +237,25 @@ impl HideUi {
         }
     }
 
-    /// `loaded` as it stands now: without what left it, with what came back. The same list
-    /// when nothing moved.
+    /// A list from the host landed. It already leaves out what was hidden and holds what came
+    /// back, so neither is applied again.
+    pub(crate) fn list_landed(&mut self) {
+        self.gone.clear();
+        self.back.clear();
+    }
+
+    /// `loaded` as it stands now: without what left it, with what came back and it lacks. A
+    /// list that landed before its own show already holds the title. The same list when
+    /// nothing moved.
     pub(crate) fn shelf(&self, loaded: &Arc<Vec<GameEntry>>) -> Arc<Vec<GameEntry>> {
         if self.gone.is_empty() && self.back.is_empty() {
             return loaded.clone();
         }
+        let back = (self.back.iter()).filter(|b| !loaded.iter().any(|g| g.id == b.id));
         Arc::new(
             (loaded.iter())
                 .filter(|g| !self.gone.contains(&g.id))
-                .chain(&self.back)
+                .chain(back)
                 .cloned()
                 .collect(),
         )
@@ -261,7 +272,7 @@ pub(crate) struct EndGameUi {
 }
 
 /// Show the shelf `target` names: a card's Browse library, Start in, a host's page.
-pub(crate) fn open_library(svc: &Svc, target: Target) {
+pub(crate) fn open_library(svc: &Svc, target: ConnectRequest) {
     svc.open_shelf
         .call(shelf_key(&target.host, target.preset.as_deref()));
 }
@@ -270,7 +281,7 @@ pub(crate) fn open_library(svc: &Svc, target: Target) {
 /// worker. A refusal goes to the status line; then `reload` reads the shelf again, for its
 /// running badge and End game. `launch_local` lets the host's game take the foreground first.
 pub(crate) fn launch_here(svc: &Svc, host: &HostTarget, id: &str, reload: &AsyncSetState<()>) {
-    let Some(pin) = host.fp_hex.as_deref().and_then(crate::trust::parse_hex32) else {
+    let Some(pin) = host.pin().and_then(crate::trust::parse_hex32) else {
         return;
     };
     let mgmt = host.mgmt_port.unwrap_or(library::DEFAULT_MGMT_PORT);
@@ -283,8 +294,8 @@ pub(crate) fn launch_here(svc: &Svc, host: &HostTarget, id: &str, reload: &Async
 }
 
 /// The host's API as this device reaches `target`'s management lane, with its pin.
-fn host_api(ctx: &AppCtx, target: &Target) -> library::HostApi {
-    let pin = (target.host.fp_hex.as_deref()).and_then(crate::trust::parse_hex32);
+fn host_api(ctx: &AppCtx, target: &ConnectRequest) -> library::HostApi {
+    let pin = target.host.pin().and_then(crate::trust::parse_hex32);
     let mgmt = target.host.mgmt_port.unwrap_or(library::DEFAULT_MGMT_PORT);
     library::HostApi::new(
         &target.host.addr,
@@ -374,11 +385,13 @@ fn seed_art(
     jobs
 }
 
-/// Load `shelf` off the UI thread, publishing into root state: the remembered catalog first,
-/// then the host's answer, what it has up, and posters as the workers stream them in. Returns
-/// what to show at once: `keep` while the host answers again (a reload of the shelf on screen),
-/// else the loading state. A newer call bumps `Shared::library_gen`, and a superseded worker
-/// stops publishing.
+/// Open `shelf` in core off the UI thread, publishing into root state: the remembered catalog
+/// first, then the host's answer, what it has up, and posters as the workers stream them in.
+/// With Auto-wake a sleeping host is woken and asked until it answers. The worker then watches
+/// the host's library: each change publishes the titles again and fetches the new posters.
+/// Returns what to show at once: `keep` while the host answers again (a reload of the shelf on
+/// screen), else the loading state. A newer call bumps `Shared::library_gen`, which ends a
+/// superseded open, its watch and its publishing.
 pub(crate) fn start_fetch(
     ctx: &Arc<AppCtx>,
     shelf: &Shelf,
@@ -397,123 +410,137 @@ pub(crate) fn start_fetch(
         },
     };
     let first = state.clone();
-    let (shared, identity, set) = (
-        ctx.shared.clone(),
-        ctx.identity.clone(),
-        set_library.clone(),
-    );
+    let (shared, set) = (ctx.shared.clone(), set_library.clone());
     let auto_wake = ctx.settings.lock().unwrap().auto_wake;
     let (target, profile) = (shelf.target.clone(), shelf.profile.clone());
     let api = host_api(ctx, &target);
     std::thread::Builder::new()
         .name("pf-library".into())
         .spawn(move || {
+            let mine = || shared.library_gen.load(Ordering::SeqCst) == generation;
             let publish = |state: &LibraryState| {
-                if shared.library_gen.load(Ordering::SeqCst) == generation {
+                if mine() {
                     set.call(state.clone());
                 }
             };
-            let host = &target.host;
-            let pin = host.fp_hex.as_deref().and_then(crate::trust::parse_hex32);
-            let fp = host.fp_hex.as_deref().filter(|f| !f.is_empty());
-            let mgmt = host.mgmt_port.unwrap_or(library::DEFAULT_MGMT_PORT);
-            let base = library::base_url(&host.addr, mgmt);
-            let pick = profile.as_deref();
-
-            // The remembered shelf shows while the host answers.
-            if state.games.is_empty() {
-                let cached = fp
-                    .and_then(|fp| pf_client_core::library_cache::load(fp, pick))
-                    .filter(|c| !c.games.is_empty());
-                if let Some(cached) = cached {
-                    seed_art(&cached.games, &base, Arc::make_mut(&mut state.art));
-                    state.games = Arc::new(cached.games);
-                    state.stale = Some(Stale::Checking);
-                    state.phase = LibraryPhase::Ready;
-                    publish(&state);
-                }
-            }
-            // A sleeping host gets a knock while its remembered shelf is on screen.
-            if auto_wake && !host.mac.is_empty() {
-                crate::wol::wake(&host.mac, host.addr.parse().ok());
-            }
-
-            let fetched = library::fetch_games(&host.addr, mgmt, host.port, &identity, pin, pick);
-            let (games, served) = match fetched {
-                Ok(fetched) => fetched,
-                Err(e) => {
-                    let repair = matches!(e, LibraryError::PinMismatch | LibraryError::NotPaired);
-                    if state.games.is_empty() {
-                        state.phase = LibraryPhase::Failed {
-                            why: failure(&e, &host.name),
-                            repair,
-                        };
-                    } else {
-                        state.stale = Some(match repair {
-                            true => Stale::Unpaired,
-                            false => Stale::Offline,
-                        });
+            let (host, base) = (&target.host, api.base());
+            // The posters the host's catalog still lacks; `None` until that catalog lands.
+            let mut jobs = None;
+            let seq =
+                library::open_shelf(host, profile.as_deref(), &api.identity, auto_wake, |step| {
+                    match step {
+                        // The remembered shelf shows while the host answers; a reload keeps its own.
+                        ShelfStep::Cached(games) if state.games.is_empty() => {
+                            seed_art(games, &base, Arc::make_mut(&mut state.art));
+                            state.games = Arc::new(games.to_vec());
+                            (state.stale, state.phase) =
+                                (Some(Stale::Checking), LibraryPhase::Ready);
+                            publish(&state);
+                        }
+                        ShelfStep::Live(games) => {
+                            jobs = Some(seed_art(games, &base, Arc::make_mut(&mut state.art)));
+                            state.games = Arc::new(games.to_vec());
+                            (state.stale, state.phase) = (None, LibraryPhase::Ready);
+                            publish(&state);
+                        }
+                        ShelfStep::Running(games) => state.running = running(games),
+                        ShelfStep::Offline(e) | ShelfStep::Failed(e) => {
+                            failed(&mut state, e, &host.name);
+                            publish(&state);
+                        }
+                        ShelfStep::Cached(_) | ShelfStep::Waking => {}
                     }
-                    return publish(&state);
-                }
-            };
-            // The connect that launches a title reads its game overrides from here, under the
-            // profile the catalog was fetched as.
-            if let Some(fp) = fp {
-                pf_client_core::library_cache::store(fp, served, &games);
-            }
-            let jobs = seed_art(&games, &base, Arc::make_mut(&mut state.art));
-            state.games = Arc::new(games);
-            state.stale = None;
-            state.phase = LibraryPhase::Ready;
+                    mine()
+                });
+            let Some(jobs) = jobs else { return };
+            state.hides = profile.as_deref().and_then(|pick| hide_offer(&api, pick));
             publish(&state);
-
-            // After the titles: a slow `/status` must not hold the shelf back.
-            state.running.clear();
-            for g in library::fetch_running(&host.addr, mgmt, host.port, &identity, pin) {
-                if let Some(id) = g.app_id.clone().filter(|_| g.is_up()) {
-                    *state.running.entry(id).or_default() |= g.endable;
-                }
-            }
-            // The pick's own enumerate row says whether this device may hide its titles.
-            state.hides = pick.and_then(|pick| {
-                let listed = pf_client_core::profiles::fetch_enumerate(
-                    &host.addr, mgmt, host.port, &identity, pin,
-                );
-                let listed = listed.ok().flatten();
-                let row = hide::offer(listed.as_deref(), Some(pick))?;
-                Some(Hides {
-                    profile: row.id.clone(),
-                    name: row.display_name.clone(),
-                })
-            });
-            publish(&state);
-
-            if jobs.is_empty() {
+            if !stream_art(&api, jobs, &mut state, &publish, &mine) {
                 return;
             }
-            let urls: HashMap<String, Vec<String>> = jobs.iter().cloned().collect();
-            let rx = library::spawn_art_fetch(api, jobs);
-            // A poster loads from the cache file, so the page holds no bytes; one the cache could
-            // not keep shows from the bytes. A publish re-renders the shelf, so the posters that
-            // land in one ART_BATCH go out together.
-            while let Ok(first) = rx.recv_blocking() {
-                std::thread::sleep(ART_BATCH);
-                if shared.library_gen.load(Ordering::SeqCst) != generation {
-                    return; // superseded: stop touching state
-                }
-                for (id, bytes) in
-                    std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok()))
-                {
-                    let poster = urls.get(&id).and_then(|c| cached_art(c));
-                    let poster = poster.unwrap_or_else(|| Poster::Bytes(EncodedImage::new(bytes)));
-                    Arc::make_mut(&mut state.art).insert(id, poster);
-                }
+            let Some(since) = seq else { return };
+            let (identity, profile) = (&api.identity, profile.as_deref());
+            library::watch_shelf(host, profile, identity, since, mine, |games| {
+                let jobs = seed_art(games, &base, Arc::make_mut(&mut state.art));
+                state.games = Arc::new(games.to_vec());
                 publish(&state);
-            }
+                stream_art(&api, jobs, &mut state, &publish, &mine)
+            });
         })
         .ok();
     first
+}
+
+/// Fetches the posters `jobs` lists into `state`, publishing as they land. A poster loads from
+/// the cache file, so the page holds no bytes; one the cache could not keep shows from the
+/// bytes. A publish re-renders the shelf, so the posters that land in one ART_BATCH go out
+/// together. `false` once a newer open owns the shelf.
+fn stream_art(
+    api: &library::HostApi,
+    jobs: VecDeque<(String, Vec<String>)>,
+    state: &mut LibraryState,
+    publish: &dyn Fn(&LibraryState),
+    mine: &dyn Fn() -> bool,
+) -> bool {
+    if jobs.is_empty() {
+        return mine();
+    }
+    let urls: HashMap<String, Vec<String>> = jobs.iter().cloned().collect();
+    let rx = library::spawn_art_fetch(api.clone(), jobs);
+    while let Ok(first) = rx.recv_blocking() {
+        std::thread::sleep(ART_BATCH);
+        if !mine() {
+            return false;
+        }
+        for (id, bytes) in std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+            let poster = urls.get(&id).and_then(|c| cached_art(c));
+            let poster = poster.unwrap_or_else(|| Poster::Bytes(EncodedImage::new(bytes)));
+            Arc::make_mut(&mut state.art).insert(id, poster);
+        }
+        publish(state);
+    }
+    mine()
+}
+
+/// What the shelf shows when the host gave no catalog: the failure alone, or the titles on
+/// screen marked stale. Unpaired where this device's pairing is what the host refused.
+fn failed(state: &mut LibraryState, e: &LibraryError, host: &str) {
+    let repair = matches!(e, LibraryError::PinMismatch | LibraryError::NotPaired);
+    if state.games.is_empty() {
+        state.phase = LibraryPhase::Failed {
+            why: failure(e, host),
+            repair,
+        };
+    } else {
+        state.stale = Some(match repair {
+            true => Stale::Unpaired,
+            false => Stale::Offline,
+        });
+    }
+}
+
+/// The titles up on the host by id, `true` where this device may end one.
+fn running(games: &[library::RunningGame]) -> HashMap<String, bool> {
+    let mut up = HashMap::new();
+    for g in games {
+        if let Some(id) = g.app_id.clone().filter(|_| g.is_up()) {
+            *up.entry(id).or_default() |= g.endable;
+        }
+    }
+    up
+}
+
+/// The profile `pick`, where its own enumerate row lets this device hide its titles.
+fn hide_offer(api: &library::HostApi, pick: &str) -> Option<Hides> {
+    let (addr, mgmt, port) = (&api.addr, api.mgmt_port, api.stream_port);
+    let listed =
+        pf_client_core::profiles::fetch_enumerate(addr, mgmt, port, &api.identity, api.pin);
+    let listed = listed.ok().flatten();
+    let row = hide::offer(listed.as_deref(), Some(pick))?;
+    Some(Hides {
+        profile: row.id.clone(),
+        name: row.display_name.clone(),
+    })
 }
 
 /// Hide (`hidden`) or show `game` for the shelf's profile on a worker. The status line says
@@ -523,7 +550,7 @@ fn set_hidden(cx: &Rc<RowCx>, game: GameEntry, hidden: bool) {
         return;
     };
     let api = host_api(&cx.svc.ctx, &cx.shelf.target);
-    let fp = cx.shelf.target.host.fp_hex.clone();
+    let fp = cx.shelf.target.host.pin().map(str::to_string);
     let generation = cx.svc.ctx.shared.library_gen.load(Ordering::SeqCst);
     let (svc, set_hide) = (cx.svc.clone(), cx.set_hide.clone());
     let _ = std::thread::Builder::new()
@@ -583,7 +610,103 @@ fn open_hidden(svc: &Svc, set_hide: &AsyncSetState<HideEdit>, shelf: &Shelf, hid
 }
 
 /// What the list shows: the titles its rows index, each one's cached poster, and the rows.
-type Listing = (Arc<Vec<GameEntry>>, Art, Vec<Row>);
+type Listing = (Arc<Vec<GameEntry>>, Art, Rc<Vec<Row>>);
+
+/// The saved hosts, the preset catalog and the settings as the Library last read them. The page
+/// renders on every shell message, a resize or an entrance frame included, so each file is read
+/// again only when its stamp moved: four `stat`s for a render with nothing new, the catalog's
+/// legacy mirror included.
+#[derive(Default)]
+pub(crate) struct Stores {
+    known: Rc<KnownHosts>,
+    known_seen: FileStamp,
+    catalog: Rc<Vec<CardPreset>>,
+    catalog_seen: FileStamp,
+    settings: Rc<Settings>,
+    settings_seen: FileStamp,
+}
+
+impl Stores {
+    /// The three as their files hold them now.
+    fn fresh(&mut self) -> (Rc<KnownHosts>, Rc<Vec<CardPreset>>, Rc<Settings>) {
+        if let Some(k) = KnownHosts::load_if_changed(&mut self.known_seen) {
+            self.known = Rc::new(k);
+        }
+        if let Some(c) = PresetsFile::load_if_changed(&mut self.catalog_seen) {
+            self.catalog = Rc::new(CardPreset::of(c));
+        }
+        if let Some(s) = Settings::load_if_changed(&mut self.settings_seen) {
+            self.settings = Rc::new(s);
+        }
+        (
+            self.known.clone(),
+            self.catalog.clone(),
+            self.settings.clone(),
+        )
+    }
+
+    /// Read all three again at the next render. This shell's own settings write can leave the
+    /// file's size and time as the last read saw them.
+    pub(crate) fn forget(&mut self) {
+        self.known_seen = FileStamp::default();
+        self.catalog_seen = FileStamp::default();
+        self.settings_seen = FileStamp::default();
+    }
+}
+
+/// What a shelf's rows are built from, beside its titles: sections, favourites, sort,
+/// grouping, search, columns, the Desktops names and whether the host has a desktop.
+type RowsKey = (
+    Vec<(layout::Section, bool)>,
+    Vec<String>,
+    SortKey,
+    Option<GroupBy>,
+    String,
+    usize,
+    Vec<String>,
+    bool,
+);
+
+/// The rows the Library built last and what it built them from. A render that moves none of
+/// it, such as a resize inside one column count, an entrance frame or a poster batch, reuses
+/// them instead of sorting the shelf again. The titles count as the same list only while
+/// their `Arc` is, which the memo holds so no other list can take its address.
+#[derive(Default)]
+pub(crate) struct RowsMemo(Option<Built>);
+
+struct Built {
+    games: Arc<Vec<GameEntry>>,
+    key: RowsKey,
+    rows: Rc<Vec<Row>>,
+}
+
+impl RowsMemo {
+    fn rows(&mut self, games: &Arc<Vec<GameEntry>>, l: &rows::Layout) -> Rc<Vec<Row>> {
+        let key: RowsKey = (
+            l.sections.to_vec(),
+            l.favorites.to_vec(),
+            l.sort,
+            l.group,
+            l.search.to_string(),
+            l.columns,
+            l.desktops.clone(),
+            l.own_desktop,
+        );
+        if let Some(b) = &self.0
+            && Arc::ptr_eq(&b.games, games)
+            && b.key == key
+        {
+            return b.rows.clone();
+        }
+        let rows = Rc::new(rows::rows(l));
+        self.0 = Some(Built {
+            games: games.clone(),
+            key,
+            rows: rows.clone(),
+        });
+        rows
+    }
+}
 
 /// A paired host as the Desktops section shows it.
 struct Desk {
@@ -592,7 +715,7 @@ struct Desk {
     online: bool,
     /// What the host has up; empty when nothing.
     playing: String,
-    target: Target,
+    target: ConnectRequest,
 }
 
 /// What a row's tiles read and act through. One per render, shared by the rows the list
@@ -614,6 +737,10 @@ struct RowCx {
     here: bool,
     /// The width of one grid column.
     tile_w: f64,
+    /// The frame the rows' entrance stands at ([`row_progress`]).
+    enter: f64,
+    /// The details sheet's entrance (0 → 1).
+    sheet: f64,
     now_ms: u64,
     set_end_game: AsyncSetState<EndGameUi>,
     set_hide: AsyncSetState<HideEdit>,
@@ -641,10 +768,7 @@ impl RowCx {
     /// shelf is often a memory of a host that has since gone to sleep, so a MAC wakes it first.
     fn connect(&self) {
         let (svc, target) = (&self.svc, self.shelf.target.clone());
-        match target.host.mac.is_empty() {
-            true => initiate(&svc.ctx, target, &svc.set_screen, &svc.set_status),
-            false => initiate_waking(&svc.ctx, target, &svc.set_screen, &svc.set_status),
-        }
+        initiate(&svc.ctx, target, true, &svc.set_screen, &svc.set_status);
     }
 
     /// Play title `id`: on this device's own host it starts there ([`Self::play_here`]); else
@@ -657,12 +781,12 @@ impl RowCx {
         if id == DESKTOP_ID || self.running.contains_key(id) {
             return self.connect();
         }
-        let (svc, target, id) = (&self.svc, self.shelf.target.clone(), id.to_string());
-        let (ss, st) = (&svc.set_screen, &svc.set_status);
-        match target.host.mac.is_empty() {
-            true => initiate_launch(&svc.ctx, target, id, ss, st),
-            false => initiate_launch_waking(&svc.ctx, target, id, ss, st),
-        }
+        let target = ConnectRequest {
+            launch: Some(id.to_string()),
+            ..self.shelf.target.clone()
+        };
+        let (svc, ss, st) = (&self.svc, &self.svc.set_screen, &self.svc.set_status);
+        initiate(&svc.ctx, target, true, ss, st);
     }
 
     /// Ask this device's own host to start title `id` on its own screen, on a worker
@@ -685,7 +809,7 @@ impl RowCx {
         let t = &self.shelf.target;
         pf_client_core::deeplink::saved_host_link(
             &KnownHosts::load(),
-            t.host.fp_hex.as_deref(),
+            t.host.asked(),
             &t.host.addr,
             t.host.port,
             t.preset.as_deref().filter(|p| !p.is_empty()),
@@ -698,10 +822,10 @@ impl RowCx {
         match act {
             TitleAct::Play => self.play(&g.id),
             TitleAct::Favorite => {
-                let fp = self.shelf.target.host.fp_hex.clone().unwrap_or_default();
+                let fp = self.shelf.target.host.pin_or_empty();
                 let mut on = false;
                 Settings::update(|s| {
-                    on = layout::toggle_favorite(s, &fp, &g.id);
+                    on = layout::toggle_favorite(s, fp, &g.id);
                     true
                 });
                 svc.note(match on {
@@ -831,13 +955,16 @@ fn poster_face(cx: &RowCx, g: Option<&GameEntry>, width: f64) -> View {
         Some(image.stretch(Stretch::UniformToFill).height(height))
     });
     if let Some(image) = cached {
-        return image.into();
+        // The ground shows while the file decodes, and under one that did not load.
+        return Grid::new()
+            .children((placeholder(Border::new().into()), image))
+            .into();
     }
     match super::launcher_icons::image(g.icon_token()) {
         // `Uniform`, not `UniformToFill`: filling a 2:3 frame would crop a mark to a strip.
         Some(mark) => placeholder(
             Image::new()
-                .source_data(mark)
+                .source_svg(mark)
                 .stretch(Stretch::Uniform)
                 .margin(uniform(width * 0.28))
                 .into(),
@@ -855,8 +982,21 @@ fn poster_face(cx: &RowCx, g: Option<&GameEntry>, width: f64) -> View {
     }
 }
 
-/// One poster tile `width` wide: the face with its badges, the title under it, and a caption
-/// line where the row has one. A button, so it takes focus and Enter; its menu opens on a
+/// A mark veiled on the cover at `h`, `v`: white alone vanishes on a placeholder's light fill.
+fn veiled(mark: &str, h: HorizontalAlignment, v: VerticalAlignment) -> Border {
+    Border::new()
+        .content(lucide::mark(mark).font_size(12.0).foreground(ART_INK))
+        .background(ART_SCRIM)
+        .corner_radius(11.0)
+        .padding(uniform(5.0))
+        .horizontal_alignment(h)
+        .vertical_alignment(v)
+        .margin(uniform(6.0))
+}
+
+/// One poster tile `width` wide: the face with its state badges, then two lines, the same
+/// under every sort: the title, cut at its end and whole in the tooltip, and where it is from
+/// with the sort's figure. A button, so it takes focus and Enter; its menu opens on a
 /// right-click and from the overflow button, a SIBLING so a click on it never also plays.
 /// The overflow sits beside the title: a button's menu opens above it, and from there it
 /// covers this tile's cover rather than the page header.
@@ -866,100 +1006,59 @@ fn poster(cx: &Rc<RowCx>, tile: Tile, caption: Caption, width: f64) -> View {
         Tile::Game(i) => cx.games.get(i),
         Tile::Desktop => None,
     };
-    let title = match game {
-        Some(g) => g.title.clone(),
-        None => client::lib_desktop().to_string(),
+    let (title, meta) = match game {
+        Some(g) => (g.title.clone(), caption.meta(g, cx.now_ms)),
+        // The desktop is the shelf's host.
+        None => (client::lib_desktop().to_string(), cx.shelf.label.clone()),
     };
     // The button pads 11 px each side of its content.
     let face_w = width - 22.0;
     let mut layers: Vec<View> = vec![poster_face(cx, game, face_w)];
-    let on_art = game.is_some_and(|g| cx.art.contains_key(&g.id));
     if let Some(g) = game {
-        // `Pill::Info` rather than a solid accent fill: white-on-bright is unreadable here.
-        let kind = match (on_art, g.is_launcher()) {
-            (true, _) => Pill::OnArt,
-            (false, true) => Pill::Info,
-            (false, false) => Pill::Neutral,
-        };
-        layers.push(
-            pill(pal, store_label(&g.store), kind)
-                .horizontal_alignment(HorizontalAlignment::Left)
-                .vertical_alignment(VerticalAlignment::Top)
-                .margin(uniform(6.0))
-                .into(),
-        );
         if cx.running.contains_key(&g.id) {
             layers.push(
                 pill(pal, client::lib_badge_running(), Pill::Good)
-                    .horizontal_alignment(HorizontalAlignment::Left)
-                    .vertical_alignment(VerticalAlignment::Bottom)
+                    .horizontal_alignment(HorizontalAlignment::Right)
+                    .vertical_alignment(VerticalAlignment::Top)
                     .margin(uniform(6.0))
                     .into(),
             );
         }
-        if cx.favorites.contains(&g.id) && !cx.hidden_view {
-            // Veiled on a placeholder too: white alone vanishes on its light fill.
+        // What the host sets for the title: the sentence is the badge's tooltip.
+        if let Some(line) = g.overrides.as_ref().and_then(library::host_line) {
+            let (h, v) = (HorizontalAlignment::Left, VerticalAlignment::Bottom);
             layers.push(
-                Border::new()
-                    .content(lucide::mark("heart").font_size(12.0).foreground(ART_INK))
-                    .background(ART_SCRIM)
-                    .corner_radius(11.0)
-                    .padding(uniform(5.0))
-                    .horizontal_alignment(HorizontalAlignment::Right)
-                    .vertical_alignment(VerticalAlignment::Bottom)
-                    .margin(uniform(6.0))
-                    .into(),
+                veiled("sliders-horizontal", h, v)
+                    .automation_name(&line)
+                    .tooltip(line),
             );
+        }
+        if cx.favorites.contains(&g.id) && !cx.hidden_view {
+            let (h, v) = (HorizontalAlignment::Right, VerticalAlignment::Bottom);
+            layers.push(veiled("heart", h, v).into());
         }
     }
     let framed = Border::new()
         .content(Grid::new().children(layers))
-        .corner_radius(6.0)
-        .border_brush(match game.is_some_and(GameEntry::is_launcher) {
-            true => ThemeBrush::Accent,
-            false => ThemeBrush::CardStroke,
-        })
+        .corner_radius(RADIUS_CONTROL)
+        .border_brush(ThemeBrush::CardStroke)
         .border_thickness(uniform(1.0));
-    let mut below: Vec<View> = vec![
+    // Room for the overflow button beside both lines.
+    let room = if game.is_some() { 26.0 } else { 2.0 };
+    let below: Vec<View> = vec![
         framed.into(),
         text(&title)
             .font_size(12.0)
-            .text_wrapping(TextWrapping::Wrap)
+            .font_weight(FontWeight::MEDIUM)
             .text_trimming(TextTrimming::CharacterEllipsis)
-            .max_lines(2)
-            // Room for the overflow button beside it.
-            .margin(edges(
-                2.0,
-                6.0,
-                if game.is_some() { 26.0 } else { 2.0 },
-                0.0,
-            ))
+            .margin(edges(2.0, 6.0, room, 0.0))
+            .into(),
+        muted(pal, &meta)
+            .font_size(11.0)
+            .text_trimming(TextTrimming::CharacterEllipsis)
+            .margin(edges(2.0, 1.0, room, 0.0))
             .into(),
     ];
-    // Every tile of a captioned row keeps the line, so its rows are one height.
-    if caption != Caption::None {
-        let said = game.and_then(|g| caption.text(g, cx.now_ms));
-        below.push(
-            muted(pal, said.as_deref().unwrap_or("\u{a0}"))
-                .font_size(11.0)
-                .text_trimming(TextTrimming::CharacterEllipsis)
-                .margin(edges(2.0, 1.0, 2.0, 0.0))
-                .into(),
-        );
-    }
-    // What the host sets for the title, one line.
-    if let Some(line) = game
-        .and_then(|g| g.overrides.as_ref())
-        .and_then(library::host_line)
-    {
-        below.push(
-            muted(pal, line)
-                .font_size(11.0)
-                .text_trimming(TextTrimming::CharacterEllipsis)
-                .margin(edges(2.0, 1.0, 2.0, 0.0))
-                .into(),
-        );
-    }
     let click = {
         let (cx, game) = (cx.clone(), game.cloned());
         move || match &game {
@@ -976,6 +1075,8 @@ fn poster(cx: &Rc<RowCx>, tile: Tile, caption: Caption, width: f64) -> View {
     let tile = Button::new()
         .content(vstack(below).margin(edges(0.0, 6.0, 0.0, 4.0)))
         .style(ButtonStyle::Subtle)
+        // The fill under the pointer is a card round the cover.
+        .resource_overrides(corners(RADIUS_CARD))
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .horizontal_content_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Top)
@@ -1008,47 +1109,41 @@ fn poster(cx: &Rc<RowCx>, tile: Tile, caption: Caption, width: f64) -> View {
     }
 }
 
-/// One Desktops tile: the host's mark and whether it answers, its name, and Desktop or the
-/// title it has up. A click streams that host's desktop.
+/// One Desktops tile: the host's card as the Hosts page draws it, its tile lit while the host
+/// answers, its line Desktop or the title it has up. A click streams that host's desktop.
 fn desktop_tile(cx: &Rc<RowCx>, i: usize) -> View {
     let pal = &cx.pal;
     let Some(d) = cx.desks.get(i) else {
         return Border::new().into();
     };
-    let second = match d.playing.is_empty() {
+    let line = match d.playing.is_empty() {
         true => muted(pal, client::lib_desktop()),
         false => {
             text(client::lib_resume_title(&d.playing)).foreground(pal.get(Token::SystemSuccess))
         }
     };
-    let body = Grid::new()
-        .children((
-            host_tile(pal, &d.name, &d.os, true, 28.0)
-                .opacity(if d.online { 1.0 } else { 0.55 })
-                .horizontal_alignment(HorizontalAlignment::Left)
-                .vertical_alignment(VerticalAlignment::Top),
-            presence_dot(pal, d.online)
-                .horizontal_alignment(HorizontalAlignment::Right)
-                .vertical_alignment(VerticalAlignment::Top)
-                .margin(edges(0.0, 4.0, 0.0, 0.0)),
-            vstack((
-                text(&d.name)
-                    .font_size(15.0)
-                    .font_weight(FontWeight::SEMI_BOLD)
-                    .text_trimming(TextTrimming::CharacterEllipsis),
-                second
-                    .font_size(12.0)
-                    .text_trimming(TextTrimming::CharacterEllipsis),
-            ))
-            .spacing(2.0)
-            .vertical_alignment(VerticalAlignment::Bottom),
-        ))
-        .height(DESKTOP_HEIGHT - 28.0);
+    let face = hosts::Face {
+        name: &d.name,
+        os: &d.os,
+        tile: match d.online {
+            true => super::style::Tile::Lit,
+            false => super::style::Tile::Asleep,
+        },
+        line: line
+            .font_size(12.0)
+            .text_trimming(TextTrimming::CharacterEllipsis)
+            .into(),
+        star: false,
+        profile: None,
+        tooltip: client::lib_desktop_stream_host(&d.name),
+        found: false,
+    };
     let click = {
         let (svc, target, online) = (cx.svc.clone(), d.target.clone(), d.online);
         move || hosts::connect_saved(&svc, target.clone(), online)
     };
-    card_button(body, &client::lib_desktop_stream_host(&d.name), click)
+    Border::new()
+        .content(hosts::host_card(pal, face, click, None, None))
         .width(DESKTOP_WIDTH)
         .into()
 }
@@ -1066,9 +1161,29 @@ fn band(tiles: Vec<View>, gap: f64) -> View {
         .into()
 }
 
+/// How far row `i` has come in (0 → 1) with the entrance at `frame`: a row starts `ENTER_STEP`
+/// frames after the one above it and eases out. Rows past `ENTER_ROWS` come with the last.
+fn row_progress(i: usize, frame: f64) -> f64 {
+    let waited = ENTER_STEP * i.min(ENTER_ROWS - 1) as f64;
+    let t = ((frame - waited) / ENTER_FRAMES).clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// Row `i` of the list inside its entrance: it fades in and rises. The wrapper stays once the
+/// row is in, so the row under it is never mounted anew.
+fn row_view(cx: &Rc<RowCx>, row: &Row, i: usize) -> View {
+    let p = row_progress(i, cx.enter);
+    Border::new()
+        .content(row_body(cx, row))
+        .opacity(p)
+        .translation(0.0, (1.0 - p) * ENTER_RISE)
+        .into()
+}
+
 /// One row of the list. A poster's button pads itself, so posters sit edge to edge and the
-/// gap between two is their paddings.
-fn row_view(cx: &Rc<RowCx>, row: &Row) -> View {
+/// gap between two is their paddings. A band's posters take the grid's column width, so a
+/// band stands on the grid's columns.
+fn row_body(cx: &Rc<RowCx>, row: &Row) -> View {
     match row {
         Row::Heading(label) => text(label)
             .font_weight(FontWeight::SEMI_BOLD)
@@ -1084,7 +1199,7 @@ fn row_view(cx: &Rc<RowCx>, row: &Row) -> View {
         Row::Band { tiles, caption } => band(
             tiles
                 .iter()
-                .map(|t| poster(cx, *t, *caption, BAND_POSTER_WIDTH + 22.0))
+                .map(|t| poster(cx, *t, *caption, cx.tile_w))
                 .collect(),
             0.0,
         ),
@@ -1125,17 +1240,17 @@ fn row_keys(rows: &[Row], games: &[GameEntry]) -> Vec<String> {
         .collect()
 }
 
-/// The shelf chips: one per shelf, the picked one in the accent.
+/// The shelf chips: one pill per shelf, the picked one in the accent.
 fn shelf_chips(all: &[Shelf], picked: &str, set_shelf: &AsyncSetState<String>) -> View {
+    let pill = corners(CHIP_RADIUS).set("ButtonPadding", edges(CHIP_PAD, 5.0, CHIP_PAD, 6.0));
     let chips: Vec<View> = all
         .iter()
         .map(|s| {
             let (set, key) = (set_shelf.clone(), s.key.clone());
-            let chip = button(text(&s.label)).on_click(move || set.call(key.clone()));
-            match s.key == picked {
-                true => chip.style(ButtonStyle::Accent).into(),
-                false => chip.into(),
-            }
+            let chip = button(text(&s.label))
+                .resource_overrides(pill.clone())
+                .on_click(move || set.call(key.clone()));
+            restyled(chip, ButtonStyle::Accent, s.key == picked)
         })
         .collect();
     ScrollViewer::new()
@@ -1298,8 +1413,8 @@ pub(crate) fn search_box(shell: &Shell) -> View {
 pub(crate) fn library_page(shell: &Shell) -> View {
     let svc = shell.svc();
     let pal = &svc.pal;
-    let known = KnownHosts::load();
-    let all = shelves(&known, &CardPreset::catalog());
+    let (known, catalog, settings) = shell.library_stores.borrow_mut().fresh();
+    let all = shelves(&known, &catalog);
     let state = &shell.library;
     let Some(shelf) = all.iter().find(|s| s.key == state.shelf) else {
         // No paired host, so no shelf: the way to one is the host list.
@@ -1317,11 +1432,10 @@ pub(crate) fn library_page(shell: &Shell) -> View {
                 .into()],
         );
     };
-    let settings = Settings::load();
     let set_hide = shell.set(Msg::Hide);
     let set_end_game = shell.set(Msg::EndGame);
     let hidden = state.hides.as_ref().zip(shell.hide.view.as_ref());
-    let fp = shelf.target.host.fp_hex.as_deref().unwrap_or_default();
+    let fp = shelf.target.host.pin_or_empty();
     let favorites = layout::favorites(&settings, fp);
     // This device's own host has no desktop to stream, here or among the Desktops.
     let here = pf_client_core::trust::local::is_this_device;
@@ -1387,9 +1501,9 @@ pub(crate) fn library_page(shell: &Shell) -> View {
         icon_button("lock", client::lib_pair_again())
             .style(ButtonStyle::Accent)
             .on_click(move || {
-                *svc.ctx.shared.target.lock().unwrap() = target.clone();
                 svc.set_status.call(String::new());
-                svc.set_screen.call(Screen::Pair);
+                let request = super::pair::route_offers(&target);
+                super::pair::open(&svc.ctx, target.clone(), None, request, &svc.set_screen);
             })
             .horizontal_alignment(HorizontalAlignment::Center)
             .into()
@@ -1404,26 +1518,29 @@ pub(crate) fn library_page(shell: &Shell) -> View {
 
     // What the rows index, and the rows.
     let search = shell.library_search.trim();
-    let nothing = || (Arc::default(), Arc::default(), Vec::new());
+    let nothing = || (Arc::default(), Arc::default(), Rc::default());
     let (games, art, listed): Listing = match (hidden, &state.phase) {
         (Some((hides, HiddenView::Listed(games, art))), _) => {
             let heading = client::lib_hidden_for(&hides.name);
             let listed = rows::hidden(games, shell.library_sort, search, columns, heading);
-            (games.clone(), art.clone(), listed)
+            (games.clone(), art.clone(), Rc::new(listed))
         }
         (None, LibraryPhase::Ready) => {
             let games = shell.shelf_games.clone();
-            let listed = rows::rows(&rows::Layout {
-                games: &games,
-                sections: &layout::sections(&settings.library_sections),
-                favorites: &favorites,
-                sort: shell.library_sort,
-                group: shell.library_group,
-                search,
-                columns,
-                desktops: desks().map(|k| k.name.clone()).collect(),
-                own_desktop: !here(fp),
-            });
+            let listed = shell.library_rows.borrow_mut().rows(
+                &games,
+                &rows::Layout {
+                    games: &games,
+                    sections: &layout::sections(&settings.library_sections),
+                    favorites: &favorites,
+                    sort: shell.library_sort,
+                    group: shell.library_group,
+                    search,
+                    columns,
+                    desktops: desks().map(|k| k.name.clone()).collect(),
+                    own_desktop: !here(fp),
+                },
+            );
             (games, state.art.clone(), listed)
         }
         _ => nothing(),
@@ -1434,6 +1551,8 @@ pub(crate) fn library_page(shell: &Shell) -> View {
 
     // What stands in the list's place while there is nothing to list.
     let instead: Option<View> = match (hidden, &state.phase) {
+        // The shelf's spinner waits: a remembered catalog lands before it would show.
+        (None, LibraryPhase::Loading) if !shell.library_slow => Some(Border::new().into()),
         (Some((_, HiddenView::Loading)), _) | (None, LibraryPhase::Loading) => {
             Some(busy_page(pal, client::lib_loading(), "", Vec::new()))
         }
@@ -1504,7 +1623,7 @@ pub(crate) fn library_page(shell: &Shell) -> View {
         hidden_view: hidden.is_some(),
         desks: desks()
             .map(|k| {
-                let online = shell.probed.get(&k.card_key()).copied().unwrap_or(false);
+                let online = shell.probed.online(&k.card_key());
                 Desk {
                     name: k.name.clone(),
                     os: k.os.clone(),
@@ -1513,15 +1632,17 @@ pub(crate) fn library_page(shell: &Shell) -> View {
                         true => library::now_playing(&k.fp_hex),
                         false => String::new(),
                     },
-                    target: Target {
+                    target: ConnectRequest {
                         host: HostTarget::from(k),
-                        ..Target::default()
+                        ..ConnectRequest::default()
                     },
                 }
             })
             .collect(),
         here: here(fp),
         tile_w,
+        enter: shell.rows_enter.linear(),
+        sheet: shell.sheet_enter.eased(),
         now_ms: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64),
@@ -1549,12 +1670,12 @@ pub(crate) fn library_page(shell: &Shell) -> View {
                 }
                 h.finish()
             };
-            let (listed, row_cx, key_of) = (Rc::new(listed), cx.clone(), keys.clone());
+            let (listed, row_cx, key_of) = (listed.clone(), cx.clone(), keys.clone());
             let source = VirtualSource::new(
                 revision,
                 keys.len(),
                 move |i| key_of[i].clone(),
-                move |i| row_view(&row_cx, &listed[i]),
+                move |i| row_view(&row_cx, &listed[i], i),
             );
             let list = ScrollViewer::new()
                 .content(
@@ -1573,7 +1694,7 @@ pub(crate) fn library_page(shell: &Shell) -> View {
     };
     let details: View =
         match (shell.details.as_ref()).and_then(|id| cx.games.iter().find(|g| &g.id == id)) {
-            Some(g) => details_sheet(&cx, g, &known),
+            Some(g) => details_sheet(&cx, g, &known, &catalog),
             None => Border::new().into(),
         };
     Grid::new()
@@ -1595,7 +1716,12 @@ pub(crate) fn library_page(shell: &Shell) -> View {
 }
 
 /// A title's details: its poster and facts, what it does, and the preset its launches use.
-fn details_sheet(cx: &Rc<RowCx>, g: &GameEntry, known: &KnownHosts) -> View {
+fn details_sheet(
+    cx: &Rc<RowCx>,
+    g: &GameEntry,
+    known: &KnownHosts,
+    presets: &[CardPreset],
+) -> View {
     let pal = &cx.pal;
     let close = {
         let set = cx.set_details.clone();
@@ -1643,9 +1769,10 @@ fn details_sheet(cx: &Rc<RowCx>, g: &GameEntry, known: &KnownHosts) -> View {
         }
     };
     let up = cx.running.get(&g.id).copied();
-    let favorite = match cx.favorites.contains(&g.id) {
-        true => (client::lib_favorite_remove(), ButtonStyle::Accent),
-        false => (client::lib_favorite_add(), ButtonStyle::Default),
+    let favorite = cx.favorites.contains(&g.id);
+    let favorite_name = match favorite {
+        true => client::lib_favorite_remove(),
+        false => client::lib_favorite_add(),
     };
     let mut acts: Vec<View> = vec![
         icon_button(
@@ -1659,10 +1786,12 @@ fn details_sheet(cx: &Rc<RowCx>, g: &GameEntry, known: &KnownHosts) -> View {
         .style(ButtonStyle::Accent)
         .on_click(act(TitleAct::Play, true))
         .into(),
-        mark_button("heart", favorite.0)
-            .style(favorite.1)
-            .on_click(act(TitleAct::Favorite, false))
-            .tooltip(favorite.0),
+        restyled(
+            mark_button("heart", favorite_name).on_click(act(TitleAct::Favorite, false)),
+            ButtonStyle::Accent,
+            favorite,
+        )
+        .tooltip(favorite_name),
         mark_button("link", client::hostcard_copy_link())
             .on_click(act(TitleAct::CopyLink, false))
             .tooltip(client::hostcard_copy_link()),
@@ -1680,7 +1809,7 @@ fn details_sheet(cx: &Rc<RowCx>, g: &GameEntry, known: &KnownHosts) -> View {
             .children((
                 Border::new()
                     .content(poster_face(cx, Some(g), 132.0))
-                    .corner_radius(6.0)
+                    .corner_radius(RADIUS_CONTROL)
                     .width(132.0)
                     .grid_column(0)
                     .vertical_alignment(VerticalAlignment::Top),
@@ -1692,9 +1821,8 @@ fn details_sheet(cx: &Rc<RowCx>, g: &GameEntry, known: &KnownHosts) -> View {
         hstack(acts).spacing(8.0).into(),
     ];
     // What a launch of this title streams with, beating the host's binding.
-    let presets = CardPreset::catalog();
     let t = &cx.shelf.target.host;
-    let record = known.resolve(t.fp_hex.as_deref(), &t.addr, t.port);
+    let record = known.resolve(t.asked(), &t.addr, t.port);
     if let Some(k) = record.filter(|_| !presets.is_empty()) {
         let mut names = vec![client::lib_title_preset_same().to_string()];
         names.extend(presets.iter().map(|p| p.name.clone()));
@@ -1729,13 +1857,10 @@ fn details_sheet(cx: &Rc<RowCx>, g: &GameEntry, known: &KnownHosts) -> View {
             )],
         ));
     }
-    body.push(
-        button(common::common_done())
-            .on_click(close.clone())
-            .horizontal_alignment(HorizontalAlignment::Right)
-            .into(),
-    );
-    sheet(pal, vstack(body).spacing(16.0), 520.0, 1.0, close)
+    body.push(sheet_actions(vec![button(common::common_done())
+        .on_click(close.clone())
+        .into()]));
+    sheet(pal, vstack(body).spacing(16.0), 520.0, cx.sheet, close)
 }
 
 /// The End game confirmation, armed by `is_open`. A yes ends the title on a worker thread,
@@ -1773,7 +1898,7 @@ fn end_game_dialog(
                 .name("punktfunk-endgame".into())
                 .spawn(move || {
                     let host = &target.host;
-                    let pin = host.fp_hex.as_deref().and_then(crate::trust::parse_hex32);
+                    let pin = host.pin().and_then(crate::trust::parse_hex32);
                     let mgmt = host.mgmt_port.unwrap_or(library::DEFAULT_MGMT_PORT);
                     let outcome =
                         library::end_game(&host.addr, mgmt, host.port, &ctx.identity, pin, &id);
@@ -1909,6 +2034,19 @@ mod tests {
     }
 
     #[test]
+    fn rows_come_in_one_after_another_and_all_arrive() {
+        let end = f64::from(ROWS_ENTER_FRAMES);
+        assert_eq!(row_progress(0, 0.0), 0.0);
+        // A row waits on the one above it, and the rows past the stagger come with its last.
+        assert!(row_progress(0, 6.0) > row_progress(1, 6.0));
+        assert_eq!(row_progress(1, ENTER_STEP), 0.0);
+        assert_eq!(row_progress(40, 9.0), row_progress(ENTER_ROWS - 1, 9.0));
+        for i in [0, 1, ENTER_ROWS - 1, 40] {
+            assert_eq!(row_progress(i, end), 1.0);
+        }
+    }
+
+    #[test]
     fn a_hidden_title_leaves_the_shelf_until_it_is_shown_again() {
         let loaded = Arc::new(vec![game("a"), game("b")]);
         let mut hide = HideUi::default();
@@ -1922,5 +2060,22 @@ mod tests {
         // One hidden before the shelf loaded comes back at its end.
         hide.took(game("z"), false);
         assert_eq!(ids(&hide), ["a", "b", "z"]);
+    }
+
+    /// A list from the host holds the hides already: one shown again is listed once.
+    #[test]
+    fn a_new_list_drops_the_hides_it_already_holds() {
+        let mut hide = HideUi::default();
+        hide.took(game("a"), true);
+        hide.took(game("z"), false);
+        hide.list_landed();
+        let refreshed = Arc::new(vec![game("b"), game("z")]);
+        let ids = |h: &HideUi| -> Vec<String> {
+            h.shelf(&refreshed).iter().map(|g| g.id.clone()).collect()
+        };
+        assert_eq!(ids(&hide), ["b", "z"]);
+        // The show's own answer lands after the list that holds it.
+        hide.took(game("z"), false);
+        assert_eq!(ids(&hide), ["b", "z"]);
     }
 }

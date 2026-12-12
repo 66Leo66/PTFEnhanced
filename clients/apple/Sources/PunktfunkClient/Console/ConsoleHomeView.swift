@@ -26,12 +26,10 @@ struct ConsoleHomeView: View {
     let runLink: (ContentView.DeepLinkConfirm) -> Void
     /// The console could not be built (no Metal device, or the shell refused).
     let onFailed: () -> Void
-    let onPaired: (StoredHost, Data) -> Void
+    let onPaired: (StoredHost, PairedHost) -> Void
     /// The last argument is the profile the console's own picker chose, and what opens it.
     let connect: (StoredHost, PresetSelection, ConnectFlow.ProfileChoice) -> Void
     let connectDiscovered: (DiscoveredHost) -> Void
-    let requestAccess: (StoredHost) -> Void
-    let requestAccessDiscovered: (DiscoveredHost) -> Void
     let launchTitle: (LibraryTarget, String, ConnectFlow.ProfileChoice) -> Void
     let connectShelf: (LibraryTarget) -> Void
     let wakeOnly: (StoredHost) -> Void
@@ -110,7 +108,6 @@ struct ConsoleHomeView: View {
                 waker: waker,
                 actions: ConsoleModel.Actions(
                     connect: connect, connectDiscovered: connectDiscovered,
-                    requestAccess: requestAccess, requestAccessDiscovered: requestAccessDiscovered,
                     launchTitle: launchTitle, connectShelf: connectShelf, wakeOnly: wakeOnly,
                     cancelConnect: { self.model.disconnect() },
                     showStream: { self.model.revealStream() },

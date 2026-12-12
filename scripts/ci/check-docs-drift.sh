@@ -20,7 +20,7 @@
 #      documented only prints a note; the C header names in cbindgen.toml are not knobs.
 #   4. Every command the host-cli.md tables list must still exist as a string literal in
 #      crates/host/punktfunk-host (same "docs describing removed things" class as gate 2).
-#   5. data/platforms.json (the single source for install/port facts that docs, the website
+#   5. packaging/platforms.json (the single source for install/port facts that docs, the website
 #      download page and the guided installer consume) must parse, and docs-site/src/data/
 #      platforms.json — the snapshot the <Install/> and <Ports/> MDX components render from
 #      (the docs Docker build context is docs-site/ alone) — must be a byte copy of it, same
@@ -105,18 +105,18 @@ done < "$tmp/cli-cmds"
 # ---------------------------------------------------------------- gate 5: platforms.json parses
 # Explicit try/exit: the gate must not depend on how a given `bun -e` release exits on an
 # uncaught JSON.parse throw.
-json_check='try{JSON.parse(require("fs").readFileSync("data/platforms.json","utf8"))}catch(e){console.error(e.message);process.exit(1)}'
-if [ ! -f data/platforms.json ]; then
-    echo "::error::data/platforms.json is missing"
+json_check='try{JSON.parse(require("fs").readFileSync("packaging/platforms.json","utf8"))}catch(e){console.error(e.message);process.exit(1)}'
+if [ ! -f packaging/platforms.json ]; then
+    echo "::error::packaging/platforms.json is missing"
     fail=1
 elif command -v bun >/dev/null 2>&1; then
-    bun -e "$json_check" || { echo "::error::data/platforms.json is not valid JSON"; fail=1; }
+    bun -e "$json_check" || { echo "::error::packaging/platforms.json is not valid JSON"; fail=1; }
 elif command -v node >/dev/null 2>&1; then
-    node -e "$json_check" || { echo "::error::data/platforms.json is not valid JSON"; fail=1; }
+    node -e "$json_check" || { echo "::error::packaging/platforms.json is not valid JSON"; fail=1; }
 fi
-if [ "$(cksum < data/platforms.json)" != "$(cksum < docs-site/src/data/platforms.json 2>/dev/null)" ]; then
-    echo "::error::docs-site/src/data/platforms.json is not a copy of data/platforms.json — re-sync it:"
-    echo "  cp data/platforms.json docs-site/src/data/platforms.json"
+if [ "$(cksum < packaging/platforms.json)" != "$(cksum < docs-site/src/data/platforms.json 2>/dev/null)" ]; then
+    echo "::error::docs-site/src/data/platforms.json is not a copy of packaging/platforms.json — re-sync it:"
+    echo "  cp packaging/platforms.json docs-site/src/data/platforms.json"
     fail=1
 fi
 
@@ -124,7 +124,7 @@ fi
 # scripts/install.sh is a stub: it downloads punktfunk-setup, verifies its sha256 and execs it
 # (design/installer-v2.md D1). Its whole value is being boring, so this checks that it still is.
 #
-# The install lines live in the binary. It embeds data/platforms.json and generates its commands
+# The install lines live in the binary. It embeds packaging/platforms.json and generates its commands
 # from it, so they are verbatim by construction rather than by a substring check —
 # crates/install/punktfunk-setup/tests/plan_goldens.rs asserts it. The detection and channel
 # matrices are scripts/ci/check-installer-behavior.sh, run in the rust lane where a binary can
@@ -150,7 +150,7 @@ if grep -qE '^\s*--(yes|channel|uninstall|dry-run|client|host)\)' scripts/instal
     fail=1
 fi
 # A stub that still carried an install line would be a second place for one to drift.
-installer_check='const fs=require("fs");const p=JSON.parse(fs.readFileSync("data/platforms.json","utf8"));const sh=fs.readFileSync("scripts/install.sh","utf8");let bad=0;for(const x of p.platforms){for(const line of x.install||[]){if(line.length>30&&sh.includes(line)){console.error(`::error::scripts/install.sh carries a platforms.json install line; the stub must not know one: ${line}`);bad=1}}}process.exit(bad)'
+installer_check='const fs=require("fs");const p=JSON.parse(fs.readFileSync("packaging/platforms.json","utf8"));const sh=fs.readFileSync("scripts/install.sh","utf8");let bad=0;for(const x of p.platforms){for(const line of x.install||[]){if(line.length>30&&sh.includes(line)){console.error(`::error::scripts/install.sh carries a platforms.json install line; the stub must not know one: ${line}`);bad=1}}}process.exit(bad)'
 if command -v bun >/dev/null 2>&1; then
     bun -e "$installer_check" || fail=1
 elif command -v node >/dev/null 2>&1; then
@@ -163,10 +163,11 @@ fi
 # Type=simple), so the console's first enable on a fresh install can fail at the systemd level.
 # Run the real script against a faked config dir.
 wi="$tmp/web-init"
-# $1 = wait seconds, $2 = config dir. Echoes the script's output; sets wi_rc / wi_secs.
+# $1 = wait seconds, $2 = config dir, also HOME so a run never reaches a real NSS store. Sets
+# wi_out / wi_rc / wi_secs.
 run_web_init() {
     _t0=$(date +%s)
-    wi_out=$(XDG_CONFIG_HOME="$2" sh scripts/web-init.sh "$1" 2>&1) && wi_rc=0 || wi_rc=$?
+    wi_out=$(HOME="$2" XDG_CONFIG_HOME="$2" sh scripts/web-init.sh "$1" 2>&1) && wi_rc=0 || wi_rc=$?
     wi_secs=$(( $(date +%s) - _t0 ))
 }
 # Report a case: $1 = name, $2 = 'wait'|'ready', the rest is context already in wi_out.
@@ -278,6 +279,39 @@ run_web_init 1 "$wi/bind-set"
 bind_case "an existing line wins" "$wi/bind-set" 100.64.0.3
 _n=$(grep -c '^PUNKTFUNK_UI_BIND=' "$wi/bind-set/punktfunk/host.env")
 [ "$_n" = 1 ] || { echo "::error::web-init.sh wrote PUNKTFUNK_UI_BIND $_n times"; fail=1; }
+
+# ------------------------------------------- the console's certificate in the user's NSS store
+#
+# Every punktfunk-console entry flagged C (a CA) comes back a trusted peer (P,,). The store holds
+# two certs under that nickname, since certutil -M reaches only one. Skipped without certutil or
+# openssl.
+if command -v certutil >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1; then
+    nss="$wi/nss/.pki/nssdb"
+    mkdir -p "$wi/nss/punktfunk" "$nss"
+    seed_token "$wi/nss"
+    seed_pair "$wi/nss" native-
+    _seeded=1
+    certutil -N -d "sql:$nss" --empty-password >/dev/null 2>&1 || _seeded=0
+    for _i in 1 2; do
+        openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=punktfunk \
+            -keyout "$wi/nss/k$_i.pem" -out "$wi/nss/c$_i.pem" >/dev/null 2>&1 || _seeded=0
+        certutil -A -d "sql:$nss" -n punktfunk-console -t C,, -i "$wi/nss/c$_i.pem" \
+            >/dev/null 2>&1 || _seeded=0
+    done
+    if [ "$_seeded" = 1 ]; then
+        run_web_init 1 "$wi/nss"
+        web_init_case "console cert trusted as a CA" ready
+        _flags=$(certutil -L -d "sql:$nss" | sed -n 's/^punktfunk-console  *\([^ ]*\).*/\1/p' | tr '\n' ' ')
+        [ "$_flags" = "P,, P,, " ] || {
+            echo "::error::web-init.sh left punktfunk-console trusted as '$_flags', expected 'P,, P,, '"
+            fail=1
+        }
+    else
+        echo "note: web-init.sh NSS case skipped, certutil couldn't seed a store here"
+    fi
+else
+    echo "note: web-init.sh NSS case skipped, no certutil or openssl here"
+fi
 
 rm -rf "$wi"
 

@@ -1,6 +1,6 @@
 # Package portable Windows Client (.zip) — ZERO WinUI 3, ZERO MSIX, ZERO WebView2.
 param(
-    [string]$Version = "0.48.0-custom",
+    [string]$Version = "0.49.0-custom",
     [switch]$WithEasyTier
 )
 

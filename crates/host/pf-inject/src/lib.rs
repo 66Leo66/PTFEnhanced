@@ -216,6 +216,25 @@ pub(crate) fn aim() -> AimState {
     AIM.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// The aim's generation and first head's extent in one read, without cloning its names: the
+/// injector service reads them on every wake.
+pub(crate) fn aim_head() -> (u64, Option<(u16, u16)>) {
+    let aim = AIM.read().unwrap_or_else(|e| e.into_inner());
+    (aim.generation, aim.target.extent)
+}
+
+/// Capture bring-ups so far: a new one may stream another head.
+pub fn aim_generation() -> u64 {
+    AIM.read().unwrap_or_else(|e| e.into_inner()).generation
+}
+
+/// `f` on the aim under its read lock: a reader on every motion takes the fields it needs
+/// without cloning the rest.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_aim<R>(f: impl FnOnce(&AimState) -> R) -> R {
+    f(&AIM.read().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Write the aim under its lock. A capture bring-up bumps the generation after its head is in
 /// place, in the same write, so a reader that sees the new generation sees that head.
 pub(crate) fn publish_aim(bring_up: bool, write: impl FnOnce(&mut head_pick::StreamTarget)) {
@@ -564,11 +583,11 @@ pub fn pen_supported() -> bool {
     pen::synthetic_pen_available()
 }
 
-/// CoreGraphics tablet events, posted with the Accessibility grant the mouse needs. Same
-/// `PUNKTFUNK_PEN` kill-switch.
+/// CoreGraphics tablet events, offered with the Accessibility grant the pen's create needs,
+/// read at each offer, and under the same `PUNKTFUNK_PEN` kill-switch.
 #[cfg(target_os = "macos")]
 pub fn pen_supported() -> bool {
-    pf_host_config::row_bool("PUNKTFUNK_PEN")
+    pf_host_config::row_bool("PUNKTFUNK_PEN") && post_event_access()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
@@ -610,6 +629,25 @@ pub fn uinput_reaches() -> bool {
 /// As [`uinput_reaches`].
 #[cfg(not(target_os = "linux"))]
 pub fn uinput_reach_known() -> bool {
+    true
+}
+
+/// Whether the box-wide devices this crate makes reach this process's own user: seat0's active
+/// session is this uid's ([`uinput_reach::desk_is_ours`]). Yes where nobody can tell.
+#[cfg(target_os = "linux")]
+pub fn desk_is_ours() -> bool {
+    uinput_reach::desk_is_ours()
+}
+
+/// Whether this login session is on the console, where the virtual HID devices land.
+#[cfg(target_os = "macos")]
+pub fn desk_is_ours() -> bool {
+    hid_input::on_console()
+}
+
+/// The Windows host follows the console session: the box is the principal.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn desk_is_ours() -> bool {
     true
 }
 
@@ -1097,6 +1135,11 @@ mod pad_shm_ring;
 /// everywhere or nowhere.
 #[path = "inject/pad_slots.rs"]
 pub mod pad_slots;
+/// Wakes a session's input thread when one of its pads has a request waiting
+/// ([`pad_wake::PadWake`]).
+#[cfg(target_os = "linux")]
+#[path = "inject/linux/pad_wake.rs"]
+pub mod pad_wake;
 /// The IMU clock virtual pads stamp into their input reports ([`sensor_clock::SensorClock`]):
 /// elapsed time in DualSense 1/3 µs, DualShock 4 5.33 µs, and µs for 8BitDo and HORIPAD.
 #[path = "inject/sensor_clock.rs"]
@@ -1270,6 +1313,13 @@ pub mod pen;
 #[cfg(target_os = "windows")]
 #[path = "inject/windows/pointer_windows.rs"]
 pub mod pen;
+/// The Linux pen's transitions → evdev events. Pure, so its tests run on any OS.
+#[cfg(any(target_os = "linux", test))]
+#[path = "inject/linux/pen_frames.rs"]
+mod pen_frames;
+#[cfg(any(target_os = "windows", test))]
+#[path = "inject/windows/pointer_plan.rs"]
+mod pointer_plan;
 /// Streamed output's desktop rect that every absolute coordinate (pen, touch, absolute
 /// mouse) maps into — published at capture bring-up, resolved through the CCD source rect
 /// (cursor-readback poller's resolver, so both directions agree). Mapping over the whole

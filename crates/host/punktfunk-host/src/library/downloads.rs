@@ -277,22 +277,25 @@ fn changed(app: &str, title: &str, state: &str) {
     });
 }
 
-/// `provider`'s titles by `external_id`: library id and title. Only published entries resolve,
-/// so a report can't name a title it doesn't own.
-fn owned_by(provider: &str) -> HashMap<String, (String, String)> {
-    super::provider_rows(provider)
-        .into_iter()
-        .filter_map(|e| {
-            let external = e.external_id.clone()?;
-            Some((external, (super::library_id_for(&e), e.title.clone())))
-        })
-        .collect()
+/// The titles of `provider` that `reports` name, by `external_id`: library id and title. Only
+/// published entries resolve, so a report can't name a title it doesn't own.
+fn owned_by(provider: &str, reports: &[DownloadReport]) -> HashMap<String, (String, String)> {
+    let named = |id: &&str| reports.iter().any(|r| r.external_id == *id);
+    super::map_provider_rows(provider, |e| {
+        let external = e.external_id.as_deref().filter(named)?;
+        Some((
+            external.to_owned(),
+            (super::library_id_for(e), e.title.clone()),
+        ))
+    })
+    .into_iter()
+    .collect()
 }
 
 /// Apply `provider`'s report. Returns how many rows matched one of its titles; the rest are
 /// dropped. Rows it leaves out age toward [`SILENCE`].
 pub fn report(provider: &str, reports: Vec<DownloadReport>) -> usize {
-    let owned = owned_by(provider);
+    let owned = owned_by(provider, &reports);
     let now = Instant::now();
     let stamp = now_rfc3339();
     let mut events = Vec::new();
@@ -490,7 +493,9 @@ impl Waited {
             ),
             Self::Paused => (
                 "launch_download_paused",
-                format!("{title}'s download was paused. Start it again to resume."),
+                format!(
+                    "{title}'s download was paused. Start the game again to continue downloading."
+                ),
             ),
             Self::Stalled => (
                 "launch_download_stalled",
@@ -639,7 +644,8 @@ pub fn call(provider: &str, app: &str, external_id: &str, action: Action) -> Res
 
 /// Fill each entry's `free_bytes` from its `target`, which must lie under one of its plugin's
 /// write grants, read where the plugin lives (`manifest::home_of`); a target outside them is
-/// dropped. One grant read and one stat per target.
+/// dropped. One grant read and one stat per target. A target in a network grant keeps no free
+/// space: this host never reads a share as itself.
 pub fn fill_free<'a>(games: impl IntoIterator<Item = &'a mut GameEntry>) {
     // (provider, target) → free bytes when granted, `None` when not.
     let mut seen: HashMap<(String, String), Option<Option<u64>>> = HashMap::new();
@@ -657,55 +663,19 @@ pub fn fill_free<'a>(games: impl IntoIterator<Item = &'a mut GameEntry>) {
             .or_insert_with(|| {
                 let home = crate::plugins::manifest::home_of(&provider);
                 let access = crate::plugins::access::AccessStore::open(home);
-                (!provider.is_empty() && access.may_write(&provider, Path::new(&target)))
-                    .then(|| free_bytes(Path::new(&target)))
+                let network = access.net_grant_for(&provider, &target, true).is_some();
+                (!provider.is_empty() && access.may_write(&provider, Path::new(&target))).then(
+                    || match network {
+                        true => None,
+                        false => crate::hostsys::files::free_bytes(Path::new(&target)),
+                    },
+                )
             });
         match answer {
             Some(free) => install.free_bytes = *free,
             None => install.target = None,
         }
     }
-}
-
-#[cfg(unix)]
-fn free_bytes(path: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut s = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: `c` is a NUL-terminated path that outlives the call, and `s` is writable storage
-    // for one `statvfs`, which the call fills completely when it returns 0.
-    if unsafe { libc::statvfs(c.as_ptr(), s.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    // SAFETY: the call returned 0, so it initialised `s`.
-    let s = unsafe { s.assume_init() };
-    // The field widths differ by platform: a cast one needs is a no-op on another.
-    #[allow(clippy::unnecessary_cast)]
-    Some((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
-}
-
-#[cfg(windows)]
-fn free_bytes(path: &Path) -> Option<u64> {
-    use windows::core::HSTRING;
-    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let mut free: u64 = 0;
-    // SAFETY: `HSTRING` is a valid path that outlives the call; `free` is a live local.
-    // The API retains neither.
-    unsafe {
-        GetDiskFreeSpaceExW(
-            &HSTRING::from(path.as_os_str()),
-            Some(&mut free),
-            None,
-            None,
-        )
-    }
-    .ok()?;
-    Some(free)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn free_bytes(_path: &Path) -> Option<u64> {
-    None
 }
 
 #[cfg(test)]

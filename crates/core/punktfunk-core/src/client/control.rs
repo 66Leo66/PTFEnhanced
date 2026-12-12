@@ -6,8 +6,9 @@ use crate::quic::{ClipControl, ClipOffer, ProbeRequest, Welcome};
 /// One outbound enum so the worker's `select!` has a single writer — two `&mut ctrl_send`
 /// borrows across branches do not compile.
 pub(crate) enum CtrlRequest {
-    /// A mode and the view the picture is shown at, `None` for the mode itself.
-    Mode(Mode, Option<(u32, u32)>),
+    /// A mode, the view the picture is shown at (`None` for the mode itself), and what became
+    /// of the picture's size on the glass.
+    Mode(Mode, Option<(u32, u32)>, crate::quic::DisplaySize),
     /// A codec ask: these `CODEC_*` bits can't be decoded here.
     Codec(u8),
     Probe(ProbeRequest),
@@ -43,6 +44,8 @@ pub(crate) struct Negotiated {
     pub(crate) welcome: Welcome,
     /// SHA-256 of the presented host cert; TOFU callers persist this.
     pub(crate) host_fingerprint: [u8; 32],
+    /// [`super::NativeClient::pq_pin`].
+    pub(crate) pq_pin: Option<super::PqPin>,
     /// Host clock minus client clock (ns). `0` = no skew handshake (old host or synced clocks).
     pub(crate) clock_offset_ns: i64,
     /// Connect-time min RTT (ns). `None` = host never answered, so mid-stream re-sync stays off.

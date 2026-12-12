@@ -220,20 +220,10 @@ export const bwrapArgv = (
 		argv.push("--bind", paths.ui.dir, UI_DIR);
 		argv.push("--setenv", "PUNKTFUNK_UI_PORT", String(paths.ui.port));
 	}
-	// What it said it needs. `-try` so an uninstalled launcher's dir is simply absent rather
-	// than a sandbox that refuses to start.
-	for (const p of [...(manifest.reads ?? []), ...(manifest.files ?? [])]) {
-		const abs = bindable(p, paths, false, false);
-		if (abs) argv.push("--ro-bind-try", abs, at(abs));
-	}
-	for (const p of manifest.writes ?? []) {
-		const abs = bindable(p, paths, true, false);
-		if (abs) argv.push("--bind-try", abs, at(abs));
-	}
-	// Operator grants are read-only unless one opts into write.
-	for (const grant of grants) {
-		const abs = bindable(grant.path, paths, grant.write, true);
-		if (abs) argv.push(grant.write ? "--bind-try" : "--ro-bind-try", abs, at(abs));
+	// What it said it needs, and what the operator granted. `-try` so an uninstalled launcher's
+	// dir is simply absent rather than a sandbox that refuses to start.
+	for (const bind of optionalBinds(manifest, paths, grants)) {
+		argv.push(bind.write ? "--bind-try" : "--ro-bind-try", bind.path, at(bind.path));
 	}
 	// bwrap fails on a link it can't place, so none lands on, in or above anything placed. A
 	// link is a symlink inside the sandbox, not a bind, so it is judged as a read.
@@ -464,6 +454,130 @@ export const refusedRoot = (
 	return paths.some((x) => homes.some((h) => configs.some((c) => refused(x, h, c))));
 };
 
+/**
+ * The folders {@link bwrapArgv} and {@link seatbeltProfile} bind only when they exist at the
+ * sandbox's start: manifest `reads`, `files` and `writes`, then grants, which are read-only unless
+ * one opts into write. A folder made later stays outside a running sandbox, so the runner restarts
+ * the plugin when one of these appears or goes.
+ *
+ * `real` is where `path` leads ({@link followTrusted}), judged by {@link refusedRoot} as well. A
+ * path through a link that is, or sits in, a folder a plugin or another account writes is left
+ * out, and `dropped` hears it: a write grant swapped for a link is one.
+ */
+export const optionalBinds = (
+	manifest: PluginManifest,
+	paths: Pick<SandboxPaths, "home" | "configDir">,
+	grants: readonly GrantedRoot[] = [],
+	dropped?: (path: string) => void,
+): { path: string; real: string; write: boolean }[] => {
+	const declared: [string, boolean, boolean][] = [
+		...[...(manifest.reads ?? []), ...(manifest.files ?? [])].map(
+			(p) => [p, false, false] as [string, boolean, boolean],
+		),
+		...(manifest.writes ?? []).map((p) => [p, true, false] as [string, boolean, boolean]),
+		...grants.map((g) => [g.path, g.write, true] as [string, boolean, boolean]),
+	];
+	const written = writtenFolders(paths, grants);
+	return declared.flatMap(([p, write, operator]) => {
+		const abs = bindable(p, paths, write, operator);
+		if (!abs) return [];
+		const real = followTrusted(abs, written);
+		if (real === undefined) dropped?.(abs);
+		return real !== undefined && !refusedRoot(real, paths.home, paths.configDir, write, operator)
+			? [{ path: abs, real, write }]
+			: [];
+	});
+};
+
+/** Folders any account may write. A link in one leads wherever its maker chose. */
+const SHARED = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/Users/Shared"];
+
+/** `p`'s `dev:ino`, or its own entry's with `follow` off; `undefined` when absent. */
+const fileId = (p: string, follow = true): string | undefined => {
+	try {
+		const s = (follow ? fs.statSync : fs.lstatSync)(p, { bigint: true });
+		return `${s.dev}:${s.ino}`;
+	} catch {
+		return undefined;
+	}
+};
+
+/** Every plugin's grants: one plugin's write grant holds what another one's reads may pass. */
+const everyGrant = (configDir: string): GrantedRoot[] => {
+	try {
+		return Object.values(readGrants(configDir)).flatMap(rootsOf);
+	} catch {
+		return [];
+	}
+};
+
+/**
+ * The folders a plugin or another account may have put a link in: {@link SHARED} and every
+ * plugin's write grants. A manifest's own `writes` all lie in `/tmp`. A write grant counts by its
+ * own entry, so one its plugin swapped for a link names that link. Device and inode name each,
+ * so no other spelling of a name gets past.
+ */
+const writtenFolders = (
+	paths: Pick<SandboxPaths, "home" | "configDir">,
+	grants: readonly GrantedRoot[],
+): Set<string> => {
+	const granted = [...grants, ...everyGrant(paths.configDir)]
+		.filter((g) => g.write)
+		.map((g) => expandHome(g.path, paths.home))
+		.filter((p) => path.isAbsolute(p) && !traverses(p));
+	return new Set([
+		...SHARED.flatMap((p) => fileId(p) ?? []),
+		...granted.flatMap((p) => fileId(p, false) ?? []),
+	]);
+};
+
+/**
+ * `abs` with each link on it followed, as the file system spells the result, or `undefined` when a
+ * link on the way is one of `written` or sits in or below one: whoever writes there chose its
+ * target. A link's `..` steps back from the folder the link sits in, as the kernel's does. A tail
+ * that does not exist yet stays as spelled.
+ */
+const followTrusted = (abs: string, written: ReadonlySet<string>): string | undefined => {
+	let rest = abs.split("/").filter(Boolean);
+	let at = "/";
+	let inside = false;
+	let last: string | undefined;
+	try {
+		// Linux follows 40 links and macOS 32; past that the kernel calls it a loop.
+		for (let links = 0; rest.length > 0; ) {
+			const name = rest[0] as string;
+			const next = name === ".." ? path.dirname(at) : path.join(at, name);
+			let s: fs.BigIntStats;
+			try {
+				s = fs.lstatSync(next, { bigint: true });
+			} catch {
+				break;
+			}
+			if (s.isSymbolicLink()) {
+				if (inside || written.has(`${s.dev}:${s.ino}`) || ++links > 40) return undefined;
+				const to = fs.readlinkSync(next);
+				if (path.isAbsolute(to)) [at, inside, last] = ["/", false, undefined];
+				rest = [...to.split("/").filter(Boolean), ...rest.slice(1)];
+				continue;
+			}
+			last = `${s.dev}:${s.ino}`;
+			inside ||= written.has(last);
+			at = next;
+			rest = rest.slice(1);
+		}
+		// A missing folder followed by `..` leads nowhere the kernel would go.
+		if (rest.includes("..")) return undefined;
+		// The same folder by its own spelling (case, normalization), or nothing if it moved meanwhile.
+		const real = fs.realpathSync(at);
+		const now = fs.lstatSync(real, { bigint: true });
+		return last === undefined || `${now.dev}:${now.ino}` === last
+			? path.join(real, ...rest)
+			: undefined;
+	} catch {
+		return undefined;
+	}
+};
+
 /** `p` has a `..` component, which the kernel resolves past a link the text check never saw. */
 const traverses = (p: string): boolean => p.split("/").includes("..");
 
@@ -521,11 +635,22 @@ export const netlinkFilter = (arch: string = process.arch): Buffer | undefined =
 	return out;
 };
 
-/** The environment inside: no inherited values, and nothing that is not needed there. */
+/**
+ * The environment inside: nothing inherited but the session's XDG data and config homes, which a
+ * scanner needs to find a launcher whose folders were moved. A relative one is ignored, as XDG
+ * says. They name folders only: what binds is still the manifest's and the grants'.
+ */
 export const sandboxEnv = (
 	home: string,
 	extra: Record<string, string> = {},
+	from: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> => ({
+	...Object.fromEntries(
+		(["XDG_DATA_HOME", "XDG_CONFIG_HOME"] as const).flatMap((k) => {
+			const v = from[k];
+			return v && path.isAbsolute(v) ? [[k, v]] : [];
+		}),
+	),
 	// The REAL home, which is where a `~/...` read is bound. A plugin finds its declared paths
 	// with os.homedir(); pointing this at the state dir sends every scanner somewhere empty.
 	// Writable state is PUNKTFUNK_CONFIG_DIR's job, not this one's.
@@ -596,15 +721,31 @@ export const pastaArgv = (pid: number, pidFile: string, ports: readonly number[]
 ];
 
 /**
+ * `plugin-run/plugin-grants.json` parsed once, for a caller that asks about several units. A
+ * missing, malformed or non-object file grants nothing: it reads as empty.
+ */
+export const readGrants = (configDir: string): Record<string, unknown> => {
+	try {
+		const map: unknown = JSON.parse(
+			fs.readFileSync(path.join(configDir, "plugin-run", "plugin-grants.json"), "utf8"),
+		);
+		return typeof map === "object" && map !== null ? (map as Record<string, unknown>) : {};
+	} catch {
+		return {};
+	}
+};
+
+/**
  * The TCP ports on this computer the operator granted `id`, from `plugin-run/plugin-grants.json`.
  * Anything that is no port, and every port of Punktfunk's own (47980–48010, which trust a
  * loopback caller), is dropped: the host refuses those too.
  */
-export const grantedPorts = (configDir: string, id: string): number[] => {
+export const grantedPorts = (
+	configDir: string,
+	id: string,
+	map: Record<string, unknown> = readGrants(configDir),
+): number[] => {
 	try {
-		const map = JSON.parse(
-			fs.readFileSync(path.join(configDir, "plugin-run", "plugin-grants.json"), "utf8"),
-		) as Record<string, unknown>;
 		const ports = (map[id] as { ports?: unknown } | null)?.ports;
 		if (!Array.isArray(ports)) return [];
 		return ports.filter(
@@ -622,12 +763,15 @@ export const grantedPorts = (configDir: string, id: string): number[] => {
  * link joins the grant its target is in. Anything else — malformed JSON, a missing entry, grants
  * that do not parse strictly — grants nothing, and a malformed link is dropped alone.
  */
-export const grantedRoots = (configDir: string, id: string): GrantedRoot[] => {
+export const grantedRoots = (
+	configDir: string,
+	id: string,
+	map: Record<string, unknown> = readGrants(configDir),
+): GrantedRoot[] => rootsOf(map[id]);
+
+/** One plugin's entry of `plugin-grants.json`, as {@link grantedRoots} reads it. */
+const rootsOf = (entry: unknown): GrantedRoot[] => {
 	try {
-		const map = JSON.parse(
-			fs.readFileSync(path.join(configDir, "plugin-run", "plugin-grants.json"), "utf8"),
-		) as Record<string, unknown>;
-		const entry = map[id];
 		if (Array.isArray(entry)) {
 			if (!entry.every((p) => typeof p === "string")) return [];
 			return entry.map((p) => ({ path: p, write: false }));
@@ -743,12 +887,15 @@ const spellings = (p: string): string[] => {
  * binds, from the same rules. Read-only and runnable: its code, manifest `reads`, granted roots.
  * Read-write: its state dir, its temp dir, manifest `writes` under `/tmp`, grants marked `write`.
  * A path whose quote, backslash or control character could end an SBPL string is left out, as is
- * anything {@link refusedRoot} refuses.
+ * anything {@link optionalBinds} leaves out. A declared path or grant is named as spelled and where
+ * it leads, the one {@link refusedRoot} judged. The state dir is named by its own entry, never
+ * through a link there, and its plugin can't remove or rename it.
  *
- * Its only socket is the host's, until it declared network: then the internet, DNS through
- * mDNSResponder, and of this computer's loopback only `ports`, what pasta forwards on Linux.
- * Seatbelt names no address but loopback, so this computer's own LAN address stays reachable,
- * which pasta's namespace does not lead back to.
+ * The plugin's only socket is the host's socket unless it declares `network`. Then it reaches the
+ * internet, DNS through mDNSResponder, and of this computer's loopback the granted `ports`, as
+ * pasta forwards them on Linux. The `localhost` deny is not complete: SBPL names few addresses,
+ * and macOS doesn't stop every way to this computer's loopback, with or without `network`. The
+ * security page says so; no rule here closes it.
  */
 export const seatbeltProfile = (
 	manifest: PluginManifest,
@@ -760,10 +907,10 @@ export const seatbeltProfile = (
 	const write: string[] = [];
 	const meta = new Set<string>();
 	const quotable = (s: string) => !/["\\\p{Cc}]/u.test(s);
-	// Every spelling of `p` as `kind` into `into`, and each parent's metadata, which bwrap's
-	// parents give. `false` when `p` was left out.
-	const add = (into: string[] | Set<string>, p: string, kind = "subpath"): boolean => {
-		const all = spellings(p);
+	// Every spelling of `p` (or each of `p`) as `kind` into `into`, and each parent's metadata,
+	// which bwrap's parents give. `false` when `p` was left out.
+	const add = (into: string[] | Set<string>, p: string | string[], kind = "subpath"): boolean => {
+		const all = typeof p === "string" ? spellings(p) : [...new Set(p)];
 		if (!all.every(quotable)) return false;
 		for (const s of all) {
 			const rule = `(${kind} "${s}")`;
@@ -779,28 +926,29 @@ export const seatbeltProfile = (
 	// bun lists the directory of the module it starts from, which bwrap leaves holding the bundle.
 	add(read, path.dirname(paths.runner), "literal");
 	add(read, paths.view);
-	add(write, paths.stateDir);
+	// The state dir by its own entry, so a link there leads nowhere it may write.
+	const state = path.basename(paths.stateDir);
+	const entry = spellings(path.dirname(paths.stateDir)).map((d) => path.join(d, state));
+	const pinned = add(write, entry) ? entry : [];
 	add(write, path.join(paths.view, VIEW.tmp));
-	for (const p of [...(manifest.reads ?? []), ...(manifest.files ?? [])]) {
-		const abs = bindable(p, paths, false, false);
-		if (abs) add(read, abs);
+	for (const bind of optionalBinds(manifest, paths, grants)) {
+		add(bind.write ? write : read, [bind.path, bind.real]);
 	}
-	for (const p of manifest.writes ?? []) {
-		const abs = bindable(p, paths, true, false);
-		if (abs) add(write, abs);
-	}
+	const written = writtenFolders(paths, grants);
 	for (const grant of grants) {
-		const abs = bindable(grant.path, paths, grant.write, true);
-		if (!abs) continue;
-		add(grant.write ? write : read, abs);
-		// The link itself is read on the way to its target, which the grant holds.
+		if (!bindable(grant.path, paths, grant.write, true)) continue;
+		// The link itself is read on the way to its target, which the grant holds: the rule names
+		// the link's own entry, never where it leads.
 		for (const link of grant.links ?? []) {
 			if (
-				link.path === path.resolve(link.path) &&
-				!traverses(link.target) &&
-				bindable(link.path, paths, false, true)
+				link.path !== path.resolve(link.path) ||
+				traverses(link.target) ||
+				!bindable(link.path, paths, false, true)
 			)
-				add(meta, link.path, "literal");
+				continue;
+			const parent = followTrusted(path.dirname(link.path), written);
+			if (parent !== undefined)
+				add(meta, [link.path, path.join(parent, path.basename(link.path))], "literal");
 		}
 	}
 	const socket: string[] = [];
@@ -813,21 +961,29 @@ export const seatbeltProfile = (
 	};
 	allow("file-read* process-exec", read);
 	allow("file-read* file-write* process-exec", write);
+	// Its state dir stays, as a bwrap mount point does: the reaper finds its processes by it.
+	if (pinned.length > 0)
+		rules.push(`(deny file-write-unlink ${pinned.map((s) => `(literal "${s}")`).join(" ")})`);
 	allow("file-read-metadata", meta);
 	rules.push("(allow system-socket (socket-domain AF_UNIX))");
 	allow("network-outbound", socket);
 	if (paths.ui) {
+		// The runner dials this name. The plugin may only bind a socket there, and moves no socket:
+		// a rename unlinks its source, so no link or other socket is moved or swapped in.
 		const page = spellings(path.join(paths.view, VIEW.ui)).filter(quotable);
-		allow("file-write-create file-write-unlink", page.map((s) => `(literal "${s}")`));
+		const names = page.map((s) => `(literal "${s}")`).join(" ");
+		if (names) rules.push(`(allow file-write-create (require-all (vnode-type SOCKET) (require-any ${names})))`);
+		rules.push("(deny file-write-unlink (vnode-type SOCKET))");
 		allow("network-bind", page.map((s) => `(local unix-socket (path-literal "${s}"))`));
 	}
 	if (manifest.network) {
 		rules.push(
 			"(allow system-socket (socket-domain AF_INET) (socket-domain AF_INET6))",
+			// Seatbelt drops the localhost deny unless a path rule comes before the address rules.
+			'(allow network-outbound (literal "/private/var/run/mDNSResponder"))',
 			'(allow network-outbound (remote ip "*:*"))',
 			'(deny network-outbound (remote ip "localhost:*"))',
 			'(allow mach-lookup (global-name "com.apple.SystemConfiguration.DNSConfiguration"))',
-			'(allow network-outbound (literal "/private/var/run/mDNSResponder"))',
 		);
 		const open = ports.filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
 		allow("network-outbound", open.map((p) => `(remote tcp "localhost:${p}")`));

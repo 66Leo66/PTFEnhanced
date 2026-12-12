@@ -55,7 +55,8 @@ $SWITCH"
     PF_SUDO_OK="$SUDO_OK" PUNKTFUNK_SRC="$SRC" PUNKTFUNK_BOX="$BOX" exec bash "$SRC/scripts/steamdeck/update.sh"
 fi
 
-bash "$SRC/scripts/steamdeck/heal-box.sh" "$BOX"
+ensure_box
+[ "$BOX_NEW" = 0 ] || provision_box
 log "Rebuilding host (release)"
 # nvenc,vulkan-encode matches the packaged builds (deb/arch/rpm) — see install.sh.
 # punktfunk-encode-worker rides along: host and worker version-check each other over their socket
@@ -146,6 +147,22 @@ if [ -f "$CONFIG/web.env" ] && find "$CONFIG/web.env" -maxdepth 0 -perm /0077 2>
     warn "Tightened to 0600, but that does NOT un-expose the password it already leaked to every"
     warn "local account. Reset it: put a PUNKTFUNK_UI_PASSWORD line in $CONFIG/web.env, then"
     warn "  systemctl --user restart punktfunk-web"
+fi
+
+# The console's certificate is a trusted peer, never a CA, in the user's NSS store. SteamOS runs
+# no web-init.sh, so these lines are its copy (see there).
+NSSDB="$HOME/.pki/nssdb"
+if command -v certutil >/dev/null 2>&1 && [ -f "$NSSDB/cert9.db" ] &&
+    certutil -L -d "sql:$NSSDB" 2>/dev/null | grep -E '^punktfunk-console +[^ ]*C' >/dev/null; then
+    pem=
+    certutil -L -d "sql:$NSSDB" -n punktfunk-console -a 2>/dev/null | while IFS= read -r line; do
+        pem="$pem$line
+"
+        case "$line" in *'END CERTIFICATE'*)
+            printf '%s' "$pem" | certutil -A -d "sql:$NSSDB" -n punktfunk-console -t P,, -a || true
+            pem= ;;
+        esac
+    done || true
 fi
 
 # Retrofit config that install.sh now writes but older installs predate (both idempotent):

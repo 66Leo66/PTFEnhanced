@@ -185,9 +185,16 @@ pub struct SlicePlan {
 /// Concealment signals: planning continues, the session layer requests recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanWarning {
-    /// An RPS (or list) entry named a picture the DPB does not hold. Matching
+    /// A reference list reaches a picture the DPB does not hold. Matching
     /// reference-list positions carry an in-place substitute.
     MissingReference {
+        context: &'static str,
+        detail: String,
+    },
+    /// A current RPS entry names a picture the DPB does not hold, and no slice's reference
+    /// list reaches it: the picture decodes whole. NVENC lists every long-term picture it
+    /// holds as current, so its anchor after a lost long-term picture carries one.
+    UnusedReferenceMissing {
         context: &'static str,
         detail: String,
     },
@@ -208,13 +215,17 @@ impl PlanWarning {
     /// `NonZeroReorder` is not damage: it fires on the AU that activates an SPS
     /// (opening IRAP, ABR resolution change). Treating it as concealment would
     /// release that IRAP unshown and poison [`crate::clean::CleanLedger`] on the
-    /// picture that is clean by construction.
+    /// picture that is clean by construction. `UnusedReferenceMissing` is not damage
+    /// either: no sample of the picture predicts from the absent one, and dropping it
+    /// drops the host's recovery anchor.
     ///
     /// Exhaustive, no wildcard — a new variant must pick a side.
     pub fn is_integrity(&self) -> bool {
         match self {
             PlanWarning::MissingReference { .. } | PlanWarning::TruncatedAu { .. } => true,
-            PlanWarning::NonZeroReorder { .. } => false,
+            PlanWarning::NonZeroReorder { .. } | PlanWarning::UnusedReferenceMissing { .. } => {
+                false
+            }
         }
     }
 }
@@ -369,6 +380,42 @@ struct RefPicSet {
     ref_pic_set_lt_curr: Vec<Option<DpbEntry<PicId>>>,
     ref_pic_set_st_foll: Vec<Option<DpbEntry<PicId>>>,
     ref_pic_set_lt_foll: Vec<Option<DpbEntry<PicId>>>,
+
+    /// Current entries the DPB lacked, before `fill_missing` stood a picture in.
+    absent: Vec<Absent>,
+}
+
+/// One of the three current sets, by the name its warning carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CurrSet {
+    StBefore,
+    StAfter,
+    Lt,
+}
+
+/// A current RPS entry the DPB does not hold: damage only if a slice's list reaches it.
+struct Absent {
+    set: CurrSet,
+    index: usize,
+    poc: i32,
+}
+
+impl Absent {
+    fn context(&self) -> &'static str {
+        match self.set {
+            CurrSet::StBefore => "short-term RPS entry (RefPicSetStCurrBefore)",
+            CurrSet::StAfter => "short-term RPS entry (RefPicSetStCurrAfter)",
+            CurrSet::Lt => "long-term RPS entry (RefPicSetLtCurr)",
+        }
+    }
+
+    /// The warning for a slice whose list reaches this entry.
+    fn reached(&self) -> PlanWarning {
+        PlanWarning::MissingReference {
+            context: self.context(),
+            detail: format!("poc {}", self.poc),
+        }
+    }
 }
 
 impl RefPicSet {
@@ -659,6 +706,17 @@ impl H265Planner {
         }
         let cur = current
             .ok_or_else(|| PlanError::Parse("access unit contains no coded picture".into()))?;
+
+        // A current entry the DPB lacks and no slice reached is no damage; a decoder
+        // that reads the RPS itself still has to be told ([`conceal`]).
+        for absent in &self.rps.absent {
+            if !warnings.contains(&absent.reached()) {
+                warnings.push(PlanWarning::UnusedReferenceMissing {
+                    context: absent.context(),
+                    detail: format!("poc {}", absent.poc),
+                });
+            }
+        }
 
         // 8.3.2 retains pictures this AU does not use (`used_by_curr_pic`
         // clear), so the slice lists decide. An IRAP's lists are empty, so this
@@ -979,7 +1037,8 @@ impl H265Planner {
     }
 
     // 8.3.2 second half (8-6/8-7 plus marking). `None` stays positional for
-    // list construction; a miss the current picture needs is MissingReference.
+    // list construction. A current miss goes to `absent`: the lists decide whether
+    // the picture needs it.
     fn derive_and_mark_rps(&mut self, warnings: &mut Vec<PlanWarning>) {
         let mask = self.max_pic_order_cnt_lsb.wrapping_sub(1);
 
@@ -1005,9 +1064,10 @@ impl H265Planner {
                 self.dpb.find_ref_by_poc_masked(poc, mask)
             };
             if reference.is_none() {
-                warnings.push(PlanWarning::MissingReference {
-                    context: "long-term RPS entry (RefPicSetLtCurr)",
-                    detail: format!("poc {poc}"),
+                self.rps.absent.push(Absent {
+                    set: CurrSet::Lt,
+                    index: self.rps.ref_pic_set_lt_curr.len(),
+                    poc,
                 });
             }
             self.rps.ref_pic_set_lt_curr.push(reference);
@@ -1036,9 +1096,10 @@ impl H265Planner {
         for &poc in &self.rps.poc_st_curr_before {
             let reference = self.dpb.find_short_term_ref_by_poc(poc);
             if reference.is_none() {
-                warnings.push(PlanWarning::MissingReference {
-                    context: "short-term RPS entry (RefPicSetStCurrBefore)",
-                    detail: format!("poc {poc}"),
+                self.rps.absent.push(Absent {
+                    set: CurrSet::StBefore,
+                    index: self.rps.ref_pic_set_st_curr_before.len(),
+                    poc,
                 });
             }
             self.rps.ref_pic_set_st_curr_before.push(reference);
@@ -1046,9 +1107,10 @@ impl H265Planner {
         for &poc in &self.rps.poc_st_curr_after {
             let reference = self.dpb.find_short_term_ref_by_poc(poc);
             if reference.is_none() {
-                warnings.push(PlanWarning::MissingReference {
-                    context: "short-term RPS entry (RefPicSetStCurrAfter)",
-                    detail: format!("poc {poc}"),
+                self.rps.absent.push(Absent {
+                    set: CurrSet::StAfter,
+                    index: self.rps.ref_pic_set_st_curr_after.len(),
+                    poc,
                 });
             }
             self.rps.ref_pic_set_st_curr_after.push(reference);
@@ -1063,8 +1125,8 @@ impl H265Planner {
 
         // A named picture the DPB lacks takes a stand-in at its position, so the
         // decode binds a real picture wherever the slice can point: the nearest
-        // present entry of its set, else the DPB reference closest in POC. The
-        // MissingReference above still conceals the AU. Hardware fed an inter
+        // present entry of its set, else the DPB reference closest in POC. A slice
+        // whose list reaches the stand-in conceals the AU. Hardware fed an inter
         // slice with an empty list corrupts its DPB for the rest of the GOP.
         fill_missing(
             &self.dpb,
@@ -1313,9 +1375,9 @@ impl H265Planner {
             &hdr.ref_pic_list_modification.list_entry_l0,
             // Equation 8-8: list 0 leads with the past (StCurrBefore).
             [
-                &self.rps.ref_pic_set_st_curr_before,
-                &self.rps.ref_pic_set_st_curr_after,
-                &self.rps.ref_pic_set_lt_curr,
+                (&self.rps.ref_pic_set_st_curr_before, CurrSet::StBefore),
+                (&self.rps.ref_pic_set_st_curr_after, CurrSet::StAfter),
+                (&self.rps.ref_pic_set_lt_curr, CurrSet::Lt),
             ],
             warnings,
         );
@@ -1329,9 +1391,9 @@ impl H265Planner {
                 &hdr.ref_pic_list_modification.list_entry_l1,
                 // Equation 8-10: list 1 leads with the future (StCurrAfter).
                 [
-                    &self.rps.ref_pic_set_st_curr_after,
-                    &self.rps.ref_pic_set_st_curr_before,
-                    &self.rps.ref_pic_set_lt_curr,
+                    (&self.rps.ref_pic_set_st_curr_after, CurrSet::StAfter),
+                    (&self.rps.ref_pic_set_st_curr_before, CurrSet::StBefore),
+                    (&self.rps.ref_pic_set_lt_curr, CurrSet::Lt),
                 ],
                 warnings,
             )
@@ -1349,27 +1411,31 @@ impl H265Planner {
         num_active: usize,
         modification_flag: bool,
         list_entries: &[u32],
-        set_order: [&Vec<Option<DpbEntry<PicId>>>; 3],
+        set_order: [(&Vec<Option<DpbEntry<PicId>>>, CurrSet); 3],
         warnings: &mut Vec<PlanWarning>,
     ) -> Vec<RefPic> {
-        // Equations 8-8/8-10: RefPicListTempX cycles until NumRpsCurrTempListX.
+        // Equations 8-8/8-10: RefPicListTempX cycles until NumRpsCurrTempListX. Each
+        // entry keeps the absence its stand-in covers.
         let temp_len = num_active.max(hdr.num_pic_total_curr as usize);
-        let mut temp: Vec<Option<RefPic>> = Vec::with_capacity(temp_len);
+        let mut temp: Vec<(Option<RefPic>, Option<&Absent>)> = Vec::with_capacity(temp_len);
         'fill: while temp.len() < temp_len {
-            for set in set_order {
-                for entry in set {
+            for (set, kind) in set_order {
+                for (index, entry) in set.iter().enumerate() {
                     if temp.len() == temp_len {
                         break 'fill;
                     }
-                    temp.push(entry.as_ref().map(Self::to_ref_pic));
+                    let mut absent = self.rps.absent.iter();
+                    let absent = absent.find(|a| a.set == kind && a.index == index);
+                    temp.push((entry.as_ref().map(Self::to_ref_pic), absent));
                 }
             }
         }
 
-        // Equations 8-9/8-11: temporal list, reordered via list_entry_lX.
+        // Equations 8-9/8-11: temporal list, reordered via list_entry_lX. An active
+        // position on an absent picture is the damage.
         let mut list: Vec<Option<RefPic>> = Vec::with_capacity(num_active);
         for r_idx in 0..num_active {
-            let entry = if modification_flag {
+            let (entry, absent) = if modification_flag {
                 match list_entries
                     .get(r_idx)
                     .and_then(|&idx| temp.get(idx as usize))
@@ -1382,12 +1448,17 @@ impl H265Planner {
                             context: "ref_pic_list_modification entry out of range",
                             detail: format!("ref_idx {r_idx}"),
                         });
-                        None
+                        (None, None)
                     }
                 }
             } else {
-                temp.get(r_idx).copied().flatten()
+                temp.get(r_idx).copied().unwrap_or((None, None))
             };
+            if let Some(reached) = absent.map(Absent::reached) {
+                if !warnings.contains(&reached) {
+                    warnings.push(reached);
+                }
+            }
             list.push(entry);
         }
 
@@ -2044,6 +2115,9 @@ mod tests {
         pub(super) pps_lists_modification: bool,
         pub(super) list_entry_l0: Option<u32>,
         pub(super) no_output_of_prior_pics: bool,
+        /// `entry_point_offset_minus1`, 16 bits each, for a PPS with WPP or tiles on
+        /// ([`wpp_idr_au`]). `None` codes no entry-point block.
+        pub(super) entry_points: Option<Vec<u32>>,
     }
 
     impl Default for SliceOpts {
@@ -2065,6 +2139,7 @@ mod tests {
                 pps_lists_modification: false,
                 list_entry_l0: None,
                 no_output_of_prior_pics: false,
+                entry_points: None,
             }
         }
     }
@@ -2149,6 +2224,15 @@ mod tests {
             }
             s.se(0); // slice_qp_delta
         }
+        if let Some(offsets) = &o.entry_points {
+            s.ue(offsets.len() as u32); // num_entry_point_offsets
+            if !offsets.is_empty() {
+                s.ue(15); // offset_len_minus1
+                for &offset in offsets {
+                    s.bits(16, offset);
+                }
+            }
+        }
         h265_nalu_with_layer(o.nalu_type, o.layer_id, &s.finish())
     }
 
@@ -2186,6 +2270,36 @@ mod tests {
         let mut au = param_sets(sps);
         au.extend(idr_slice());
         au
+    }
+
+    /// A 64×2880 SPS (45 rows of 64-sample CTBs), a PPS with WPP on, and an IDR slice with
+    /// the 44 entry points that allows. VideoToolbox's 32-sample CTBs code 44 at 1440 rows.
+    pub(super) fn wpp_idr_au() -> Vec<u8> {
+        wpp_idr_au_carrying(wpp_offsets())
+    }
+
+    /// A [`wpp_idr_au`] whose slice carries `offsets` as its entry points.
+    fn wpp_idr_au_carrying(offsets: Vec<u32>) -> Vec<u8> {
+        let mut au = synth_sps(&SpsOpts {
+            height: 2880,
+            ..Default::default()
+        });
+        let mut s = pps_prefix();
+        s.bit(0); // tiles_enabled_flag
+        s.bit(1); // entropy_coding_sync_enabled_flag
+        au.extend(h265_nalu(PPS_NUT, &pps_tail(s)));
+        au.extend(synth_slice(&SliceOpts {
+            nalu_type: IDR_W_RADL,
+            slice_type: 2,
+            entry_points: Some(offsets),
+            ..Default::default()
+        }));
+        au
+    }
+
+    /// The entry points every slice of a [`wpp_idr_au`] stream carries, each distinct.
+    pub(super) fn wpp_offsets() -> Vec<u32> {
+        (1..=44).map(|i| i * 1021).collect()
     }
 
     #[test]
@@ -3468,6 +3582,59 @@ mod tests {
         );
     }
 
+    /// NVENC's anchor after a lost long-term picture: every long-term picture it holds is
+    /// current, the lost one included, and the list modification points the one active
+    /// reference at a picture the decoder holds. That anchor is whole. The same slice
+    /// pointed at the lost picture is damage.
+    #[test]
+    fn a_lost_long_term_picture_no_slice_reaches_is_no_damage() {
+        let sps = SpsOpts {
+            long_term: true,
+            ..Default::default()
+        };
+        let p = |poc_lsb, neg: &[(u32, bool)], lt: &[(u32, bool, Option<u32>)], entry| {
+            synth_slice(&SliceOpts {
+                poc_lsb,
+                neg: neg.to_vec(),
+                lt: lt.to_vec(),
+                sps_long_term: true,
+                num_ref_idx_l0: 1,
+                pps_lists_modification: true,
+                list_entry_l0: entry,
+                ..Default::default()
+            })
+        };
+        // POC 2 never arrives. POC 3 names POC 1 short-term, POC 0 and POC 2 long-term:
+        // RefPicListTemp0 is [POC 1, POC 0, POC 2].
+        let anchor = |entry| {
+            let mut planner = H265Planner::new();
+            let mut opening = param_sets_lists(&sps);
+            opening.extend(idr_slice());
+            planner.plan_au(&opening).unwrap();
+            planner.plan_au(&p(1, &[(0, true)], &[], None)).unwrap();
+            let lt = [(0, true, None), (2, true, None)];
+            planner
+                .plan_au(&p(3, &[(1, true)], &lt, Some(entry)))
+                .unwrap()
+        };
+        let whole = anchor(1);
+        let told = PlanWarning::UnusedReferenceMissing {
+            context: "long-term RPS entry (RefPicSetLtCurr)",
+            detail: "poc 2".into(),
+        };
+        assert_eq!(whole.warnings, vec![told], "reported, and no damage");
+        assert!(whole.picture.references_clean);
+        assert_eq!(whole.slices[0].ref_list0[0].pic_order_cnt, 0);
+
+        let damaged = anchor(2);
+        assert!(
+            damaged.warnings.iter().any(PlanWarning::is_integrity),
+            "{:?}",
+            damaged.warnings
+        );
+        assert!(!damaged.picture.references_clean);
+    }
+
     /// Two references sharing a poc_lsb make the MSB-less long-term lookup
     /// ambiguous (7.4.7.1). The RFI path must warn rather than pick silently.
     #[test]
@@ -3693,10 +3860,10 @@ mod tests {
         }
     }
 
-    /// The entry-point maximum must not multiply tile counts in u8 (20 × 22 overflows);
-    /// `entry_point_offset_minus1` is 32 deep however large that maximum is.
+    /// The entry-point maximum must not multiply tile counts in u8 (20 × 22 overflows),
+    /// and a count past that maximum is refused before any offset is read.
     #[test]
-    fn a_slice_claiming_more_entry_points_than_the_header_holds_is_a_parse_error_not_a_panic() {
+    fn a_slice_claiming_more_entry_points_than_its_tiles_allow_is_a_parse_error_not_a_panic() {
         let sps = SpsOpts {
             width: 2048,
             height: 2048,
@@ -3718,9 +3885,33 @@ mod tests {
         s.ue(0); // slice_pic_parameter_set_id
         s.ue(2); // slice_type: I
         s.se(0); // slice_qp_delta
-        s.ue(35); // num_entry_point_offsets — 440 tiles would allow it, 32 slots do not
+        s.ue(440); // num_entry_point_offsets — 440 tiles allow 439
         au.extend(h265_nalu(IDR_W_RADL, &padded(s)));
 
+        assert!(matches!(
+            H265Planner::new().plan_au(&au),
+            Err(PlanError::Parse(_))
+        ));
+    }
+
+    /// 7.4.7.1 bounds a WPP slice's entry points by the picture's CTB rows alone: a slice
+    /// with one per row past the first plans, every offset kept.
+    #[test]
+    fn a_wpp_slice_with_more_than_32_entry_points_plans() {
+        let plan = H265Planner::new()
+            .plan_au(&wpp_idr_au())
+            .expect("a WPP slice plans");
+        assert_eq!(
+            plan.slices[0].header.entry_point_offset_minus1[..],
+            wpp_offsets()[..]
+        );
+    }
+
+    /// A WPP slice with one entry point per CTB row, the first row included, is one past
+    /// 7.4.7.1's maximum and is refused.
+    #[test]
+    fn a_wpp_slice_with_an_entry_point_per_ctb_row_is_a_parse_error() {
+        let au = wpp_idr_au_carrying((1..=45).map(|i| i * 1021).collect());
         assert!(matches!(
             H265Planner::new().plan_au(&au),
             Err(PlanError::Parse(_))

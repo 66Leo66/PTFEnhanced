@@ -24,7 +24,7 @@ pub fn launch_into_session(cmd: &str, seat: Option<&str>) -> Result<std::process
                 gamescope = gamescope.as_deref().unwrap_or("-"),
                 "gamescope: launching into the live session"
             );
-            as_gamescope_child(&mut c, x11, gamescope, flatpak.is_some());
+            as_gamescope_child(&mut c, x11, gamescope);
         }
         None => tracing::warn!(
             command = %cmd,
@@ -39,16 +39,11 @@ pub fn launch_into_session(cmd: &str, seat: Option<&str>) -> Result<std::process
 }
 
 /// The env gamescope gives its own children: its Xwayland, its socket's name, session type
-/// `x11`, desktop `gamescope`, no `WAYLAND_DISPLAY`, plus [`GDK_X11`] outside a flatpak.
+/// `x11`, desktop `gamescope`, no `WAYLAND_DISPLAY`, plus [`GDK_X11`].
 ///
 /// The host's env names the desktop beside it. With that session type, or none, SDL3 opens
 /// `wayland-0`, the desktop's socket: a window the stream never shows. Qt follows the type too.
-fn as_gamescope_child(
-    c: &mut Command,
-    x11: Option<String>,
-    gamescope: Option<String>,
-    flatpak: bool,
-) {
+fn as_gamescope_child(c: &mut Command, x11: Option<String>, gamescope: Option<String>) {
     if let Some(d) = x11 {
         c.env("DISPLAY", d);
     }
@@ -57,10 +52,8 @@ fn as_gamescope_child(
     }
     c.env_remove("WAYLAND_DISPLAY")
         .env("XDG_SESSION_TYPE", "x11")
-        .env("XDG_CURRENT_DESKTOP", "gamescope");
-    if !flatpak {
-        c.env(GDK_X11.0, GDK_X11.1);
-    }
+        .env("XDG_CURRENT_DESKTOP", "gamescope")
+        .env(GDK_X11.0, GDK_X11.1);
 }
 
 /// Steam tears down a running game (Proton included) on the way out.
@@ -97,10 +90,12 @@ pub(super) fn shut_steam_down(pid: u32, wait: Duration) -> bool {
 }
 
 /// Desktop Steam holds the single instance; autologin stop cannot see it. Ours (host tree /
-/// SESSION_UNIT) are exempt. Timeout is an actionable error, not a no-frames retry loop.
-pub(super) fn free_desktop_steam() -> Result<()> {
+/// SESSION_UNIT) are exempt. `true` when one was asked to quit and did: whoever asked starts it
+/// again ([`restart_swallowed_desktop_steam`]). Timeout is an actionable error, not a no-frames
+/// retry loop.
+pub(super) fn free_desktop_steam() -> Result<bool> {
     let Some(pid) = desktop_steam_pid() else {
-        return Ok(());
+        return Ok(false);
     };
     tracing::info!(
         pid,
@@ -108,7 +103,7 @@ pub(super) fn free_desktop_steam() -> Result<()> {
     );
     if shut_steam_down(pid, STEAM_SHUTDOWN_WAIT) {
         tracing::info!(pid, "desktop Steam exited — single instance free");
-        return Ok(());
+        return Ok(true);
     }
     bail!(
         "Steam is already running in the host's desktop session (pid {pid}) and did not exit \
@@ -132,10 +127,10 @@ pub(super) fn home_steam_pid(home: &std::path::Path) -> Option<u32> {
 /// `/etc/xdg/autostart/steam.desktop` and Steam's own login entry both become this unit.
 const DESKTOP_STEAM_AUTOSTART: &str = "app-steam@autostart.service";
 
-/// The desktop starts Steam a few seconds in, while our Steam may still hold the single
-/// instance: that Steam hands its launch over and exits. Call once ours, which was running,
-/// is gone; starts the autostart again when it ran and no Steam runs. A desktop without the
-/// unit is left alone.
+/// The desktop's Steam made way for ours: [`free_desktop_steam`] asked it to quit, or it started
+/// a few seconds into the desktop while ours held the single instance, handed its launch over
+/// and exited. Call once ours, which was running, is gone; starts the autostart again when it
+/// ran and no Steam runs. A desktop without the unit is left alone.
 pub(super) fn restart_swallowed_desktop_steam() {
     let Some(home) = std::env::var_os("HOME") else {
         return;
@@ -165,12 +160,20 @@ pub(super) fn restart_swallowed_desktop_steam() {
     systemctl_user(&["start", "--no-block", DESKTOP_STEAM_AUTOSTART]);
     tracing::info!(
         unit = DESKTOP_STEAM_AUTOSTART,
-        "gamescope: started the desktop's Steam again — its autostart had handed its launch to our \
-         Steam and exited"
+        "gamescope: started the desktop's Steam again — it had made way for ours"
     );
 }
 
-/// A `systemctl show` body of a unit that is loaded, inactive, and has run a main process.
+/// [`restart_swallowed_desktop_steam`] for a dedicated launch that freed it, while the box shows
+/// a desktop: under a Game Mode the autostart would take the instance from the box's Steam.
+pub(super) fn give_desktop_steam_back() {
+    if crate::session::is_desktop_kind(crate::detect_active_session().kind) {
+        restart_swallowed_desktop_steam();
+    }
+}
+
+/// A `systemctl show` body of a unit that is loaded, has run a main process, and runs none
+/// now. `failed` counts: a Steam that hands its launch to the one holding the instance exits 1.
 fn ran_and_exited(show: &str) -> bool {
     let prop = |key: &str| {
         show.lines()
@@ -178,7 +181,7 @@ fn ran_and_exited(show: &str) -> bool {
             .unwrap_or("")
     };
     prop("LoadState") == "loaded"
-        && prop("ActiveState") == "inactive"
+        && matches!(prop("ActiveState"), "inactive" | "failed")
         && !matches!(prop("ExecMainStartTimestampMonotonic"), "" | "0")
 }
 
@@ -223,9 +226,14 @@ pub(crate) fn is_steam_launch(cmd: &str) -> bool {
     cmd.split_whitespace().next() == Some("steam")
 }
 
-/// Pins GTK to gamescope's Xwayland. GTK tries Wayland first and, with `WAYLAND_DISPLAY` unset,
-/// opens `wayland-0`: on a desktop box, the desktop's socket, a window the stream never shows.
+/// Pins GTK to gamescope's Xwayland. GTK tries Wayland first. With `WAYLAND_DISPLAY` unset it
+/// opens `wayland-0`, the desktop's socket on a desktop box; on gamescope's own socket its
+/// window never reaches the composite. Either way the stream keeps the splash.
 pub(super) const GDK_X11: (&str, &str) = ("GDK_BACKEND", "x11");
+
+/// Pins Qt to gamescope's Xwayland. A Qt flatpak takes the Wayland socket it is given, and its
+/// window there never reaches the composite.
+const QT_X11: (&str, &str) = ("QT_QPA_PLATFORM", "xcb");
 
 /// Points a flatpak at gamescope's socket under a `wayland-` name. Flatpak reads an unset
 /// `WAYLAND_DISPLAY` as `wayland-0`, the desktop's; from 1.19 it reads any other name that way too.
@@ -233,28 +241,46 @@ pub(super) const FLATPAK_WAYLAND: &str = "ln -sfn \"$GAMESCOPE_WAYLAND_DISPLAY\"
     \"$XDG_RUNTIME_DIR/wayland-$GAMESCOPE_WAYLAND_DISPLAY\" 2>/dev/null; \
     export WAYLAND_DISPLAY=\"wayland-$GAMESCOPE_WAYLAND_DISPLAY\"; ";
 
-/// `cmd` with gamescope's Wayland socket ([`FLATPAK_WAYLAND`]) and `--socket=x11` on its
-/// `flatpak run`; `None` when it runs no flatpak. Flatpak withholds X11 from a `fallback-x11`
-/// app once any Wayland socket is there.
+/// `cmd` with gamescope's Wayland socket ([`FLATPAK_WAYLAND`]), `--socket=x11`, [`GDK_X11`] and
+/// [`QT_X11`] on its `flatpak run`; `None` when it runs no flatpak. Flatpak withholds X11 from a
+/// `fallback-x11` app once any Wayland socket is there, and drops `GDK_BACKEND` from the caller's
+/// env, so the pins ride `--env`.
 ///
 /// Every other launch keeps `WAYLAND_DISPLAY` unset, as gamescope does: pressure-vessel rewrites
 /// any value to `wayland-0`, which Proton's Wayland switch and the WSI layer both act on.
 pub(super) fn shape_flatpak_command(cmd: &str) -> Option<String> {
-    // Exec templates single-quote every element; desktop entries name `/usr/bin/flatpak`.
-    let word = |t: &str| t.trim_matches('\'').to_string();
-    let run = cmd
-        .split_whitespace()
-        .skip_while(|t| word(t).rsplit('/').next() != Some("flatpak"))
-        .skip(1)
-        .find(|t| !word(t).starts_with('-'))
-        .filter(|t| word(t) == "run")?;
-    // `run` is a subslice of `cmd`, so its end is a char boundary of `cmd`.
-    let at = run.as_ptr() as usize - cmd.as_ptr() as usize + run.len();
+    let at = flatpak_run_end(cmd)?;
     Some(format!(
-        "{FLATPAK_WAYLAND}{} --socket=x11{}",
+        "{FLATPAK_WAYLAND}{} --socket=x11 --env={}={} --env={}={}{}",
         &cmd[..at],
+        GDK_X11.0,
+        GDK_X11.1,
+        QT_X11.0,
+        QT_X11.1,
         &cmd[at..]
     ))
+}
+
+/// `cmd` with `args`, each word led by a space, right after the `run` of its `flatpak run`;
+/// `None` when it runs no flatpak.
+pub(crate) fn flatpak_with_args(cmd: &str, args: &str) -> Option<String> {
+    let at = flatpak_run_end(cmd)?;
+    Some(format!("{}{args}{}", &cmd[..at], &cmd[at..]))
+}
+
+/// Where the `run` of `cmd`'s `flatpak run` ends, a char boundary of `cmd`; `None` when `cmd`
+/// runs no flatpak. It is the first word named `flatpak` whose next word but options is `run`:
+/// a working folder named `flatpak` comes first in some commands. Exec templates single-quote
+/// every element; desktop entries name `/usr/bin/flatpak` and may put a global option first.
+fn flatpak_run_end(cmd: &str) -> Option<usize> {
+    let word = |t: &str| t.trim_matches('\'').to_string();
+    let words: Vec<&str> = cmd.split_whitespace().collect();
+    let flatpak = |at: &usize| word(words[*at]).rsplit('/').next() == Some("flatpak");
+    let run = (0..words.len()).filter(flatpak).find_map(|at| {
+        let next = words[at + 1..].iter().find(|t| !word(t).starts_with('-'));
+        next.filter(|t| word(t) == "run")
+    })?;
+    Some(run.as_ptr() as usize - cmd.as_ptr() as usize + run.len())
 }
 
 /// The box session is DRM master, so Exclusive needs it gone. A Steam launch, which stops it
@@ -395,8 +421,9 @@ pub(super) fn hand_launch_to_steam_when_up(uri: String, gamescope: u32) {
 mod tests {
     use super::*;
 
-    /// Only an autostart that ran and is gone is started again: one still running is the
-    /// desktop's Steam, one that never ran is the desktop's to start, a missing one was disabled.
+    /// Only an autostart that ran and is gone is started again, however it exited: one still
+    /// running is the desktop's Steam, one that never ran is the desktop's to start, a missing
+    /// one was disabled.
     #[test]
     fn only_an_autostart_that_ran_and_exited_is_started_again() {
         let show = |load: &str, active: &str, started: &str| {
@@ -408,7 +435,8 @@ mod tests {
         assert!(!ran_and_exited(&show("loaded", "active", "1234567")));
         assert!(!ran_and_exited(&show("loaded", "inactive", "0")));
         assert!(!ran_and_exited(&show("not-found", "inactive", "0")));
-        assert!(!ran_and_exited(&show("loaded", "failed", "1234567")));
+        assert!(ran_and_exited(&show("loaded", "failed", "1234567")));
+        assert!(!ran_and_exited(&show("loaded", "failed", "0")));
         assert!(!ran_and_exited(""));
     }
 
@@ -507,40 +535,32 @@ mod tests {
     /// A launch into a gamescope beside a live desktop: the host's env names the desktop.
     #[test]
     fn a_launch_into_the_session_sees_gamescope_not_the_desktop() {
-        let env = |flatpak| {
-            let mut c = Command::new("true");
-            c.env("WAYLAND_DISPLAY", "wayland-0")
-                .env("XDG_SESSION_TYPE", "wayland")
-                .env("XDG_CURRENT_DESKTOP", "KDE");
-            as_gamescope_child(
-                &mut c,
-                Some(":1".into()),
-                Some("gamescope-0".into()),
-                flatpak,
-            );
-            c.get_envs()
-                .map(|(k, v)| {
-                    let s = |o: &std::ffi::OsStr| o.to_string_lossy().into_owned();
-                    (s(k), v.map(s))
-                })
-                .collect::<std::collections::HashMap<_, _>>()
-        };
-        let native = env(false);
-        let get = |name: &str| native[name].as_deref();
+        let mut c = Command::new("true");
+        c.env("WAYLAND_DISPLAY", "wayland-0")
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("XDG_CURRENT_DESKTOP", "KDE");
+        as_gamescope_child(&mut c, Some(":1".into()), Some("gamescope-0".into()));
+        let env = c
+            .get_envs()
+            .map(|(k, v)| {
+                let s = |o: &std::ffi::OsStr| o.to_string_lossy().into_owned();
+                (s(k), v.map(s))
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        let get = |name: &str| env[name].as_deref();
         assert_eq!(get("WAYLAND_DISPLAY"), None);
         assert_eq!(get("XDG_SESSION_TYPE"), Some("x11"));
         assert_eq!(get("XDG_CURRENT_DESKTOP"), Some("gamescope"));
         assert_eq!(get("DISPLAY"), Some(":1"));
         assert_eq!(get("GAMESCOPE_WAYLAND_DISPLAY"), Some("gamescope-0"));
         assert_eq!(get("GDK_BACKEND"), Some("x11"));
-        // A flatpak takes Wayland from its command's prefix; GTK in it follows that.
-        assert!(!env(true).contains_key("GDK_BACKEND"));
     }
 
     #[test]
     fn only_flatpak_gets_gamescopes_wayland_socket() {
         let shaped = |cmd| shape_flatpak_command(cmd);
         let socket = FLATPAK_WAYLAND;
+        let pins = "--env=GDK_BACKEND=x11 --env=QT_QPA_PLATFORM=xcb";
         assert_eq!(shaped("steam -gamepadui steam://rungameid/1145350"), None);
         assert_eq!(shaped("lutris lutris:rungameid/42"), None);
         assert_eq!(shaped("flatpak-spawn --host mygame"), None);
@@ -548,24 +568,52 @@ mod tests {
         assert_eq!(
             shaped("flatpak run com.heroicgameslauncher.hgl"),
             Some(format!(
-                "{socket}flatpak run --socket=x11 com.heroicgameslauncher.hgl"
+                "{socket}flatpak run --socket=x11 {pins} com.heroicgameslauncher.hgl"
             ))
         );
         // The export reaches the whole compound command, not only its first word.
         assert_eq!(
             shaped("cd '/mnt/games' && 'flatpak' 'run' 'net.rpcs3.RPCS3' '--no-gui'"),
             Some(format!(
-                "{socket}cd '/mnt/games' && 'flatpak' 'run' --socket=x11 'net.rpcs3.RPCS3' \
-                 '--no-gui'"
+                "{socket}cd '/mnt/games' && 'flatpak' 'run' --socket=x11 {pins} \
+                 'net.rpcs3.RPCS3' '--no-gui'"
             ))
         );
         // A flatpak desktop entry's `Exec=`, field codes stripped, behind a global option.
         assert_eq!(
             shaped("/usr/bin/flatpak --user run --branch=stable org.xonotic.Xonotic"),
             Some(format!(
-                "{socket}/usr/bin/flatpak --user run --socket=x11 --branch=stable \
-                 org.xonotic.Xonotic"
+                "{socket}/usr/bin/flatpak --user run --socket=x11 {pins} \
+                 --branch=stable org.xonotic.Xonotic"
             ))
+        );
+    }
+
+    /// Words go right after `run`, quoted or not, and gamescope's shaping still lands there
+    /// after them. A command that runs no flatpak is left alone.
+    #[test]
+    fn words_after_flatpak_run_stack_with_gamescopes() {
+        let flag = " --no-documents-portal";
+        assert_eq!(flatpak_with_args("flatpak-spawn --host mygame", flag), None);
+        assert_eq!(flatpak_with_args("flatpak update -y", flag), None);
+        let exec = "'flatpak' 'run' '--filesystem=/roms' 'io.mgba.mGBA' '-f' '/roms/a b.zip'";
+        let seat = flatpak_with_args(exec, flag).unwrap();
+        assert_eq!(
+            seat,
+            "'flatpak' 'run' --no-documents-portal '--filesystem=/roms' 'io.mgba.mGBA' '-f' \
+             '/roms/a b.zip'"
+        );
+        let shaped = shape_flatpak_command(&seat).unwrap();
+        let pins = "--env=GDK_BACKEND=x11 --env=QT_QPA_PLATFORM=xcb";
+        let tail = format!("'run' --socket=x11 {pins} --no-documents-portal '--filesystem=/roms'");
+        assert!(shaped.contains(&tail), "{shaped}");
+        assert_eq!(
+            flatpak_with_args("gamemoderun /usr/bin/flatpak --user run org.x.X", flag).as_deref(),
+            Some("gamemoderun /usr/bin/flatpak --user run --no-documents-portal org.x.X")
+        );
+        assert_eq!(
+            flatpak_with_args("cd '/g/flatpak' && 'flatpak' 'run' 'org.x.X'", flag).as_deref(),
+            Some("cd '/g/flatpak' && 'flatpak' 'run' --no-documents-portal 'org.x.X'")
         );
     }
 

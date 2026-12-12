@@ -9,7 +9,7 @@
 use super::profiles::{edit_error, no_profiles, person_seat, SignedInDevice};
 use super::shared::*;
 use crate::profiles::Profiles;
-use pf_seats::locks::{Lock, PinHash};
+use pf_seats::profile_locks::{Lock, PinHash};
 
 /// A profile's lock, as the profile list shows it.
 #[derive(Serialize, ToSchema)]
@@ -297,7 +297,7 @@ pub(crate) async fn lock_profile(
     }
     if pin
         .as_deref()
-        .is_some_and(|p| !pf_seats::locks::valid_pin(p))
+        .is_some_and(|p| !pf_seats::profile_locks::valid_pin(p))
     {
         return pin_invalid();
     }
@@ -344,7 +344,7 @@ pub(crate) async fn lock_profile(
         Ok(Err(StatusCode::CONFLICT)) => api_error_coded(
             StatusCode::CONFLICT,
             "profile_locked_already",
-            "This profile is already locked. Add a device to let another one in.",
+            "This profile is already locked. To let another device open it, add that device to the profile.",
         ),
         Ok(Err(_)) => full(),
         Err(e) => edit_error(e),
@@ -355,7 +355,7 @@ fn full() -> Response {
     api_error_coded(
         StatusCode::UNPROCESSABLE_ENTITY,
         "profile_devices_full",
-        "This profile has all the devices it can take. Sign one out first.",
+        "This profile can't take more devices. Sign one out first.",
     )
 }
 
@@ -407,7 +407,7 @@ pub(crate) async fn set_profile_pin(
     Path(id): Path<String>,
     Json(body): Json<ProfilePin>,
 ) -> Response {
-    if !pf_seats::locks::valid_pin(&body.pin) {
+    if !pf_seats::profile_locks::valid_pin(&body.pin) {
         return pin_invalid();
     }
     match hashed(body.pin).await {
@@ -613,7 +613,7 @@ pub(super) fn challenge(st: &MgmtState, id: &str, fp: &str) -> Response {
         None => api_error_coded(
             StatusCode::CONFLICT,
             "profile_no_unlock_key",
-            "This device has no unlock key for this profile.",
+            "This device isn't set up to unlock this profile.",
         ),
     }
 }

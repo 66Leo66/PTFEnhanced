@@ -1,6 +1,6 @@
 {
 	"name": "@punktfunk/host",
-	"version": "0.6.0",
+	"version": "0.8.0",
 	"description": "TypeScript SDK for the punktfunk streaming host: typed management-API client + lifecycle event stream, built on Effect.",
 	"type": "module",
 	"license": "MIT OR Apache-2.0",
@@ -62,11 +62,14 @@
 		"effect": "^4.0.1",
 		"@effect/openapi-generator": "4.0.1",
 		"@effect/platform-node": "4.0.1",
-		"@types/bun": "^1.4.2",
+		"@types/bun": "^1.4.5",
 		"bun2nix": "2.1.2",
 		"typescript": "^7.0.2"
 	},
 	"optionalDependencies": {
-		"undici": "^8.12.2"
+		"undici": "^8.14.0"
+	},
+	"overrides": {
+		"ws": "^8.23.0"
 	}
 }

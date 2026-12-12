@@ -9,7 +9,7 @@
 //! the service.
 
 use super::*;
-use pf_seats::seat_pads::{Hardware, Holder, UsbPad};
+use pf_seats::windows::lent::{Hardware, Holder, UsbPad};
 use pf_seats::windows::pipe::{wake, PipeServer};
 use pf_seats::{SeatService, WindowsBackend};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,6 +61,7 @@ impl SeatsSlot {
         let opened = WindowsBackend::open(&root, exe.to_path_buf())
             .map_err(anyhow::Error::from)
             .and_then(|backend| {
+                let backend = backend.with_seat_limit(pf_host_config::config().seat_limit);
                 let service = SeatService::open(&root, backend.clone())?;
                 Ok((backend, Arc::new(service)))
             });
@@ -94,14 +95,9 @@ impl SeatsSlot {
                 warm.keep_rdp_local();
                 drop(pf_seats::backend::PlatformBackend::seating(&warm));
                 warm.delete_owed_profiles();
-                for second in 1_u64.. {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                    if checks_stop.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    if second % RDP_LOCAL_TICK_SECS == 0 {
-                        warm.keep_rdp_local();
-                    }
+                let tick = std::time::Duration::from_secs(RDP_LOCAL_TICK_SECS);
+                while !crate::seats::lifecycle::wait_stop(&checks_stop, tick) {
+                    warm.keep_rdp_local();
                 }
             });
         SeatsSlot {
@@ -166,6 +162,7 @@ fn warm(
 impl Drop for SeatsSlot {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        crate::seats::lifecycle::wake_stopped();
         wake(pf_seats::ipc::PIPE_NAME);
         if let Some(backend) = &self.backend {
             backend.stop_all();

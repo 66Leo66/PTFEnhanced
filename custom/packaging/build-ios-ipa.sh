@@ -5,14 +5,14 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-VERSION="${PTF_VERSION:-0.48.0-ptfenhanced}"
+VERSION="${PTF_VERSION:-0.49.0-ptfenhanced}"
 BUILD_NUM="${PTF_BUILD_NUM:-1}"
 FEATURES="${EASYTIER_FEATURES:-easytier-embed}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 STAGE="$TARGET_DIR/ios-xcframework-stage"
 DERIVED="$TARGET_DIR/ios-derived"
 
-# Derive a monotonic CFBundleShortVersionString (e.g. 0.48.0-ptfenhanced.11 -> 0.48.0.11)
+# Derive a monotonic CFBundleShortVersionString (e.g. 0.49.0-ptfenhanced.11 -> 0.49.0.11)
 # so both AltStore and SideStore recognize every release as an in-place upgrade.
 BASE_VER="${VERSION%%-*}"
 if [[ "$VERSION" =~ \.([0-9]+)$ ]]; then

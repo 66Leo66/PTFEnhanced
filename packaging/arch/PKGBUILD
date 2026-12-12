@@ -190,7 +190,7 @@ package_punktfunk-host() {
               'biri-git: niri host (virtual outputs)'
               'umbriel-git: Umbriel host (virtual outputs)'
               'xdg-desktop-portal-kde: portal for the headless KDE session helper'
-              'xdg-desktop-portal-wlr: portal for the headless Sway session helper'
+              'xdg-desktop-portal-wlr: screen capture portal for a Sway desktop'
               'punktfunk-web: browser management console (device pairing + status)'
               'punktfunk-scripting: plugin/script runner for host automation (bun)')
   install=punktfunk-host.install
@@ -305,7 +305,6 @@ package_punktfunk-host() {
   done
   # headless session helpers + env templates + OpenAPI doc
   install -Dm0755 "$R/scripts/headless/run-headless-kde.sh"  "$pkgdir/usr/share/punktfunk/headless/run-headless-kde.sh"
-  install -Dm0755 "$R/scripts/headless/run-headless-sway.sh" "$pkgdir/usr/share/punktfunk/headless/run-headless-sway.sh"
   install -Dm0644 "$R/scripts/headless/kde-authorized"       "$pkgdir/usr/share/punktfunk/headless/kde-authorized"
   install -Dm0644 "$R/scripts/headless/punktfunk-sink.conf"  "$pkgdir/usr/share/punktfunk/headless/punktfunk-sink.conf"
   install -Dm0644 "$R/scripts/host.env.example"              "$pkgdir/usr/share/punktfunk/host.env.example"
@@ -530,6 +529,12 @@ package_punktfunk-scripting() {
   install -Dm0644 "$R/packaging/linux/apparmor/punktfunk-scripting" "$pkgdir/etc/apparmor.d/punktfunk-scripting"
   install -Dm0755 "$R/packaging/linux/punktfunk-scripting-apparmor.generator" \
     "$pkgdir/usr/lib/systemd/user-generators/punktfunk-scripting-apparmor"
+  # The generator starts each runner through one of these. A profile attaches by path, so each
+  # profile has a file of its own.
+  install -Dm0755 "$R/packaging/linux/punktfunk-scripting-apparmor-confined" \
+    "$pkgdir/usr/lib/punktfunk-scripting/apparmor-confined"
+  install -Dm0755 "$R/packaging/linux/punktfunk-scripting-apparmor-confined" \
+    "$pkgdir/usr/lib/punktfunk-scripting/apparmor-confined-seat"
   install -Dm0644 "$R/LICENSE-MIT"    "$pkgdir/usr/share/licenses/punktfunk-scripting/LICENSE-MIT"
   install -Dm0644 "$R/LICENSE-APACHE" "$pkgdir/usr/share/licenses/punktfunk-scripting/LICENSE-APACHE"
 }

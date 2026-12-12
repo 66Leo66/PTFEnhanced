@@ -27,6 +27,8 @@ pub mod access;
 #[cfg(any(test, target_os = "windows"))]
 mod ace_plan;
 pub mod manifest;
+pub(crate) mod netfs;
+pub(crate) mod netpath;
 #[cfg(any(test, target_os = "windows"))]
 mod registry_keys;
 pub(crate) mod walks;
@@ -571,6 +573,22 @@ pub(crate) fn as_seat_account<R>(f: impl FnOnce() -> R) -> std::io::Result<R> {
     Ok(f())
 }
 
+/// `f` as the desk user, the person signed in on this host's own session. A SYSTEM host
+/// impersonates them on this thread for `f` alone; any other host already is that person.
+/// Nothing in `f` may await: the impersonation belongs to the thread.
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only Windows has network paths")
+)]
+pub(crate) fn as_desk_user<R>(f: impl FnOnce() -> R) -> std::io::Result<R> {
+    #[cfg(windows)]
+    if crate::hooks::running_as_system() {
+        return crate::windows::interactive::as_session_user(f)
+            .map_err(|e| std::io::Error::other(format!("nobody is signed in: {e:#}")));
+    }
+    Ok(f())
+}
+
 #[cfg(test)]
 thread_local! {
     /// How often this thread asked [`as_seat_account`].
@@ -660,12 +678,17 @@ pub(crate) fn grant_acl(
 /// the release's manifests by path, keeps no Users grant. Best-effort; POSIX needs none.
 ///
 /// A player can turn `app` into a link at any time. The grant lands only once the folder around
-/// it is closed and `app` is a plain folder, and `/L` keeps a link made after that check to the
-/// link itself. An entry a player made in the folder while it was open stays its owner's.
+/// it is closed and `app`, held open with neither write nor delete shared, is a plain folder on
+/// that handle; `/L` keeps the grant on `app` itself. Another handle that may write or delete
+/// `app` fails the open, and `app` stays closed. An entry a player made in the folder while it
+/// was open stays its owner's.
 #[cfg(windows)]
 pub(crate) fn open_for_players(app: &std::path::Path) {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    use ::windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    };
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     let icacls = |dir: &std::path::Path, args: &[&str]| {
         std::process::Command::new(windows::icacls_path())
             .arg(dir)
@@ -680,16 +703,32 @@ pub(crate) fn open_for_players(app: &std::path::Path) {
         tracing::warn!(dir = %own.display(), "emulator folder not closed to players");
         return;
     }
-    let Ok(md) = std::fs::symlink_metadata(app) else {
-        return;
+    // Listing rights put the handle in the share check; without them it blocks no one.
+    let held = std::fs::OpenOptions::new()
+        .access_mode((FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES).0)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
+        .open(app);
+    let held = match held {
+        Ok(held) => held,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!(dir = %app.display(), %error, "emulator folder left closed: in use");
+            return;
+        }
     };
-    if !md.is_dir() || md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    let (folder, link) = (FILE_ATTRIBUTE_DIRECTORY.0, FILE_ATTRIBUTE_REPARSE_POINT.0);
+    if !held
+        .metadata()
+        .is_ok_and(|md| md.file_attributes() & (folder | link) == folder)
+    {
         tracing::warn!(dir = %app.display(), "emulator folder left closed: not a plain folder");
         return;
     }
     if !icacls(app, &["/grant", "*S-1-5-32-545:(OI)(CI)M", "/L"]) {
         tracing::warn!(dir = %app.display(), "emulator folder not opened to players");
     }
+    drop(held);
 }
 
 #[cfg(not(windows))]
@@ -806,6 +845,29 @@ pub(crate) fn heal_runner_roots() {
     }
     plat::verify_next();
     converge_runner_roots();
+}
+
+/// The minute's check that the runner reaches every folder its unit binds: one made after the
+/// runner started stays outside its view until the runner restarts. Sits out a store job, whose
+/// install restarts the runner itself.
+#[cfg(target_os = "linux")]
+pub(crate) fn heal_runner_roots() {
+    if crate::store::jobs::busy() {
+        return;
+    }
+    let Some(home) = manifest::home_dir() else {
+        return;
+    };
+    let manifests = manifest::runner_plugins();
+    let roots = access::AccessStore::open(pf_paths::config_dir()).runner_roots(&manifests);
+    match plat::restart_for_late_roots(&roots, &home) {
+        Ok(Some(path)) => tracing::info!(
+            path = %path.display(),
+            "plugin runner restarted onto a folder made after it started"
+        ),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(error = %format!("{e:#}"), "plugin runner not restarted"),
+    }
 }
 
 /// Tell the runner whether `host.env` turned the sandbox off. The serving host calls this
@@ -1070,5 +1132,64 @@ mod tests {
     #[test]
     fn spawn_is_the_windows_runners_entry() {
         assert!(refusal(&["spawn", "--package", "x"]).contains("Windows runner"));
+    }
+
+    /// The Users grant on `app` reaches no folder a junction in `app`, or `app` itself as a
+    /// junction, points at, even one made after the handle's check. `elsewhere` inherits its ACL,
+    /// so a grant passed into it would show. Needs Windows and `mklink`.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_in_or_as_app_leaves_its_target_s_acl_alone() {
+        use ::windows::Win32::Security::Authorization::SE_FILE_OBJECT;
+        let base = tempfile::tempdir().unwrap();
+        let text = |p: &std::path::Path| p.to_str().unwrap().to_string();
+        let junction = |link: &std::path::Path, target: &std::path::Path| {
+            let made = std::process::Command::new(pf_paths::system32("cmd.exe"))
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status();
+            assert!(made.is_ok_and(|s| s.success()), "mklink {}", link.display());
+        };
+        let acl = |dir: &std::path::Path| {
+            let out = std::process::Command::new(pf_paths::system32("icacls.exe"))
+                .arg(dir)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let elsewhere = base.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let before = acl(&elsewhere);
+
+        let app = base.path().join("inside").join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        junction(&app.join("j"), &elsewhere);
+        open_for_players(&app);
+        let users =
+            crate::windows::registry_ace::rights(&text(&app), SE_FILE_OBJECT, "S-1-5-32-545");
+        assert_eq!(
+            users.unwrap() & 0x0013_01BF,
+            0x0013_01BF,
+            "`app` itself opened"
+        );
+
+        let as_link = base.path().join("as-link").join("app");
+        std::fs::create_dir(as_link.parent().unwrap()).unwrap();
+        junction(&as_link, &elsewhere);
+        open_for_players(&as_link);
+
+        // A player can empty `app` and make it a junction after the handle's check: the grant
+        // itself, with `/L`, stays on the junction.
+        let raced = base.path().join("raced").join("app");
+        std::fs::create_dir(raced.parent().unwrap()).unwrap();
+        junction(&raced, &elsewhere);
+        let granted = std::process::Command::new(super::windows::icacls_path())
+            .arg(&raced)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)M", "/L"])
+            .status();
+        assert!(granted.is_ok_and(|s| s.success()), "icacls on the junction");
+
+        assert_eq!(acl(&elsewhere), before);
     }
 }

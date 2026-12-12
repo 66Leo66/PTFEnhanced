@@ -22,6 +22,9 @@ pub(crate) struct LaunchOwner {
     pub profile: Option<crate::events::ProfileRef>,
     /// The pads an emulator's players are bound to.
     pub pads: Pads,
+    /// The stream's picture, which an emulator's render scale fills. `None` at the desk, whose
+    /// screen the player set the emulator up for.
+    pub screen: Option<hermir::Size>,
 }
 
 impl LaunchOwner {
@@ -35,12 +38,13 @@ impl LaunchOwner {
 
 /// Whose pads an emulator's players are.
 pub(crate) enum Pads {
-    /// A stream's: the kind its pads start as, which an emulator's bindings name before they
-    /// exist, and the OS slots its input thread claimed, one bit per pad. `slots` is `None` on
-    /// GameStream, whose pads have no slot map.
+    /// A stream's: the kind an undeclared pad starts as, the pads its input thread knows
+    /// ([`crate::pad_feed::PadFeed::roster`]), and the device's fingerprint, which keys the pads
+    /// it brought last time. `roster` is `None` on GameStream, which declares no pads.
     Session {
         kind: punktfunk_core::config::GamepadPref,
-        slots: Option<std::sync::Arc<std::sync::atomic::AtomicU16>>,
+        roster: Option<std::sync::Arc<crate::pad_feed::PadFeed>>,
+        device: Option<String>,
     },
     /// The pads at the desk, in seat order, each named as SDL names it. Empty binds no players.
     Desk(Vec<hermir::PadRef>),
@@ -126,7 +130,7 @@ pub(crate) fn prepare(
         crate::emulators::exchange::after_hold(t.game.id.as_deref());
         // After the holds: they stage the firmware this places.
         if let Some(id) = t.game.id.as_deref() {
-            let held = crate::emulators::prepare_launch(id, &owner.pads);
+            let held = crate::emulators::prepare_launch(id, &owner.pads, owner.screen);
             if let Some(c) = claim.as_mut() {
                 c.bind(held);
             }
@@ -218,6 +222,11 @@ pub(crate) struct SpawnAt<'a> {
     /// This session's compositor seat; `None` is the box's own.
     pub seat: Option<&'a str>,
     pub place: crate::library::Place,
+    /// The compositor process this session spawned. The launch goes down with it. `None`
+    /// where the session spawned none.
+    pub compositor_pid: Option<u32>,
+    /// This session shows another device's head, which stays on what that device chose.
+    pub joined: bool,
 }
 
 /// What [`spawn`] started.
@@ -225,6 +234,9 @@ pub(crate) struct SpawnAt<'a> {
 pub(crate) struct Spawned {
     /// This session started the title (nested counts); `false` for an adoption or a failure.
     pub now: bool,
+    /// When the title started: stamped as the start returns, before the launch's synced
+    /// write. `None` when `now` is `false`.
+    pub started_at: Option<std::time::Instant>,
     /// Windows pid for the lease. `None` when nothing spawned, or the spawn only forwards.
     pub pid: Option<u32>,
     /// The launch child and whether it leads its process group: the liveness signal and the
@@ -237,8 +249,11 @@ pub(crate) struct Spawned {
 }
 
 /// Once capture is live: end this client's other games, start the title unless the claim
-/// adopted a running copy, then settle the claim. Once per launch; a rebuild never re-spawns.
-/// Windows looks a library title up again in `view`.
+/// adopted a running copy, then settle the claim with the compositor the launch runs in. Once
+/// per launch; a rebuild never re-spawns. With no title, a client whose launch still runs gets
+/// that launch's workspace back, as an adoption does. Windows looks a library title up again in
+/// `view`. The start's instant is taken as the start returns, ahead of the launch's synced
+/// write, so the lease counts the launcher window from the start and not from its own open.
 pub(crate) fn spawn(
     target: Option<&LaunchTarget>,
     owner: &LaunchOwner,
@@ -249,6 +264,14 @@ pub(crate) fn spawn(
     #[allow(unused_mut)]
     let mut out = Spawned::default();
     let Some(t) = target else {
+        // No lease holds this claim, so nothing puts the head back at the end: the workspace
+        // stays the launch's, and a per-session head goes with the session.
+        #[cfg(target_os = "linux")]
+        if at.place == crate::library::Place::Stream && !at.joined {
+            if let Some(ws) = crate::launchreg::running_workspace(owner.fingerprint.as_deref()) {
+                crate::library::adopt_launch_workspace(at.compositor, ws);
+            }
+        }
         return out;
     };
     let adopt = claim.is_some_and(|c| !c.must_spawn());
@@ -275,6 +298,7 @@ pub(crate) fn spawn(
         };
         match launched {
             Ok(l) => {
+                out.started_at = Some(std::time::Instant::now());
                 out.pid = l.and_then(|l| l.tracked_pid());
                 out.now = true;
             }
@@ -291,6 +315,7 @@ pub(crate) fn spawn(
     if let Some(cmd) = t.command.as_deref().filter(|_| !adopt) {
         match crate::library::launch_mac_command(cmd) {
             Ok(child) => {
+                out.started_at = Some(std::time::Instant::now());
                 out.now = true;
                 out.child = Some((child, true));
             }
@@ -313,6 +338,8 @@ pub(crate) fn spawn(
         }
         Some(cmd) if at.nested_spawn => {
             tracing::info!(command = %cmd, "launch nested into the per-session gamescope");
+            // Gamescope started the title before this call, so this instant is later than that.
+            out.started_at = Some(std::time::Instant::now());
             out.now = true;
         }
         Some(cmd) => match crate::library::launch_session_command(
@@ -323,6 +350,7 @@ pub(crate) fn spawn(
             at.place,
         ) {
             Ok(mut spawned) => {
+                out.started_at = Some(std::time::Instant::now());
                 out.now = true;
                 out.workspace = spawned.workspace.take();
                 if spawned.steam_forwarder {
@@ -346,6 +374,10 @@ pub(crate) fn spawn(
     }
     if let Some(c) = claim {
         if out.now {
+            #[cfg(target_os = "linux")]
+            if let Some(p) = at.compositor_pid.and_then(crate::procscan::resolve) {
+                c.nested_in(p);
+            }
             c.launched();
             if let Some(id) = c.credits() {
                 crate::library::record_launch(id, owner.profile.as_ref().map(|p| p.id.as_str()));
@@ -373,7 +405,8 @@ pub(crate) struct LeaseExtras {
 }
 
 /// Open the game lease for what [`spawn`] started, adopting against [`Prepared::stamp`], under
-/// `owner`'s device. `on_exit` fires once the game was seen running and is gone.
+/// `owner`'s device. The lease counts the launch from [`Spawned::started_at`]. `on_exit` fires
+/// once the game was seen running and is gone.
 pub(crate) fn lease(
     target: &LaunchTarget,
     owner: &LaunchOwner,
@@ -401,6 +434,7 @@ pub(crate) fn lease(
             launcher: target.launcher,
             child,
             spawned: spawned.pid,
+            started_at: spawned.started_at,
             launch_stamp: stamp,
             // An adoption keeps the original launch's slot across the handover.
             procs: claim.and_then(|c| c.procs()),
@@ -416,7 +450,13 @@ pub(crate) fn lease(
 
 /// `end`, unless the operator turned off ending the session when the game exits. Read at
 /// fire time so a mid-session flip takes effect; the lease keeps running either way.
-pub(crate) fn end_on_game_exit<F>(end: F) -> impl Fn() + Clone + Send + Sync + 'static
+/// `box_session` is the box session the game was launched into, `None` for a game in its own
+/// gamescope: a game that goes down with that session, on a Game Mode ↔ desktop switch, is not
+/// the player quitting, and the stream follows the switch.
+pub(crate) fn end_on_game_exit<F>(
+    box_session: Option<crate::vdisplay::SessionMark>,
+    end: F,
+) -> impl Fn() + Clone + Send + Sync + 'static
 where
     F: Fn() + Clone + Send + Sync + 'static,
 {
@@ -428,6 +468,13 @@ where
             );
             return;
         }
+        if box_session.is_some_and(crate::vdisplay::session_left) {
+            tracing::info!(
+                "the launched game went down with the session it ran in — the stream follows \
+                 the switch"
+            );
+            return;
+        }
         end();
     }
 }
@@ -435,7 +482,7 @@ where
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
-    use crate::gamelease::{GameRef, GameState, LeaseKind, EXIT_CONFIRM, SHIM_WINDOW};
+    use crate::gamelease::{GameRef, GameState, LeaseKind, EXIT_CONFIRM, SHIM_WINDOW, SLOW_DISK};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -465,8 +512,10 @@ mod tests {
             profile: None,
             pads: Pads::Session {
                 kind: punktfunk_core::config::GamepadPref::default(),
-                slots: None,
+                roster: None,
+                device: None,
             },
+            screen: None,
         }
     }
 
@@ -540,7 +589,7 @@ mod tests {
         // The player quits. Reaped here: a zombie keeps `/proc/<pid>` and looks alive.
         let _ = game.kill();
         let _ = game.wait();
-        let deadline = Instant::now() + EXIT_CONFIRM + Duration::from_secs(5);
+        let deadline = Instant::now() + EXIT_CONFIRM + Duration::from_secs(5) + SLOW_DISK;
         while Instant::now() < deadline && exits.load(Ordering::SeqCst) == 0 {
             std::thread::sleep(Duration::from_millis(100));
         }

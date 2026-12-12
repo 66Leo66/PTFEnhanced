@@ -37,6 +37,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.fragment.app.FragmentActivity
+import io.unom.punktfunk.console.watchWhile
 import io.unom.punktfunk.kit.DsDevice
 import io.unom.punktfunk.kit.Gamepad
 import io.unom.punktfunk.kit.GamepadRouter
@@ -55,6 +56,7 @@ import io.unom.punktfunk.kit.link.DeepLinkResult
 import io.unom.punktfunk.kit.link.DeepLinks
 import io.unom.punktfunk.kit.link.HostResolution
 import io.unom.punktfunk.kit.security.KnownHostStore
+import kotlin.concurrent.thread
 
 /** Broadcast action for the menu-time SC2 USB-permission grant (see [MainActivity.startSc2MenuNav]). */
 private const val SC2_MENU_PERMISSION = "io.unom.punktfunk.SC2_MENU_USB_PERMISSION"
@@ -116,10 +118,15 @@ class MainActivity : FragmentActivity() {
         syncKeyCapture()
     }
 
-    /** The key-filtering service forwards to this window only while a stream has focus. */
+    /** The key-filtering service forwards to this window only while a stream has focus. Losing the
+     *  stream or the focus stops the key repeat and drops the record of a taken Back key
+     *  ([takenBack]), whose UP may never come. */
     private fun syncKeyCapture() {
         val focused = streamHandle != 0L && hasWindowFocus()
-        if (!focused) cancelKeyRepeat()
+        if (!focused) {
+            cancelKeyRepeat()
+            takenBack.clear()
+        }
         KeyCaptureService.stream = if (focused) ::streamKey else null
     }
 
@@ -200,6 +207,9 @@ class MainActivity : FragmentActivity() {
      */
     var mouseForwarder: MouseForwarder? = null
 
+    /** The Back keys [streamKey] took and the mouse Back edges, which the ring's BackHandler skips. */
+    val takenBack = TakenBack()
+
     /**
      * The quick-action ring's claim on the keyboard/remote — non-null exactly while the ring is up
      * (set from its open/close edge, beside the pad router's own mask). A pad reaches the ring
@@ -220,6 +230,9 @@ class MainActivity : FragmentActivity() {
 
     /** What a fired keyboard shortcut does. Null while not streaming. */
     var fireShortcut: ((Shortcuts.Action, Shortcuts.Phase) -> Unit)? = null
+
+    /** The key row's latched modifiers, which let go after a key [keyOn] lifts on the host. */
+    internal var keyLatch: KeyLatch? = null
 
     /** Keys down on the host, by shortcut id: the VK each went down as, for a lift. */
     private val hostKeys = HashMap<Int, Int>()
@@ -297,6 +310,12 @@ class MainActivity : FragmentActivity() {
     private var sc2Menu: io.unom.punktfunk.kit.Sc2Capture? = null
     var sc2MenuActive by mutableStateOf(false)
         private set
+
+    /**
+     * The touch Controllers screen's input test, while it is on: the menu SC2's whole reading
+     * goes here ([sc2TestState]) and its menu keys stay out ([sc2NavKey]).
+     */
+    internal var sc2TestSink: ((io.unom.punktfunk.console.ConsoleJson.PadTest) -> Unit)? = null
 
     /** A wired SC2 or Puck is plugged in — the console lists it before the capture grant lands. */
     var sc2UsbAttached by mutableStateOf(false)
@@ -463,20 +482,53 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    /** The files ([launcherFiles]) and the report-back of a "Save launcher files" waiting on the folder picker. */
+    private var launcherFilesSave: Pair<List<Pair<String, String>>, (String) -> Unit>? = null
+    private val launcherFolderPicker =
+        registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+            val (files, report) = launcherFilesSave ?: return@registerForActivityResult
+            launcherFilesSave = null
+            if (tree == null) return@registerForActivityResult // the user backed out
+            thread(name = "pf-launcher-files") {
+                val saved = writeLauncherFiles(this, tree, files)
+                val line = if (saved == files.size) {
+                    resources.getQuantityString(R.plurals.android_launcher_files_saved, saved, saved)
+                } else {
+                    getString(R.string.android_launcher_files_failed)
+                }
+                runOnUiThread { report(line) }
+            }
+        }
+
+    /**
+     * "Save launcher files", for both shells: the system's folder picker, then each of [files]
+     * written into the folder, replacing the file a title wrote there before. [report] gets the line to show.
+     */
+    fun saveLauncherFiles(files: List<Pair<String, String>>, report: (String) -> Unit) {
+        launcherFilesSave = files to report
+        runCatching { launcherFolderPicker.launch(null) }.onFailure {
+            launcherFilesSave = null
+            report(getString(R.string.android_save_dialog_failed))
+        }
+    }
+
     // The activity handles a language change itself, so the notification channel's name follows here.
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         StreamKeepAliveService.renameChannel(this)
     }
 
-    // Discovery and its Wi-Fi locks follow the app on screen, whichever shell subscribed.
+    // Discovery and its Wi-Fi locks follow the app on screen, whichever shell subscribed, and so
+    // does the console's library watch.
     override fun onStart() {
         super.onStart()
         HostDiscovery.shared(this).onAppStart()
+        io.unom.punktfunk.console.SkiaConsole.watchWhile(started = true)
     }
 
     override fun onStop() {
         HostDiscovery.shared(this).onAppStop()
+        io.unom.punktfunk.console.SkiaConsole.watchWhile(started = false)
         super.onStop()
     }
 
@@ -523,6 +575,7 @@ class MainActivity : FragmentActivity() {
         if (sc2Menu?.isActive == true) return
         val cap = sc2Menu ?: io.unom.punktfunk.kit.Sc2Capture(this).also { c ->
             c.onUiKey = { key, down -> runOnUiThread { sc2NavKey(key, down) } }
+            c.onUiState = { state, classic -> runOnUiThread { sc2TestState(state, classic) } }
             c.onActiveChanged = { on -> runOnUiThread { sc2MenuActive = on } }
             sc2Menu = c
         }
@@ -631,8 +684,17 @@ class MainActivity : FragmentActivity() {
      * A activates the focused element, everything else (D-pad, shoulders, Start/Select) goes to
      * the framework's focus navigation. Also claims the console-UI glyphs for the pad.
      */
+    /** The menu SC2's reading, to the input test that is on: the console's, else the touch one. */
+    private fun sc2TestState(state: Sc2Device.State, classic: Boolean) {
+        if (streamHandle != 0L) return
+        val test = io.unom.punktfunk.console.ConsoleJson.sc2PadTest(state, classic)
+        if (!io.unom.punktfunk.console.SkiaConsole.padTestSc2(test)) sc2TestSink?.invoke(test)
+    }
+
     private fun sc2NavKey(keyCode: Int, down: Boolean) {
         if (streamHandle != 0L) return // raced a stream start — the wire path owns input now
+        // An input test reads the pad whole (sc2TestState); its menu keys would fight that.
+        if (sc2TestSink != null || io.unom.punktfunk.console.SkiaConsole.padTesting()) return
         val action = if (down) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP
         // The console UI navigates through padKeyProbe, not the focus system, so a synthesized
         // key has to reach it exactly like a real one. The Skia probe asks the event's source,
@@ -688,7 +750,7 @@ class MainActivity : FragmentActivity() {
      * Same resolution only: a pin to another size is a non-seamless mode switch that rescales every
      * app on open and again on exit, and `display.mode` is what [nativeDisplayMode] reads at connect.
      *
-     * NEVER on a TV, which leaves both at `0` and makes the pin and the vote no-ops. A TV has no
+     * NEVER on a TV, which leaves both at `0`: no console pin, and the vote a no-op. A TV has no
      * 60 Hz governor to defeat, and a menu-time pin makes "Native" negotiate the pinned rate while
      * [StreamScreen] releases the pin for the decoder's own HDMI switch — the panel drops back under
      * a host already serving the higher rate.
@@ -705,16 +767,37 @@ class MainActivity : FragmentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else windowManager.defaultDisplay
 
     /**
-     * Opt the CONSOLE UI into the panel's highest refresh mode. Left alone, a panel may run a
-     * third-party app at 60 Hz, which halves the smoothness of the UI's scrolling/animation on a
-     * 120/144Hz panel. [StreamScreen] replaces this with [setStreamDisplayMode] while streaming
-     * (matched to the video, not to the panel maximum).
+     * Opt the CONSOLE UI into the panel's highest refresh mode, else drop the window's mode pin.
+     * Left alone, a panel may run a third-party app at 60 Hz, which halves the smoothness of the
+     * UI's scrolling/animation on a 120/144Hz panel. [StreamScreen] replaces this with
+     * [setStreamDisplayMode] while streaming (matched to the video, not to the panel maximum). A
+     * TV has no console mode, so this drops a stream's pin and the TV returns to the player's own
+     * mode.
      */
     fun setConsoleHighRefreshRate(high: Boolean) {
-        if (highRefreshModeId == 0) return
-        window.attributes = window.attributes.apply {
-            preferredDisplayModeId = if (high) highRefreshModeId else 0
-        }
+        val id = if (high) highRefreshModeId else 0
+        if (window.attributes.preferredDisplayModeId == id) return
+        window.attributes = window.attributes.apply { preferredDisplayModeId = id }
+    }
+
+    /**
+     * A TV stream's pin and the player's own mode and choice it decides from ([setTvStreamMode]).
+     * The presenter's seed reads the same two ([streamPanelFps]), so the seed and the pin agree.
+     */
+    internal val tvModePin = TvModePin()
+
+    /**
+     * Pin a TV in low-latency mode to the mode a [hz] stream of [size] needs and the frame-rate
+     * vote can't reach ([tvStreamPin]). Without such a mode, or with the player's "Match content
+     * frame rate" set to Never, the TV follows the vote. The decision starts from the player's own
+     * mode ([TvModePin]). [setConsoleHighRefreshRate] drops the pin.
+     */
+    fun setTvStreamMode(hz: Float, size: Pair<Int, Int>?) {
+        val d = ownDisplay() ?: return
+        val match = matchContentRate()
+        val pin = tvModePin.next(d.mode.modeId, match) { d.tvPinFor(hz, size, it, match)?.modeId ?: 0 }
+        if (window.attributes.preferredDisplayModeId == pin) return
+        window.attributes = window.attributes.apply { preferredDisplayModeId = pin }
     }
 
     /**
@@ -757,11 +840,25 @@ class MainActivity : FragmentActivity() {
     /**
      * A key while streaming: true = ours (forwarded, claimed by the mouse/pad/ring, or swallowed),
      * false = the system's. Asked twice on a false answer — by the capture view before the IME
-     * sees a hardware key, then by [dispatchKeyEvent] — so no false path has a side effect.
+     * sees a hardware key, then by [dispatchKeyEvent] — and a false answer changes nothing the
+     * second ask reads, so both answer alike.
+     *
+     * A keyboard's Esc that the key layout names Back ([isEscAsBack]) goes on as Esc, so every
+     * step below sees an ordinary Esc. A Back press whose first DOWN is ours stays ours until its
+     * UP ([takenBack]): on Android 16 the ring's BackHandler sees the system Back that key raises
+     * first, and skips it. From Android 17 only [KeyCaptureService] brings a Back key here.
      */
-    fun streamKey(event: KeyEvent): Boolean {
+    fun streamKey(raw: KeyEvent): Boolean {
         val handle = streamHandle
-        if (handle != 0L) {
+        if (handle == 0L) return false
+        val escAsBack = raw.keyCode == KeyEvent.KEYCODE_BACK && isEscAsBack(
+            raw.keyCode, raw.scanCode, raw.flags and KeyEvent.FLAG_FALLBACK != 0, fromPad(raw), isTv,
+        )
+        val event = if (!escAsBack) raw else KeyEvent(
+            raw.downTime, raw.eventTime, raw.action, KeyEvent.KEYCODE_ESCAPE, raw.repeatCount,
+            raw.metaState, raw.deviceId, raw.scanCode, raw.flags, raw.source,
+        )
+        val taken = run {
             // A mouse's side buttons, when they arrive key-shaped, are X1/X2 — not the ring.
             // Resolved before the gamepad and remote-pointer hooks so neither can claim them as
             // its own BACK; [mouseSideButton] answers null for a pad's and a TV remote's.
@@ -771,7 +868,7 @@ class MainActivity : FragmentActivity() {
                         if (event.repeatCount == 0) mouseForwarder?.sideButtonKey(back, true)
                     KeyEvent.ACTION_UP -> mouseForwarder?.sideButtonKey(back, false)
                 }
-                return true
+                return@run true
             }
             // Gamepad buttons (incl. DPAD only when truly from a gamepad — else KEYCODE_DPAD_* are
             // keyboard arrows and belong to the VK path below — and BACK, which is how a pad with
@@ -781,14 +878,15 @@ class MainActivity : FragmentActivity() {
                 val key = Gamepad.padKeyCode(event)
                 val bit = Gamepad.padButtonBit(key, event.flags)
                 // A pad with no trigger axis sends its triggers as L2/R2 keys.
-                if (bit == 0 && gamepadRouter?.onTriggerKey(event, key) == true) return true
+                if (bit == 0 && gamepadRouter?.onTriggerKey(event, key) == true) return@run true
                 // The router forwards the bit on this device's own wire pad index, or declines a
                 // device that is no pad yet (a remote's D-pad), which then goes on as a key.
-                if (bit != 0 && gamepadRouter?.onButton(event, bit) == true) return true
+                if (bit != 0 && gamepadRouter?.onButton(event, bit) == true) return@run true
             }
-            return shortcutKey(event, handle)
+            shortcutKey(event, handle)
         }
-        return false
+        if (raw.keyCode != KeyEvent.KEYCODE_BACK) return taken
+        return takenBack.key(raw.action == KeyEvent.ACTION_DOWN, raw.repeatCount, taken)
     }
 
     /**
@@ -823,7 +921,10 @@ class MainActivity : FragmentActivity() {
         return ours
     }
 
-    /** One key past the shortcuts: the ring's, the remote pointer's, or the host's. */
+    /**
+     * One key past the shortcuts: the ring's, the remote pointer's, or the host's. A key the host
+     * takes lets the key row's latched modifiers go at its lift ([keyLatch]).
+     */
     private fun keyOn(event: KeyEvent, handle: Long, id: Int): Boolean {
         // The ring is modal: its scrim owns every finger, the router masks the pad behind it,
         // and this is the same claim for keys. Non-nav keys are swallowed, not sent — except
@@ -888,6 +989,7 @@ class MainActivity : FragmentActivity() {
                         event.isShiftPressed && vk != 0xA0 && vk != 0xA1
                     if (down && imeShift) NativeBridge.nativeSendKey(handle, 0xA0, true, 0)
                     NativeBridge.nativeSendKey(handle, vk, down, 0)
+                    if (!down && !KeyEvent.isModifierKey(event.keyCode)) keyLatch?.release()
                     if (down) hostKeys[id] = vk else hostKeys.remove(id)
                     if (!down && imeShift) NativeBridge.nativeSendKey(handle, 0xA0, false, 0)
                     // The service path never sees a dispatcher repeat, so a held hardware

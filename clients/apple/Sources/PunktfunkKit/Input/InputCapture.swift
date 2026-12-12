@@ -125,6 +125,10 @@ public final class InputCapture {
     /// GCMouse off and enabling the absolute path, the two never double-sending. macOS installs
     /// no GCMouse handlers and leaves this false. Main-queue.
     public var gcMouseForwarding = false
+    /// While this returns true, GCMouse motion with no button held is dropped; buttons and
+    /// drags still go out. The iOS stream view answers whether the Pencil holds the host cursor
+    /// (`pencilHoldsCursor`). Main-queue.
+    var dropsMotion: (() -> Bool)?
 
     /// Fired on ⌘⎋ (the capture toggle — detected here so it works in both states; the
     /// event itself is swallowed). Main queue.
@@ -142,6 +146,9 @@ public final class InputCapture {
     /// either capture state; the key is swallowed. The only dispatch of a bound press: the macOS
     /// monitor runs before the Stream menu, which carries no key equivalents elsewhere. Main queue.
     public var onShortcut: ((Shortcuts.Action, Shortcuts.Phase) -> Void)?
+
+    /// A forwarded key that is no modifier lifted on the host. Main queue.
+    public var onKeyLifted: (() -> Void)?
 
     /// Fired on ⌃⌘F (macOS) — toggle the streaming window in/out of fullscreen. Detected in the
     /// monitor only WHILE FORWARDING with `inhibit_shortcuts` off: a captured stream view swallows
@@ -528,7 +535,11 @@ public final class InputCapture {
     private func emitKey(_ vk: UInt32, down: Bool) {
         let layout = ModifierLayout(rawValue: connection.settings.modifierLayout) ?? .mac
         connection.send(.key(Self.applyModifierLayout(vk, layout), down: down))
+        if !down, !Self.modifierKeyVKs.contains(vk) { onKeyLifted?() }
     }
+
+    /// Shift, Ctrl, Alt and Win, left and right: a lift of one is no key typed.
+    private static let modifierKeyVKs: Set<UInt32> = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C]
 
     /// Release any held MOUSE buttons host-side, leaving keyboard state untouched. Used when
     /// the iPad pointer lock drops while a GCMouse button is held: by then the GCMouse release
@@ -795,7 +806,9 @@ public final class InputCapture {
         else { return }
         mice.append(mouse)
         input.mouseMovedHandler = { [weak self] _, dx, dy in
-            guard let self, self.gcMouseForwarding else { return }
+            guard let self, self.gcMouseForwarding,
+                  !self.pressedButtons.isEmpty || self.dropsMotion?() != true
+            else { return }
             self.sendMotion(dx: dx, dy: -dy) // GC gives +y up; the host expects +y down
         }
         // Buttons take the GCMouse path only while the scene is pointer-locked; when it

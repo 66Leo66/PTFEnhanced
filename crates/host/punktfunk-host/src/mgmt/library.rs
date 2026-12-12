@@ -44,14 +44,14 @@ pub(super) async fn box_library_is_read_only(
         let (code, why) = if person_lane {
             (
                 "library_own_account_person",
-                "Games only for a profile that uses an existing account are added by that \
-                 person, from their own desktop.",
+                "Only the person whose account this profile uses can add its own games, from \
+                 their own desktop.",
             )
         } else {
             (
                 "library_own_account",
-                "Games can't be added to a profile that uses an existing account, because they \
-                 would run as that person.",
+                "Games can't be added to a profile on someone's own account, because they would \
+                 run as that person.",
             )
         };
         return api_error_coded(StatusCode::FORBIDDEN, code, why);
@@ -200,8 +200,7 @@ impl axum::extract::FromRequestParts<Arc<MgmtState>> for AsProfile {
             return Err(api_error_coded(
                 StatusCode::FORBIDDEN,
                 "profile_layer_console_only",
-                "Couldn't change this profile's own settings. Change them in the host's web \
-                 console.",
+                "This profile's settings can only be changed in the host's web console.",
             ));
         }
         Ok(who)
@@ -213,7 +212,7 @@ pub(super) fn profile_unknown() -> Response {
     api_error_coded(
         StatusCode::NOT_FOUND,
         "profile_unknown",
-        "That profile is gone from this host. Pick another one.",
+        "That profile is no longer on this host. Pick another one.",
     )
 }
 
@@ -399,33 +398,38 @@ pub(crate) async fn get_library(
     who: AsProfile,
 ) -> Response {
     let scoped = scoped!(who, st);
-    let view = &scoped.view;
-    // Operator list is a different type, not a flag, so a hidden title cannot reach a paired
-    // client by forgetting a filter. Skip redaction here: this arm is the operator's token,
-    // and the command line being shown is the one they typed.
-    if lane.is_operator() {
-        let mut rows = crate::library::all_games_for_operator(view);
-        rows.retain(|r| matches_query(&r.entry, &q));
-        crate::library::downloads::fill_free(rows.iter_mut().map(|r| &mut r.entry));
-        scoped.fill(rows.iter_mut().map(|r| &mut r.entry));
-        for r in &mut rows {
-            proxy_art_in(view, &r.entry.id, &mut r.entry.art);
+    // A list reads files and hashes every art slot; the runtime also carries session tasks.
+    blocking("library_list", move || {
+        let view = &scoped.view;
+        // Operator list is a different type, not a flag, so a hidden title cannot reach a paired
+        // client by forgetting a filter. Skip redaction here: this arm is the operator's token,
+        // and the command line being shown is the one they typed.
+        if lane.is_operator() {
+            let mut rows = crate::library::all_games_for_operator(view);
+            rows.retain(|r| matches_query(&r.entry, &q));
+            crate::library::downloads::fill_free(rows.iter_mut().map(|r| &mut r.entry));
+            scoped.fill(rows.iter_mut().map(|r| &mut r.entry));
+            for r in &mut rows {
+                proxy_art_in(view, &r.entry.id, &mut r.entry.art);
+            }
+            return Json(rows).into_response();
         }
-        return Json(rows).into_response();
-    }
-    let mut games = crate::library::all_games_for(view);
-    games.retain(|g| matches_query(g, &q));
-    crate::library::downloads::fill_free(games.iter_mut());
-    scoped.fill(games.iter_mut());
-    // Rewrite to the art proxy: an on-host path a client cannot reach, and a CDN URL every
-    // client would otherwise fetch over the WAN for itself.
-    for g in &mut games {
-        proxy_art_in(view, &g.id, &mut g.art);
-    }
-    for g in &mut games {
-        redact_for_lane(g, &lane);
-    }
-    Json(games).into_response()
+        let mut games = crate::library::all_games_for(view);
+        games.retain(|g| matches_query(g, &q));
+        crate::library::downloads::fill_free(games.iter_mut());
+        scoped.fill(games.iter_mut());
+        // Rewrite to the art proxy: an on-host path a client cannot reach, and a CDN URL every
+        // client would otherwise fetch over the WAN for itself.
+        for g in &mut games {
+            proxy_art_in(view, &g.id, &mut g.art);
+        }
+        for g in &mut games {
+            redact_for_lane(g, &lane);
+        }
+        Json(games).into_response()
+    })
+    .await
+    .unwrap_or_else(|stopped| stopped)
 }
 
 /// What a lane other than the operator's may not read. `cert_may_access` allows the library
@@ -491,6 +495,10 @@ pub(crate) struct LibraryPage {
     #[serde(skip_serializing_if = "is_zero")]
     #[schema(required = false)]
     not_installed: usize,
+    /// The newest event seq when this page was built: pass it as `since` to
+    /// `GET /library/changes` to hear every later change. Absent from an older host.
+    #[schema(required = false)]
+    event_seq: u64,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -526,7 +534,8 @@ fn decode_cursor(cursor: &str) -> Option<(String, String)> {
 /// caller that needs only that entry. Lanes see what `GET /library` shows them, `as`
 /// included. `hidden=true` lists only hidden titles: every one on the operator's lane, and to
 /// a device that is the person of the profile `as` names, the titles that profile hides. Any
-/// other caller gets the page it would get without it.
+/// other caller gets the page it would get without it. `event_seq` is where
+/// `GET /library/changes` picks up after this page.
 #[utoipa::path(
     get,
     path = "/library/page",
@@ -558,7 +567,6 @@ pub(crate) async fn get_library_page(
     who: AsProfile,
 ) -> Response {
     let scoped = scoped!(who, st);
-    let view = &scoped.view;
     let after = match q.cursor.as_deref().filter(|c| !c.is_empty()) {
         None => None,
         Some(c) => match decode_cursor(c) {
@@ -567,103 +575,114 @@ pub(crate) async fn get_library_page(
                 return api_error_coded(
                     StatusCode::BAD_REQUEST,
                     "library_page_marker_invalid",
-                    "That page marker isn't valid. Load the list again from the start",
+                    "Couldn't load that page of the list. Load the list again from the start.",
                 )
             }
         },
     };
     let limit = q.limit.unwrap_or(PAGE_DEFAULT).clamp(1, PAGE_MAX) as usize;
     let only_hidden = q.hidden.as_deref() == Some("true")
-        && (lane.is_operator() || (view.layer().is_some() && who.person(&st).await));
-    // Rows borrow the kept list: only the titles of this page are copied out of it.
-    let library = crate::library::sorted_games_for(view);
-    let (by_box, by_profile) = crate::library::hidden_layers(view);
-    let needle = punktfunk_core::search::fold(q.q.as_deref().map(str::trim).unwrap_or(""));
-    let narrow = LibraryQuery {
-        provider: q.provider.clone(),
-        platform: None,
-    };
-    let mut rows: Vec<(&crate::library::GameEntry, bool)> = library
-        .iter()
-        // A profile's view leaves out what the box hides; only the box brings it back.
-        .filter(|g| view.layer().is_none() || !by_box.contains(&g.id))
-        .map(|g| (g, by_box.contains(&g.id) || by_profile.contains(&g.id)))
-        // Only the operator's lane sees a hidden title, and a person the ones its profile hides.
-        .filter(|(_, hidden)| match only_hidden {
-            true => *hidden,
-            false => lane.is_operator() || !hidden,
-        })
-        .filter(|(g, _)| {
-            matches_query(g, &narrow)
-                && (needle.is_empty() || punktfunk_core::search::fold(&g.title).contains(&needle))
-                && q.id.as_deref().is_none_or(|id| g.id == id)
-                && match q.role.as_deref() {
-                    Some("launcher") => g.role == crate::library::GameRole::Launcher,
-                    Some("game") => g.role != crate::library::GameRole::Launcher,
-                    _ => true,
-                }
-        })
-        .collect();
-    let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
-    for (g, _) in &rows {
-        if let Some(p) = g.meta.platform.as_deref().filter(|p| !p.is_empty()) {
-            *counts.entry(p.to_string()).or_default() += 1;
+        && (lane.is_operator() || (scoped.view.layer().is_some() && who.person(&st).await));
+    blocking("library_list", move || {
+        let view = &scoped.view;
+        // Read before the list: a change that lands while it builds replays to a reader of the
+        // page.
+        let event_seq = crate::events::bus().newest();
+        // Rows borrow the kept list: only the titles of this page are copied out of it.
+        let library = crate::library::sorted_games_for(view);
+        let (by_box, by_profile) = crate::library::hidden_layers(view);
+        let needle = punktfunk_core::search::fold(q.q.as_deref().map(str::trim).unwrap_or(""));
+        let narrow = LibraryQuery {
+            provider: q.provider.clone(),
+            platform: None,
+        };
+        let mut rows: Vec<(&crate::library::GameEntry, bool)> = library
+            .iter()
+            // A profile's view leaves out what the box hides; only the box brings it back.
+            .filter(|g| view.layer().is_none() || !by_box.contains(&g.id))
+            .map(|g| (g, by_box.contains(&g.id) || by_profile.contains(&g.id)))
+            // Only the operator's lane sees a hidden title, and a person the ones its profile hides.
+            .filter(|(_, hidden)| match only_hidden {
+                true => *hidden,
+                false => lane.is_operator() || !hidden,
+            })
+            .filter(|(g, _)| {
+                matches_query(g, &narrow)
+                    && (needle.is_empty()
+                        || punktfunk_core::search::fold(&g.title).contains(&needle))
+                    && q.id.as_deref().is_none_or(|id| g.id == id)
+                    && match q.role.as_deref() {
+                        Some("launcher") => g.role == crate::library::GameRole::Launcher,
+                        Some("game") => g.role != crate::library::GameRole::Launcher,
+                        _ => true,
+                    }
+            })
+            .collect();
+        let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+        for (g, _) in &rows {
+            if let Some(p) = g.meta.platform.as_deref().filter(|p| !p.is_empty()) {
+                *counts.entry(p.to_string()).or_default() += 1;
+            }
         }
-    }
-    let mut platforms: Vec<PlatformCount> = counts
-        .into_iter()
-        .map(|(platform, count)| PlatformCount { platform, count })
-        .collect();
-    platforms.sort_by(|a, b| b.count.cmp(&a.count).then(a.platform.cmp(&b.platform)));
+        let mut platforms: Vec<PlatformCount> = counts
+            .into_iter()
+            .map(|(platform, count)| PlatformCount { platform, count })
+            .collect();
+        platforms.sort_by(|a, b| b.count.cmp(&a.count).then(a.platform.cmp(&b.platform)));
 
-    let by_platform = LibraryQuery {
-        provider: None,
-        platform: q.platform.clone(),
-    };
-    rows.retain(|(g, _)| matches_query(g, &by_platform));
-    let missing = |g: &crate::library::GameEntry| g.install.as_ref().is_some_and(|i| i.missing());
-    let not_installed = rows.iter().filter(|(g, _)| missing(g)).count();
-    match q.install.as_deref() {
-        Some("missing") => rows.retain(|(g, _)| missing(g)),
-        Some("installed") => rows.retain(|(g, _)| !missing(g)),
-        _ => {}
-    }
-    let total = rows.len();
-    // The library arrives sorted by `sort_key` and the filters keep that order.
-    let start = after.map_or(0, |key| rows.partition_point(|(g, _)| sort_key(g) <= key));
-    let more = rows.len() > start + limit;
-    let own = if lane.is_operator() {
-        crate::library::OwnValues::load(view)
-    } else {
-        Default::default()
-    };
-    let mut items: Vec<crate::library::OperatorGameEntry> = rows
-        .into_iter()
-        .skip(start)
-        .take(limit)
-        .map(|(g, hidden)| crate::library::OperatorGameEntry {
-            entry: g.clone(),
-            hidden,
-            profile: own.of(&g.id),
+        let by_platform = LibraryQuery {
+            provider: None,
+            platform: q.platform.clone(),
+        };
+        rows.retain(|(g, _)| matches_query(g, &by_platform));
+        let missing =
+            |g: &crate::library::GameEntry| g.install.as_ref().is_some_and(|i| i.missing());
+        let not_installed = rows.iter().filter(|(g, _)| missing(g)).count();
+        match q.install.as_deref() {
+            Some("missing") => rows.retain(|(g, _)| missing(g)),
+            Some("installed") => rows.retain(|(g, _)| !missing(g)),
+            _ => {}
+        }
+        let total = rows.len();
+        // The library arrives sorted by `sort_key` and the filters keep that order.
+        let start = after.map_or(0, |key| rows.partition_point(|(g, _)| sort_key(g) <= key));
+        let more = rows.len() > start + limit;
+        let own = if lane.is_operator() {
+            crate::library::OwnValues::load(view)
+        } else {
+            Default::default()
+        };
+        let mut items: Vec<crate::library::OperatorGameEntry> = rows
+            .into_iter()
+            .skip(start)
+            .take(limit)
+            .map(|(g, hidden)| crate::library::OperatorGameEntry {
+                entry: g.clone(),
+                hidden,
+                profile: own.of(&g.id),
+            })
+            .collect();
+        let next_cursor = more
+            .then(|| items.last().map(|r| encode_cursor(&sort_key(&r.entry))))
+            .flatten();
+        crate::library::downloads::fill_free(items.iter_mut().map(|r| &mut r.entry));
+        scoped.fill(items.iter_mut().map(|r| &mut r.entry));
+        for r in &mut items {
+            proxy_art_in(view, &r.entry.id, &mut r.entry.art);
+            redact_for_lane(&mut r.entry, &lane);
+        }
+        Json(LibraryPage {
+            items,
+            next_cursor,
+            total,
+            platforms,
+            not_installed,
+            event_seq,
         })
-        .collect();
-    let next_cursor = more
-        .then(|| items.last().map(|r| encode_cursor(&sort_key(&r.entry))))
-        .flatten();
-    crate::library::downloads::fill_free(items.iter_mut().map(|r| &mut r.entry));
-    scoped.fill(items.iter_mut().map(|r| &mut r.entry));
-    for r in &mut items {
-        proxy_art_in(view, &r.entry.id, &mut r.entry.art);
-        redact_for_lane(&mut r.entry, &lane);
-    }
-    Json(LibraryPage {
-        items,
-        next_cursor,
-        total,
-        platforms,
-        not_installed,
+        .into_response()
     })
-    .into_response()
+    .await
+    .unwrap_or_else(|stopped| stopped)
 }
 
 /// Shared by both `get_library` arms so the filters cannot drift.
@@ -955,7 +974,7 @@ pub(crate) async fn update_custom_game(
         Ok(MutateOutcome::StoreClaimed { .. }) => api_error_coded(
             StatusCode::INTERNAL_SERVER_ERROR,
             "library_entry_not_updated",
-            "The entry wasn't updated — the host hit an unexpected state",
+            "Couldn't update the entry",
         ),
         Err(e) => host_error("library change refused", &e),
     }
@@ -1003,7 +1022,7 @@ pub(crate) async fn delete_custom_game(
         Ok(MutateOutcome::StoreClaimed { .. }) => api_error_coded(
             StatusCode::INTERNAL_SERVER_ERROR,
             "library_entry_not_deleted",
-            "The entry wasn't deleted — the host hit an unexpected state",
+            "Couldn't delete the entry",
         ),
         Err(e) => host_error("library change refused", &e),
     }
@@ -1040,9 +1059,9 @@ fn not_the_plugins_row(
 /// A seat host's own titles, as the box may see them
 ///
 /// The custom entries this seat host keeps in its own config folder, each by its `own:` id,
-/// title, platform and `http(s)` art: never how it starts, and never a cover on its disk. The box
-/// asks when the seat's library changes and when the seat comes up, and lists them for the seat's
-/// profile. A host that keeps none answers an empty list.
+/// title, platform and art: never how it starts. A cover on its disk goes as this host's art path
+/// for it, never the file's. The box asks when the seat's library changes and when the seat comes
+/// up, and lists them for the seat's profile. A host that keeps none answers an empty list.
 #[utoipa::path(
     get,
     path = "/library/own",
@@ -1061,9 +1080,10 @@ pub(crate) async fn list_own_titles() -> Json<Vec<crate::library::OwnTitle>> {
 ///
 /// What a seat host's `GET /library/own` answered, for the profile `as` names, on the host that
 /// writes the library: the door hands it here, and a Windows box stores its seats' itself. Rows
-/// are checked as an Art & Metadata source's are: a row with a bad id or title, a cover that isn't
-/// `http(s)` and a bad platform are dropped. An answer that isn't a list, lists more than 500 or
-/// names an id twice is refused, and the stored titles stay. Emits `library.changed` on a change.
+/// are checked as an Art & Metadata source's are: a row with a bad id or title, a cover that is
+/// neither `http(s)` nor the seat's art path for that slot, and a bad platform are dropped. An
+/// answer that isn't a list, lists more than 500 or names an id twice is refused, and the stored
+/// titles stay. Emits `library.changed` on a change.
 #[utoipa::path(
     put,
     path = "/library/own",
@@ -1251,7 +1271,7 @@ fn reconcile_provider_now(
         Ok(_) => api_error_coded(
             StatusCode::INTERNAL_SERVER_ERROR,
             "library_not_updated",
-            "The library wasn't updated — the host hit an unexpected state",
+            "Couldn't update the library",
         ),
         Err(e) => host_error("library change refused", &e),
     }
@@ -1344,13 +1364,10 @@ pub(crate) async fn report_provider_running(
 ) -> Response {
     // Map the provider's `external_id`s to catalog library ids. Only published entries
     // resolve, so a report cannot name a title it does not own.
-    let mine: Vec<(String, String)> = crate::library::provider_rows(&provider)
-        .into_iter()
-        .filter_map(|e| {
-            let external = e.external_id.clone()?;
-            Some((external, crate::library::library_id_for(&e)))
-        })
-        .collect();
+    let mine: Vec<(String, String)> = crate::library::map_provider_rows(&provider, |e| {
+        let external = e.external_id.clone()?;
+        Some((external, crate::library::library_id_for(e)))
+    });
     let owned: std::collections::HashSet<String> = mine.iter().map(|(_, id)| id.clone()).collect();
 
     let mut running = std::collections::HashMap::new();
@@ -1891,8 +1908,13 @@ pub(crate) async fn set_source_overrides(
 /// can try the next candidate, and so is a URL the fetch refused — `GET /library` advertises
 /// that one verbatim again. The response carries `Cache-Control` and an `ETag` of the bytes; a
 /// request whose `If-None-Match` names that tag gets 304 with no body. On a Linux door the
-/// covers are in the owner's home, and the owner's host serves them while it runs. With `as`,
+/// covers are in the owner's home, and the owner's host serves them while it runs. A cover of a
+/// profile's own title on its seat's disk comes from that seat's host while it runs. With `as`,
 /// the art as that profile sees it: its own picks first.
+///
+/// `v` is the version `GET /library` listed the cover under. A host that lists another for the
+/// slot answers `Cache-Control: no-store`: the door's library copy trails the owner's, and its
+/// cover kept under the owner's newer URL would show for a day.
 #[utoipa::path(
     get,
     path = "/library/art/{id}/{kind}",
@@ -1902,6 +1924,7 @@ pub(crate) async fn set_source_overrides(
         ("id" = String, Path, description = "The store-qualified library id, e.g. `steam:570`"),
         ("kind" = String, Path, description = "`portrait` | `hero` | `logo` | `header`"),
         ("as" = Option<String>, Query, description = "Profile id: the art as that profile sees it"),
+        ("v" = Option<String>, Query, description = "The cover's version, as `GET /library` listed it"),
         ("If-None-Match" = Option<String>, Header, description = "An `ETag` from an earlier response"),
     ),
     responses(
@@ -1914,7 +1937,9 @@ pub(crate) async fn set_source_overrides(
 pub(crate) async fn get_library_art(
     State(st): State<Arc<MgmtState>>,
     Path((id, kind)): Path<(String, String)>,
+    Query(asked): Query<ArtVersion>,
     who: AsProfile,
+    caller: crate::seats::Caller,
     headers: axum::http::HeaderMap,
 ) -> Response {
     let Some(kind) = crate::library::ArtKind::parse(&kind) else {
@@ -1923,43 +1948,176 @@ pub(crate) async fn get_library_art(
     let view = scoped!(who, st).view;
     // Any catalog id (manual, provider, claimed-store) serves its local file from here.
     // The proxy does not know which store the id belongs to.
-    let stored = tokio::task::spawn_blocking(move || {
-        crate::library::library_art_bytes(&view, &id, kind).or_else(|| owner_art(&id, kind))
+    let looked = tokio::task::spawn_blocking(move || {
+        let value = crate::library::library_art_value(&view, &id, kind);
+        // The seat's art path is listed as it came, under the seat's version.
+        let on_seat = value
+            .as_deref()
+            .and_then(|v| crate::library::seat_art_version(&id, kind, v));
+        let version = on_seat
+            .map(str::to_owned)
+            .or_else(|| value.as_deref().map(crate::library::art_version));
+        let listed = lists_asked_version(asked.v.as_deref(), version.as_deref());
+        let own = |value: Option<&str>| {
+            value
+                .and_then(crate::library::resolve_art_bytes)
+                .map(|art| tagged(art, listed))
+        };
+        if listed && let Some(art) = own(value.as_deref()) {
+            return (Looked::Here(Some(art)), listed);
+        }
+        let looked = match ArtHost::of(&view, &id, kind, on_seat.is_some()) {
+            // The host that listed the URL has the cover it names.
+            Some(there) => Looked::There(Box::new(there), value.filter(|_| !listed)),
+            None => Looked::Here(own(value.as_deref().filter(|_| !listed))),
+        };
+        (looked, listed)
     })
     .await;
-    if let Ok(Some((bytes, ctype))) = stored {
-        // The tag is the bytes' hash: a replaced cover misses, an unchanged one revalidates
-        // for free. A day of freshness keeps a shelf revisit off the network entirely.
-        let etag = format!("\"{}\"", hex::encode(&Sha256::digest(&bytes)[..16]));
-        let cache = [
-            (header::CACHE_CONTROL, "public, max-age=86400".to_string()),
-            (header::ETAG, etag.clone()),
-        ];
-        let sent = headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok());
-        if not_modified(sent, &etag) {
-            return (StatusCode::NOT_MODIFIED, cache).into_response();
+    let Ok((looked, listed)) = looked else {
+        return api_error(StatusCode::NOT_FOUND, "no art of that kind for this title");
+    };
+    let art = match looked {
+        Looked::Here(art) => art,
+        Looked::There(there, own) => {
+            let turn = crate::seats::turn(there.host.clone(), caller).await;
+            let asked = tokio::task::spawn_blocking(move || {
+                let theirs = turn.and_then(|turn| there.fetch(&turn));
+                theirs
+                    .or_else(|| own.as_deref().and_then(crate::library::resolve_art_bytes))
+                    .map(|art| tagged(art, listed))
+            });
+            asked.await.ok().flatten()
         }
-        let [cc, et] = cache;
-        return ([cc, et, (header::CONTENT_TYPE, ctype)], bytes).into_response();
+    };
+    let Some((bytes, ctype, etag)) = art else {
+        return api_error(StatusCode::NOT_FOUND, "no art of that kind for this title");
+    };
+    let Some(etag) = etag else {
+        let uncached = (header::CACHE_CONTROL, "no-store".to_string());
+        return ([uncached, (header::CONTENT_TYPE, ctype)], bytes).into_response();
+    };
+    // A day of freshness keeps a shelf revisit off the network entirely.
+    let etag = format!("\"{etag}\"");
+    let cache = [
+        (header::CACHE_CONTROL, "public, max-age=86400".to_string()),
+        (header::ETAG, etag.clone()),
+    ];
+    let sent = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok());
+    if not_modified(sent, &etag) {
+        return (StatusCode::NOT_MODIFIED, cache).into_response();
     }
-    api_error(StatusCode::NOT_FOUND, "no art of that kind for this title")
+    let [cc, et] = cache;
+    ([cc, et, (header::CONTENT_TYPE, ctype)], bytes).into_response()
 }
 
-/// The door's library is a copy of the owner's, whose covers sit in the owner's home where the
-/// door can't read: the owner's host serves them. `None` off a door, for a title the door doesn't
-/// list, and while that host is down; a cover never starts the owner's session. Blocking.
-fn owner_art(id: &str, kind: crate::library::ArtKind) -> Option<(Vec<u8>, String)> {
-    if !pf_paths::seat::role().is_door() {
-        return None;
+/// `?v=` of an art request.
+#[derive(Deserialize)]
+pub(crate) struct ArtVersion {
+    v: Option<String>,
+}
+
+/// Whether this host lists the version an art request asked for; one that names none asks for
+/// whatever is listed. `listed` is [`crate::library::art_version`] of the slot here.
+pub(super) fn lists_asked_version(asked: Option<&str>, listed: Option<&str>) -> bool {
+    asked.is_none_or(|v| listed == Some(v))
+}
+
+/// A cover's bytes, its content type, and its tag when this host lists the version asked for.
+type Cover = (Vec<u8>, String, Option<String>);
+
+/// The cover with its tag, the hash of its bytes, taken on the blocking pool that read them: a
+/// replaced cover misses, an unchanged one revalidates for free. An unlisted cover has none.
+fn tagged((bytes, ctype): (Vec<u8>, String), listed: bool) -> Cover {
+    let etag = listed.then(|| hex::encode(&Sha256::digest(&bytes)[..16]));
+    (bytes, ctype, etag)
+}
+
+/// Where a cover comes from: this host's own copy, or the host that keeps it.
+enum Looked {
+    /// This host's own cover, or none anywhere.
+    Here(Option<Cover>),
+    /// That host's, then this host's own art value when it has one.
+    There(Box<ArtHost>, Option<String>),
+}
+
+/// The host that keeps a cover this host can't read, and its ledger row.
+struct ArtHost {
+    host: super::owner::Target,
+    row: pf_seats::Seat,
+    /// The cover's path under `/api/v1/`.
+    path: String,
+    /// The profile the owner's host answers for first.
+    profile: Option<String>,
+}
+
+impl ArtHost {
+    /// A profile's own title keeps its cover on its seat's disk, and that seat's host serves it.
+    /// The door's library is a copy of the owner's, whose covers sit in the owner's home where
+    /// the door can't read: the owner's host serves them, as the view's profile sees them, else
+    /// as the box's. `None` for a view with no seat, off a door, and for a title the door doesn't
+    /// list. Asks the ledger alone. Blocking.
+    fn of(
+        view: &crate::library::View,
+        id: &str,
+        kind: crate::library::ArtKind,
+        on_seat: bool,
+    ) -> Option<ArtHost> {
+        let path = format!("library/art/{}/{}", path_segment(id), kind.name());
+        if on_seat {
+            let seat = format!("{:032x}", view.reach.seat?);
+            let row = crate::seats::recent_ledger().seat(&seat)?.0.clone();
+            let host = super::owner::Target::Seat(seat);
+            return Some(ArtHost {
+                host,
+                row,
+                path,
+                profile: None,
+            });
+        }
+        if !pf_paths::seat::role().is_door() {
+            return None;
+        }
+        crate::library::entry_for_library_id(id)?;
+        let row = crate::seats::recent_ledger()
+            .owner()
+            .ok()
+            .flatten()?
+            .clone();
+        Some(ArtHost {
+            host: super::owner::Target::Owner,
+            row,
+            path,
+            profile: view.layer().map(str::to_owned),
+        })
     }
-    crate::library::entry_for_library_id(id)?;
-    // The shared snapshot: a page asks for every cover at once.
-    let seats = crate::seats::snapshot();
-    let path = format!("library/art/{}/{}", path_segment(id), kind.name());
-    let owner = seats.owner().ok().flatten()?;
-    match crate::seats::forward(owner, super::owner::Forwarded::get(path))? {
+
+    /// The cover, asked on `turn`. A seat is another account, so its answer is typed by its
+    /// bytes, never by its header. `None` while that host is down; a cover never starts a
+    /// session. Blocking.
+    fn fetch(&self, turn: &crate::seats::Turn) -> Option<(Vec<u8>, String)> {
+        let ask = |path: String| image_from(&self.row, path, turn);
+        if let super::owner::Target::Seat(_) = self.host {
+            return crate::library::checked_art(ask(self.path.clone())?.0);
+        }
+        let profile = self.profile.as_deref();
+        profile
+            .and_then(|p| ask(format!("{}?as={}", self.path, path_segment(p))))
+            .or_else(|| ask(self.path.clone()))
+    }
+}
+
+/// The image `seat`'s host answers `path` with, read no further than the art store's cap on one
+/// cover; `None` for any other answer. Blocking.
+fn image_from(
+    seat: &pf_seats::Seat,
+    path: String,
+    turn: &crate::seats::Turn,
+) -> Option<(Vec<u8>, String)> {
+    let call = super::owner::Forwarded::get(path);
+    match crate::seats::forward_in(seat, call, turn, crate::library::MAX_ART_BYTES)? {
         super::owner::Answer::Reply(200, Some(ctype), bytes) if ctype.starts_with("image/") => {
             Some((bytes, ctype))
         }
@@ -1991,7 +2149,16 @@ pub(super) fn not_modified(if_none_match: Option<&str>, etag: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{not_modified, path_segment};
+    use super::{lists_asked_version, not_modified, path_segment};
+
+    /// A cover is cached only under the version this host lists it at.
+    #[test]
+    fn only_the_listed_version_is_cached() {
+        assert!(lists_asked_version(None, Some("aa")), "no version asked");
+        assert!(lists_asked_version(Some("aa"), Some("aa")));
+        assert!(!lists_asked_version(Some("bb"), Some("aa")), "a newer URL");
+        assert!(!lists_asked_version(Some("bb"), None), "no cover here");
+    }
 
     /// A library id reaches the owner's host as the one segment it is on the door.
     #[test]

@@ -229,7 +229,6 @@ in
 
         # Reference material: headless session helpers, example env files, the OpenAPI doc.
         install -Dm0755 scripts/headless/run-headless-kde.sh  "$out/share/punktfunk-host/headless/run-headless-kde.sh"
-        install -Dm0755 scripts/headless/run-headless-sway.sh "$out/share/punktfunk-host/headless/run-headless-sway.sh"
         install -Dm0644 scripts/headless/kde-authorized       "$out/share/punktfunk-host/headless/kde-authorized"
         install -Dm0644 scripts/headless/punktfunk-sink.conf  "$out/share/punktfunk-host/headless/punktfunk-sink.conf"
         install -Dm0644 scripts/host.env.example              "$out/share/punktfunk-host/host.env.example"
@@ -312,7 +311,7 @@ in
             --replace-fail /usr/libexec/punktfunk "$out/libexec/punktfunk"
         done
         install -Dm0644 packaging/linux/punktfunk-seats.tmpfiles "$out/lib/tmpfiles.d/punktfunk-seats.conf"
-        # A seat's pads: the rule runs `punktfunk-seats fence` from this store path.
+        # A seat's pads: the rule runs `punktfunk-seats node-owner` from this store path.
         install -Dm0644 packaging/linux/65-punktfunk-seats.rules "$out/lib/udev/rules.d/65-punktfunk-seats.rules"
         substituteInPlace "$out/lib/udev/rules.d/65-punktfunk-seats.rules" \
           --replace-fail /usr/libexec/punktfunk "$out/libexec/punktfunk"

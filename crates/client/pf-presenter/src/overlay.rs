@@ -60,9 +60,10 @@ pub struct FrameCtx<'a> {
     pub access: Option<&'a str>,
     /// Transient access toast. Occupies the hint slot while up; the run loop owns timing.
     pub notice: Option<&'a str>,
-    /// The player just muted the microphone (`true`) or opened it again
-    /// ([`punktfunk_core::client::mic_mute_notice`]); `None` otherwise. Independent of the
-    /// stats tier, so it still shows with chrome off.
+    /// The microphone just became muted (`true`) or open again
+    /// ([`punktfunk_core::client::mic_mute_notice`]), by the player or by a saved mute at the
+    /// session's start; `None` otherwise. Independent of the stats tier, so it still shows with
+    /// chrome off.
     pub mic_notice: Option<bool>,
     /// The stream's mute sentence ([`punktfunk_core::client::audio_mute_notice`]); `None`
     /// while it is audible, or once a local mute has been read. A host mute stands.
@@ -74,8 +75,10 @@ pub struct FrameCtx<'a> {
     pub pad: Option<&'a str>,
     /// Resolved pad kind for button glyphs (PlayStation shapes vs ABXY).
     pub pad_pref: Option<GamepadPref>,
+    /// Empty unless [`Overlay::console_visible`].
     pub pads: &'a [pf_client_core::gamepad::PadInfo],
-    /// Quick-action ring facts (`design/touch-client-overlay.md`). `None` outside a stream.
+    /// Quick-action ring facts (`design/touch-client-overlay.md`). `None` outside a stream,
+    /// and unless [`Overlay::ring_visible`].
     pub ring: Option<&'a RingFacts>,
     /// The shortcuts of this launch, for the hints that name them ([`leave_line`]).
     pub shortcuts: &'a Shortcuts,
@@ -195,14 +198,6 @@ pub trait Overlay {
     /// Browse-mode session lifecycle. OSD/HUD ignore this.
     fn session_phase(&mut self, _phase: SessionPhase) {}
 
-    /// The host no longer has the profile the connect named. Comes just before that
-    /// connect's [`SessionPhase::Failed`].
-    fn profile_gone(&mut self) {}
-
-    /// The host wants the profile unlocked, or refused the unlock the connect sent. Comes just
-    /// before that connect's [`SessionPhase::Failed`], whose message is the host's sentence.
-    fn profile_locked(&mut self) {}
-
     /// A text field is being edited. The run loop starts and stops SDL text
     /// input (IME / `Event::TextInput`) from this.
     fn text_input_active(&self) -> bool {
@@ -231,6 +226,18 @@ pub trait Overlay {
     /// Ring is up: pointer and keys belong to it; touch fingers stop feeding
     /// the gesture engine.
     fn ring_open(&self) -> bool {
+        false
+    }
+
+    /// The ring is on screen, open or still closing. [`Self::frame`] reads
+    /// [`FrameCtx::ring`] only then, so the run loop gathers it only then.
+    fn ring_visible(&self) -> bool {
+        false
+    }
+
+    /// The console covers the window. [`Self::frame`] reads [`FrameCtx::pads`] only then,
+    /// so the run loop gathers them only then.
+    fn console_visible(&self) -> bool {
         false
     }
 

@@ -145,6 +145,8 @@ final class ScreenStreamView: NSView {
 @MainActor
 final class ScreenWindows {
     private let connection: PunktfunkConnection
+    /// The plan last asked.
+    private var asked: [DisplayScreen] = []
     /// The display each asked screen stands for, by screen index.
     private var displays: [UInt8: CGDirectDisplayID] = [:]
     private var windows: [UInt8: (window: NSWindow, view: ScreenStreamView)] = [:]
@@ -212,10 +214,13 @@ final class ScreenWindows {
         observers = []
         windows.keys.forEach(close)
         displays = [:]
+        asked = []
     }
 
     /// The displays as screens now. A screen may stand for another display, so every window
-    /// reopens with the host's answer, never from the layout the core holds now.
+    /// reopens with the host's answer, never from the layout the core holds now. A plan equal
+    /// to the one last asked keeps its windows: the screen parameters notification also posts
+    /// each time a display's HDR headroom moves.
     private func ask(first: NSScreen?) {
         guard let first else { return }
         let mode = connection.currentMode()
@@ -223,11 +228,17 @@ final class ScreenWindows {
         let planned = NSScreen.sessionScreens(
             first: first, mode: (mode.width, mode.height, mode.refreshHz),
             scale: (settings.renderScale, RenderScale.maxDimension(codec: settings.codec)))
+        guard planned != asked else {
+            windows.values.forEach { $0.view.needsLayout = true }
+            return
+        }
+        asked = planned
         displays = Dictionary(uniqueKeysWithValues: planned.map { ($0.record.index, $0.display) })
         windows.keys.forEach(close)
         failed = [:]
         generation = connection.screenLayout().generation
-        connection.requestScreens(planned.map(\.record), views: planned.map(\.view))
+        connection.requestScreens(
+            planned.map(\.record), views: planned.map(\.view), areas: planned.map(\.area))
     }
 
     /// Open a window for each screen the host's newest layout adds; close the ones it dropped.
@@ -254,6 +265,9 @@ final class ScreenWindows {
         }
     }
 
+    /// With separate Spaces each display has its own menu bar, and only a window above
+    /// `.mainMenu` covers it. The window hides while the app is inactive, so it never covers
+    /// another app.
     private func open(_ index: UInt8, on display: NSScreen) {
         let window = NSWindow(
             contentRect: display.frame, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -262,6 +276,8 @@ final class ScreenWindows {
         window.backgroundColor = .black
         window.hasShadow = false
         window.isExcludedFromWindowsMenu = true
+        window.level = .mainMenu + 1
+        window.hidesOnDeactivate = true
         window.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle]
         window.acceptsMouseMovedEvents = true
         let view = ScreenStreamView(screen: index)

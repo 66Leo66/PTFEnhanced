@@ -11,7 +11,9 @@ plugins {
 
 android {
     namespace = "io.unom.punktfunk"
-    compileSdk = 37 // Android 17 — the minCompileSdk core-ktx declares.
+    // Android 17 QPR (37.1): the floor Compose 1.13 declares.
+    compileSdk = 37
+    compileSdkMinor = 1
     // The NDK whose llvm-strip strips the packaged .so. Unset, AGP looks for its own default
     // NDK and packages the library unstripped when that one is not installed.
     ndkVersion = providers.gradleProperty("punktfunk.ndkVersion").get()
@@ -118,7 +120,7 @@ androidComponents {
 dependencies {
     implementation(project(":kit"))
 
-    val composeBom = platform("androidx.compose:compose-bom:2026.09.00")
+    val composeBom = platform("androidx.compose:compose-bom:2026.12.00")
     implementation(composeBom)
 
     implementation("androidx.core:core-ktx:1.19.1")
@@ -128,6 +130,8 @@ dependencies {
     // Fold posture for the tabletop split (FoldSplit.kt) — there is no framework API for a hinge,
     // WindowInfoTracker is the platform's only source for one.
     implementation("androidx.window:window:1.5.1")
+    // The platform's width breakpoints (TouchLibrary.kt); already in the APK through window.
+    implementation("androidx.window:window-core:1.5.1")
 
     // A profile's unlock key signs only behind BiometricPrompt (ProfileUnlock.kt). The prompt
     // needs a FragmentActivity; Fragment 1.3+ is what delivers Activity Result callbacks there.

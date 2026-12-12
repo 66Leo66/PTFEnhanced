@@ -1,21 +1,27 @@
 package io.unom.punktfunk
 
+import android.app.Activity
 import android.content.Context
+import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
 import android.os.Build
+import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
 import android.view.WindowInsets
 import android.view.WindowManager
 import androidx.annotation.StringRes
 import androidx.core.content.ContextCompat
+import io.unom.punktfunk.kit.NativeBridge
 import io.unom.punktfunk.kit.R
 import io.unom.punktfunk.kit.Shortcuts
+import io.unom.punktfunk.kit.VideoDecoders
+import io.unom.punktfunk.kit.VideoFit
 import kotlin.math.roundToInt
 
 /**
  * User-tunable stream settings, persisted in `SharedPreferences`. A `0` resolution/refresh means
- * "native display mode" (resolved at connect time from [nativeDisplayMode]); `0` bitrate means the
+ * "native display mode" (resolved at connect time by [effectiveMode]); `0` bitrate means the
  * host's default. [compositor]/[gamepad] are the `CompositorPref`/`GamepadPref` wire bytes the host
  * understands (0 = Auto). Mirrors the Linux/Apple clients' settings.
  */
@@ -532,9 +538,9 @@ fun panelScreens(context: Context): Pair<Pair<Int, Int>, Pair<Int, Int>> {
 
 /**
  * Sentinel [Settings.width]/[Settings.height] meaning "the native mode, narrowed so the picture
- * clears the display cutout" — resolved at connect by [safeDisplayMode], exactly as `0` is resolved
- * by [nativeDisplayMode]. Negative, so it can never collide with a real size; distinct from the
- * UI's `-1` "Custom…" sentinel.
+ * clears the display cutout" — resolved at connect from [safeDisplayMode], exactly as `0` is from
+ * [nativeDisplayMode] ([effectiveMode]). Negative, so it can never collide with a real size;
+ * distinct from the UI's `-1` "Custom…" sentinel.
  */
 const val SAFE_AREA_MODE = -2
 
@@ -692,23 +698,96 @@ fun displayHdr(context: Context): DisplayHdr {
     return verdict
 }
 
+/** The DPI Android reports for a panel that states no size: its default, TV and XHIGH densities. */
+private val STAND_IN_DPI = setOf(160f, 213f, 320f)
+
+/**
+ * The size a [mode] has on the glass in millimetres, width then height, as [fit] places it in a
+ * [view] on a [xdpi]×[ydpi] panel. Null on a TV or headset, whose DPI is not where the picture is
+ * seen, and where the DPI is not the panel's own: outside 40–1000, a stand-in or [densityDpi] on
+ * both axes, or axes more than 10 % apart. Phone and tablet pixels are square, so the axes' mean
+ * stands for both and the panel's rotation drops out.
+ */
+internal fun pictureSizeMm(
+    xdpi: Float,
+    ydpi: Float,
+    densityDpi: Int,
+    view: Pair<Int, Int>,
+    mode: Pair<Int, Int>,
+    fit: VideoFit,
+    tvOrHeadset: Boolean,
+): Pair<Int, Int>? {
+    if (tvOrHeadset || xdpi !in 40f..1000f || ydpi !in 40f..1000f) return null
+    if (xdpi == ydpi && (xdpi == densityDpi.toFloat() || xdpi in STAND_IN_DPI)) return null
+    if (maxOf(xdpi, ydpi) > 1.1f * minOf(xdpi, ydpi)) return null
+    val place = VideoFit.place(fit, view.first, view.second, mode.first, mode.second)
+    if (place.isEmpty) return null
+    val ppi = (xdpi + ydpi) / 2.0
+    // The hello carries each side as a u16.
+    fun side(px: Int, scale: Double) = (px * scale * 25.4 / ppi).roundToInt().coerceIn(1, 65_535)
+    return side(mode.first, place.scaleX) to side(mode.second, place.scaleY)
+}
+
+/**
+ * [pictureSizeMm] for the session about to dial: the picture's display, and the window it shows in.
+ * That is the activity's window while it shares the screen, else the whole display, held
+ * landscape on a phone. Null for a picture spanning two panels, or a shared window below API 30.
+ */
+fun pictureSizeMm(context: Context, mode: Pair<Int, Int>, fit: String, secondScreen: Boolean): Pair<Int, Int>? {
+    if (secondScreen && pictureSpanned(context)) return null
+    val display = probeDisplay(context, secondScreen) ?: return null
+    val m = DisplayMetrics().also { @Suppress("DEPRECATION") display.getRealMetrics(it) }
+    val own = display.displayId == ContextCompat.getDisplayOrDefault(context).displayId
+    val window = (context as? Activity)?.takeIf { own && it.isInMultiWindowMode }
+    val (w, h) = m.widthPixels to m.heightPixels
+    val view = when {
+        window == null && own && context.resources.configuration.smallestScreenWidthDp < PHONE_SW_DP ->
+            maxOf(w, h) to minOf(w, h)
+        window == null -> w to h
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+            window.windowManager.currentWindowMetrics.bounds.let { it.width() to it.height() }
+        else -> return null
+    }
+    val pm = context.packageManager
+    val tvOrHeadset = isTvDevice(context) || pm.hasSystemFeature(PackageManager.FEATURE_VR_HEADTRACKING) ||
+        pm.hasSystemFeature("android.software.xr.api.spatial")
+    val mm = pictureSizeMm(m.xdpi, m.ydpi, m.densityDpi, view, mode, VideoFit.fromName(fit), tvOrHeadset)
+    val line = "picture mm xdpi=${m.xdpi} ydpi=${m.ydpi} density=${m.densityDpi} view=$view mode=$mode " +
+        "tvOrHeadset=$tvOrHeadset → ${mm ?: "none"}"
+    Log.i("punktfunk", line)
+    runCatching { NativeBridge.nativeLogDisplay(line) }
+    return mm
+}
+
 /**
  * Resolve [Settings] (with its `0`=native and [SAFE_AREA_MODE] placeholders) to the concrete mode to
  * request. The safe-area sentinel is checked first because it resolves BOTH axes together — it is one
  * mode, not an independent width and height, and mixing half of it with a native height would ask
- * for a size neither sentinel means. [spanned] is the pair's kept layout unless the stream knows
- * a live one; with [secondScreen] off the pair does not exist and this screen's mode stands.
+ * for a size neither sentinel means. Either sentinel's size stays within the video decoder
+ * ([decodable]). [spanned] is the pair's kept layout unless the stream knows a live one; with
+ * [secondScreen] off the pair does not exist and this screen's mode stands.
  */
 fun Settings.effectiveMode(context: Context, spanned: Boolean = pictureSpanned(context)): Triple<Int, Int, Int> {
-    val base = if (width == SAFE_AREA_MODE && height == SAFE_AREA_MODE) {
-        safeDisplayMode(context, spanned, secondScreen)
-    } else {
-        nativeDisplayMode(context, spanned, secondScreen)
-    }
+    val base = decodable(
+        if (width == SAFE_AREA_MODE && height == SAFE_AREA_MODE) {
+            safeDisplayMode(context, spanned, secondScreen)
+        } else {
+            nativeDisplayMode(context, spanned, secondScreen)
+        },
+    )
     val w = if (width > 0) width else base.first
     val h = if (height > 0) height else base.second
     val hz = if (hz > 0) hz else base.third
     return Triple(w, h, hz)
+}
+
+/**
+ * [mode], shrunk if needed to the largest size of its shape this device's hardware decoders take
+ * ([VideoDecoders.decodableSize]); never larger, rate kept.
+ */
+fun Settings.decodable(mode: Triple<Int, Int, Int>): Triple<Int, Int, Int> {
+    val (w, h) = VideoDecoders.decodableSize(preferredCodec(), mode.first, mode.second)
+    return Triple(w, h, mode.third)
 }
 
 /**
@@ -832,7 +911,7 @@ object Resolutions {
         Aspect("21:9", 21.0 / 9, listOf(2560 to 1080, 3440 to 1440, 3840 to 1600, 5120 to 2160)),
         Aspect("32:9", 32.0 / 9, listOf(3840 to 1080, 5120 to 1440, 7680 to 2160)),
         Aspect("3:2", 3.0 / 2, listOf(2160 to 1440, 2256 to 1504, 2880 to 1920, 3000 to 2000)),
-        Aspect("4:3", 4.0 / 3, listOf(1024 to 768, 1600 to 1200, 2048 to 1536)),
+        Aspect("4:3", 4.0 / 3, listOf(640 to 480, 800 to 600, 1024 to 768, 1600 to 1200, 2048 to 1536)),
     )
 
     /** Shape tolerance for [aspectOf]: "21:9" panels are really 2.37–2.40, so 4 % keeps them in

@@ -31,7 +31,9 @@ fn seat_target(rest: &str, query: Option<&str>) -> String {
 
 /// `ANY /api/v1/profiles/{id}/proxy/{*rest}`: the console reaching a seat profile's own host for
 /// what is per seat (library, game sources, plugins). Admin lane only: neither the plugin nor
-/// the device allowlist names it. Undocumented in the spec, because it forwards any method.
+/// the device allowlist names it. Undocumented in the spec, because it forwards any method. Each
+/// call waits for one of the operator's turns on that host; one that gets none is a seat that
+/// didn't answer.
 pub(crate) async fn proxy_profile_seat(
     State(st): State<Arc<MgmtState>>,
     Path((id, rest)): Path<(String, String)>,
@@ -44,7 +46,7 @@ pub(crate) async fn proxy_profile_seat(
         return api_error_coded(
             StatusCode::FORBIDDEN,
             "seat_part_is_box",
-            "That part of a seat is the box's. Change it on this page, not through a seat.",
+            "That belongs to the whole host, not to one seat. Change it for the host instead.",
         );
     }
     let seats = seats_now(&st).await;
@@ -56,7 +58,7 @@ pub(crate) async fn proxy_profile_seat(
         return api_error_coded(
             StatusCode::NOT_FOUND,
             "seat_gone",
-            "This profile's seat is gone.",
+            "This profile's seat no longer exists.",
         );
     };
     // The owner's session starts on demand: the console asked for its library, and nobody has
@@ -83,16 +85,21 @@ pub(crate) async fn proxy_profile_seat(
         stream: super::owner::tail(&rest),
         start: false,
     };
-    let forwarded = blocking("seat", move || crate::seats::forward(&row, call));
+    let host = if row.kind.is_owner() {
+        super::owner::Target::Owner
+    } else {
+        super::owner::Target::Seat(seat)
+    };
+    let Some(turn) = crate::seats::turn(host, crate::seats::Caller::Admin).await else {
+        return seat_no_answer();
+    };
+    let limit = crate::ctl::client::RAW_BODY_LIMIT;
+    let forwarded = blocking("seat", move || {
+        crate::seats::forward_in(&row, call, &turn, limit)
+    });
     let answer = match forwarded.await {
         Ok(Some(answer)) => answer,
-        Ok(None) => {
-            return api_error_coded(
-                StatusCode::BAD_GATEWAY,
-                "seat_no_answer_start",
-                "The seat didn't answer. Start it, then try again.",
-            )
-        }
+        Ok(None) => return seat_no_answer(),
         Err(resp) => return resp,
     };
     match answer {
@@ -113,6 +120,15 @@ pub(crate) async fn proxy_profile_seat(
         }
         other => other.into_response(),
     }
+}
+
+/// The 502 for a seat host that didn't answer the proxy.
+fn seat_no_answer() -> Response {
+    api_error_coded(
+        StatusCode::BAD_GATEWAY,
+        "seat_no_answer_start",
+        "The seat didn't answer. Start it, then try again.",
+    )
 }
 
 /// A seat host's answer, relayed on the console's origin. Only JSON and images keep their

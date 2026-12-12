@@ -510,9 +510,22 @@ pub(super) struct Negotiated {
     pub(super) launch_dropped: bool,
 }
 
-/// How long the host holds the connection after a `Redirect` for the client to read it and
-/// leave. A close first could outrun the frame.
+/// How long the host holds the connection after a `Redirect` or a `Rollover` for the client to
+/// read it and leave. A close first could outrun the frame.
 const REDIRECT_LINGER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// One frame in place of a `ServerHello`, then the client's close. The caller closes after.
+async fn answer_and_linger<M: punktfunk_core::quic::v2::msg::V2Message>(
+    conn: &super::link::SessionLink,
+    send: &mut super::link::CtlSend,
+    answer: &M,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    punktfunk_core::quic::v2::io::send(send, answer).await?;
+    send.flush().await?;
+    let _ = tokio::time::timeout(REDIRECT_LINGER, conn.closed()).await;
+    Ok(())
+}
 
 /// Send the client to another host of this box instead of a `ServerHello`: the frame, then the
 /// client's close, then ours. Placement by profile is the caller.
@@ -521,12 +534,23 @@ pub(crate) async fn redirect(
     send: &mut super::link::CtlSend,
     to: &punktfunk_core::quic::v2::msg::Redirect,
 ) -> Result<()> {
-    use tokio::io::AsyncWriteExt;
-    punktfunk_core::quic::v2::io::send(send, to).await?;
-    send.flush().await?;
-    let _ = tokio::time::timeout(REDIRECT_LINGER, conn.closed()).await;
+    answer_and_linger(conn, send, to).await?;
     conn.close(punktfunk_core::quic::QUIT_CLOSE_CODE, b"redirected");
     Ok(())
+}
+
+/// Tell the client to dial again with its ML-DSA-87 certificate, pinned to `host_pq`: the
+/// `Rollover` frame, then the client's close. A client that does not know the frame stays, and
+/// the caller's close answers it.
+pub(crate) async fn rollover(
+    conn: &super::link::SessionLink,
+    send: &mut super::link::CtlSend,
+    host_pq: &[u8; 32],
+) {
+    let answer = punktfunk_core::quic::v2::msg::Rollover { pin: *host_pq };
+    if let Err(e) = answer_and_linger(conn, send, &answer).await {
+        tracing::debug!(error = %format!("{e:#}"), "rollover answer not sent");
+    }
 }
 
 /// What the handshake starts from: the admitted connection, its first `ClientHello`, and what
@@ -551,6 +575,8 @@ pub(super) struct Negotiation<'a> {
     pub(super) expires_in_secs: u32,
     pub(super) resolved: crate::profiles::Resolved,
     pub(super) knobs: SessionKnobs,
+    /// The `ServerHello`'s answer to the device's offered pin.
+    pub(super) rollover: Option<[u8; 32]>,
 }
 
 /// Everything the handshake settled, built once by [`negotiate`] and handed on as an `Arc`: the
@@ -604,6 +630,9 @@ pub(in crate::native) struct SessionTerms {
     pub(in crate::native) topology: Option<crate::vdisplay::policy::Topology>,
     /// The role the Welcome states ([`role_echo`]).
     role: Option<RoleEcho>,
+    /// The size the picture has on the client's glass, in millimetres. A cap or a game
+    /// override fills the same glass, so it holds at every mode. `None` is unknown.
+    pub(in crate::native) display_mm: Option<(u16, u16)>,
 }
 
 impl SessionTerms {
@@ -760,6 +789,7 @@ pub(super) async fn negotiate(
     // AC-3 codes 7.1 as 5.1: Welcome, capture and encoder all take the plane's count.
     let (audio_plane, audio_channels) =
         negotiate_audio_plane(&n, &hello, audio_channels, bitrate_kbps).await?;
+    let display_mm = n.first.display_mm;
     let mut terms = SessionTerms {
         hello,
         codec_bit,
@@ -788,6 +818,7 @@ pub(super) async fn negotiate(
         wanted,
         topology,
         role,
+        display_mm,
     };
     let welcome = welcome(&n, &terms);
     terms.cursor_forward = welcome.host_caps & punktfunk_core::quic::HOST_CAP_CURSOR != 0;
@@ -1099,6 +1130,17 @@ fn welcome(n: &Negotiation<'_>, t: &SessionTerms) -> Welcome {
     }
 }
 
+/// Whether a session on gamescope can move to a desktop mid-stream. A seat's own host follows
+/// its seat's switches. The box's host moves to the live session on a Gaming/Desktop switch or a
+/// capture loss, unless `PUNKTFUNK_COMPOSITOR` pins the backend.
+fn can_leave_gamescope() -> bool {
+    #[cfg(target_os = "linux")]
+    if crate::native::plays_seat_mode() {
+        return true;
+    }
+    pf_host_config::config().compositor.is_none()
+}
+
 /// The `ServerHello` around `welcome`. Settles the session's media suite, which keys the media,
 /// offers the native features this session can run, states its screen and role, and tells a
 /// joiner its screen is shared.
@@ -1127,11 +1169,12 @@ fn server_hello(n: &Negotiation<'_>, t: &SessionTerms, welcome: Welcome) -> Serv
             crate::inject::touchpad_supported() && uinput_reaches(t.compositor),
             crate::inject::touchpad_taps(),
         ));
-    // Further screens only where this session builds displays of its own on a compositor with
-    // more than one output: not gamescope.
+    // Further screens only where this session builds displays of its own. gamescope has one
+    // output: there the screen set holds them back until the session moves to a desktop, so a
+    // session that can never leave gamescope is not offered them.
     if matches!(n.source, Punktfunk1Source::Virtual)
         && t.compositor
-            .is_some_and(|c| c != crate::vdisplay::Compositor::Gamescope)
+            .is_some_and(|c| c != crate::vdisplay::Compositor::Gamescope || can_leave_gamescope())
         && t.tenure.offers_screens()
     {
         offered = offered.with(punktfunk_core::quic::v2::registry::FEATURE_SCREENS);
@@ -1148,6 +1191,7 @@ fn server_hello(n: &Negotiation<'_>, t: &SessionTerms, welcome: Welcome) -> Serv
         clock_origin_ns: session.clock.origin_ns(),
         suite,
         features: n.first.features.intersect(offered),
+        rollover: n.rollover,
         profile: Some(n.resolved.id.clone()),
         screen: if t.tenure.join_live() {
             Some(ScreenEcho::Shared)
@@ -1472,9 +1516,20 @@ async fn admit_mode(
     Ok((joined, reservation))
 }
 
-/// `Welcome::host_caps`: what this host does for this session. `0x80` is the last bit; the next
-/// capability goes in [`welcome_host_caps2`].
+/// `Welcome::host_caps`: what this host does for this session, with the pen offer logged.
+/// `0x80` is the last bit; the next capability goes in [`welcome_host_caps2`].
 fn welcome_host_caps(n: &Negotiation<'_>, t: &SessionTerms) -> u8 {
+    // `injector` is the `PUNKTFUNK_PEN` row and the platform's `pen_supported` check; a failed
+    // Windows probe logs its own error.
+    let injector = crate::inject::pen_supported();
+    let reaches = uinput_reaches(t.compositor);
+    tracing::info!(
+        offered = injector && reaches,
+        row = pf_host_config::row_bool("PUNKTFUNK_PEN"),
+        injector,
+        compositor_reads = reaches,
+        "welcome pen offer"
+    );
     // Sequence-gated gamepad snapshots; capable clients send those, not per-transition events.
     punktfunk_core::quic::HOST_CAP_GAMEPAD_STATE
         // Clipboard only when operator policy and a platform backend both exist, and never to a
@@ -1506,9 +1561,9 @@ fn welcome_host_caps(n: &Negotiation<'_>, t: &SessionTerms) -> u8 {
         } else {
             0
         }
-        // Pen batches → per-session uinput tablet. Without the bit, clients fold pen into
+        // Pen batches go to the session's tablet. Without the bit, clients fold pen into
         // touch/pointer and `NativeClient::send_pen` refuses.
-        | if crate::inject::pen_supported() && uinput_reaches(t.compositor) {
+        | if injector && reaches {
             punktfunk_core::quic::HOST_CAP_PEN
         } else {
             0
@@ -2405,6 +2460,7 @@ pub(crate) mod tests {
             wanted: None,
             topology: None,
             role: None,
+            display_mm: None,
         }
     }
 

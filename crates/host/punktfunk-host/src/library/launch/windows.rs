@@ -18,6 +18,8 @@ pub(super) const LAUNCHER_UI_STORES: &[&str] = &[
     "ubisoft",
     "rockstar",
     "itch",
+    "heroic",
+    "heroic-console",
 ];
 
 /// The Xbox app's package identity and app id (its `AppxManifest.xml`). The publisher hash
@@ -177,6 +179,11 @@ fn windows_launch_for(spec: &LaunchSpec) -> Option<WinRecipe> {
         // explorer.exe + Epic URI: one argv, no shell. Same pattern as the Steam fallback.
         "epic" => epic_launch_uri(&spec.value)
             .map(|uri| WinRecipe::handoff(format!("explorer.exe \"{uri}\""))),
+        // `gui=false` keeps Heroic's window shut, as on macOS.
+        "heroic" => heroic_launch_uri(&spec.value).map(|uri| {
+            let exe = store_client_exe("heroic");
+            WinRecipe::handoff(heroic_cmdline(exe.as_deref(), &format!("{uri}&gui=false")))
+        }),
         // Direct exe spawn (not a Galaxy hand-off). `gog_spawn` re-confines the plugin triple.
         "gog" => gog_spawn(&spec.value).map(|(cmdline, workdir)| WinRecipe::game(cmdline, workdir)),
         // Direct exe spawn, only of a path a signed-in user's Game Bar list names.
@@ -268,6 +275,11 @@ fn windows_launch_for(spec: &LaunchSpec) -> Option<WinRecipe> {
             }),
             "hydra-big-picture" => hydra_exe()
                 .map(|exe| WinRecipe::handoff(format!("\"{}\" --big-picture", exe.display()))),
+            // `--console` routes Heroic's UI, `--fullscreen` fills the screen; a running Heroic
+            // ignores both.
+            "heroic-console" => store_client_exe("heroic").map(|exe| {
+                WinRecipe::handoff(format!("\"{}\" --console --fullscreen", exe.display()))
+            }),
             other => store_client_exe(other).map(WinRecipe::handoff_exe),
         },
         // Operator command. `cmd.exe /c` blocks until it returns, so the pid is that command's life.
@@ -309,6 +321,16 @@ fn seat_steam_cmdline(exe: &std::path::Path, seat_id: &str, uri: &str) -> String
     )
 }
 
+/// Heroic's link as `Heroic.exe`'s argv, which a cold or a running Heroic both read, so no
+/// handler need be registered. Without an exe, explorer.exe resolves the `heroic://` handler
+/// Heroic registers for its user on its first run.
+fn heroic_cmdline(exe: Option<&Path>, uri: &str) -> String {
+    match exe {
+        Some(exe) => format!("\"{}\" \"{uri}\"", exe.display()),
+        None => format!("explorer.exe \"{uri}\""),
+    }
+}
+
 /// Default `steam.exe` only. Non-default installs use the explorer.exe protocol
 /// fallback. Probes Program Files, `ProgramFiles(x86)` first.
 fn steam_exe() -> Option<std::path::PathBuf> {
@@ -337,9 +359,16 @@ fn handler_exe(scheme: &str) -> Option<std::path::PathBuf> {
         .filter(|p| on_local_disk(p) && p.is_file())
 }
 
-/// The Epic launcher registers `com.epicgames.launcher://` machine-wide.
+/// The Epic launcher's exe. The classic one registers `com.epicgames.launcher://` machine-wide;
+/// the new one installs and registers it for its user.
 fn epic_launcher_exe() -> Option<std::path::PathBuf> {
-    handler_exe("com.epicgames.launcher")
+    handler_exe("com.epicgames.launcher").or_else(|| {
+        player_handler_exe(
+            "com.epicgames.launcher",
+            r"AppData\Local\Epic Games\Launcher",
+            "EpicGamesLauncher.exe",
+        )
+    })
 }
 
 /// GOG Galaxy's exe from its HKLM install paths, on a local disk. Its `goggalaxy://` handler is
@@ -382,7 +411,8 @@ fn battlenet_exe() -> Option<std::path::PathBuf> {
 
 /// The client a store's launcher tile opens, by `launcher_ui` value. Each forwards to a
 /// running instance, so it is a hand-off. The Amazon and itch apps install per user, and only
-/// the player's own copy counts: the launch runs as them.
+/// the player's own copy counts: the launch runs as them. Heroic installs machine-wide, or per
+/// user from an older installer; both Heroic tiles open the same exe.
 fn store_client_exe(value: &str) -> Option<std::path::PathBuf> {
     let file = |p: std::path::PathBuf| p.is_file().then_some(p);
     let program_files = |rel: &str| {
@@ -408,6 +438,9 @@ fn store_client_exe(value: &str) -> Option<std::path::PathBuf> {
             uninstall_location("Rockstar Games Launcher").and_then(|d| file(d.join("Launcher.exe")))
         }
         "itch" => per_user(r"itch\itch.exe"),
+        "heroic" | "heroic-console" => {
+            program_files(r"Heroic\Heroic.exe").or_else(|| per_user(r"Programs\heroic\Heroic.exe"))
+        }
         _ => None,
     }
 }
@@ -600,19 +633,20 @@ fn playnite_install_dirs(whose: Whose) -> Vec<std::path::PathBuf> {
     dirs
 }
 
-/// Hydra's exe for the session's player. Hydra registers `hydralauncher://` for its user on
-/// every start, wherever it is installed; the per-user installer default is the fallback.
-fn hydra_exe() -> Option<std::path::PathBuf> {
+/// `exe` in the folder of the session player's `scheme` handler: the machine's registration, the
+/// player's own, then `default` under their profile. A per-user launcher registers its link in
+/// its user's hive, which the host's own HKCR does not show.
+fn player_handler_exe(scheme: &str, default: &str, exe: &str) -> Option<std::path::PathBuf> {
     use winreg::enums::{HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ};
     use winreg::RegKey;
 
-    const URI_COMMAND: &str = r"hydralauncher\shell\open\command";
-    const CLASSES_URI_COMMAND: &str = r"Software\Classes\hydralauncher\shell\open\command";
+    let uri_command = format!(r"{scheme}\shell\open\command");
+    let classes_uri_command = format!(r"Software\Classes\{uri_command}");
 
     let mut dirs = Vec::new();
     uri_handler_dir(
         &RegKey::predef(HKEY_LOCAL_MACHINE),
-        CLASSES_URI_COMMAND,
+        &classes_uri_command,
         &mut dirs,
     );
     let users = RegKey::predef(HKEY_USERS);
@@ -620,22 +654,29 @@ fn hydra_exe() -> Option<std::path::PathBuf> {
     for sid in hives {
         if let Ok(hive) = users.open_subkey_with_flags(&sid, KEY_READ) {
             let path = if sid.ends_with("_Classes") {
-                URI_COMMAND
+                &uri_command
             } else {
-                CLASSES_URI_COMMAND
+                &classes_uri_command
             };
             uri_handler_dir(&hive, path, &mut dirs);
         }
     }
     for profile in profiles {
-        push_unique(
-            &mut dirs,
-            profile.join(r"AppData\Local\Programs\hydralauncher"),
-        );
+        push_unique(&mut dirs, profile.join(default));
     }
     dirs.into_iter()
-        .map(|dir| dir.join("Hydra.exe"))
+        .map(|dir| dir.join(exe))
         .find(|p| p.is_file())
+}
+
+/// Hydra's exe for the session's player. Hydra registers `hydralauncher://` for its user on
+/// every start, wherever it is installed.
+fn hydra_exe() -> Option<std::path::PathBuf> {
+    player_handler_exe(
+        "hydralauncher",
+        r"AppData\Local\Programs\hydralauncher",
+        "Hydra.exe",
+    )
 }
 
 /// `InstallLocation` from Playnite-looking uninstall entries under `root\path`, on a local disk.
@@ -909,11 +950,22 @@ mod tests {
             "ubisoft",
             "rockstar",
             "itch",
+            "heroic",
+            "heroic-console",
         ] {
             assert!(known_launcher_ui(v), "{v}");
         }
         // A store client the box lacks drops its tile, never the library.
-        for v in ["amazon", "battlenet", "ea", "ubisoft", "rockstar", "itch"] {
+        for v in [
+            "amazon",
+            "battlenet",
+            "ea",
+            "ubisoft",
+            "rockstar",
+            "itch",
+            "heroic",
+            "heroic-console",
+        ] {
             assert_eq!(
                 resolvable_launcher_ui(v),
                 store_client_exe(v).is_some(),
@@ -929,7 +981,6 @@ mod tests {
             resolvable_launcher_ui("hydra-big-picture"),
             hydra_exe().is_some()
         );
-        assert!(!known_launcher_ui("heroic"));
         assert!(!known_launcher_ui("lutris"));
     }
 
@@ -958,6 +1009,20 @@ mod tests {
         if let Some(r) = ui("hydra-big-picture") {
             assert!(
                 r.cmdline.ends_with("Hydra.exe\" --big-picture"),
+                "{}",
+                r.cmdline
+            );
+            assert!(!r.owns_game);
+        }
+        // Both Heroic tiles share one exe probe; only the console tile carries the flags.
+        assert_eq!(ui("heroic").is_some(), ui("heroic-console").is_some());
+        if let Some(r) = ui("heroic") {
+            assert!(r.cmdline.ends_with("Heroic.exe\""), "{}", r.cmdline);
+            assert!(!r.owns_game);
+        }
+        if let Some(r) = ui("heroic-console") {
+            assert!(
+                r.cmdline.ends_with("Heroic.exe\" --console --fullscreen"),
                 "{}",
                 r.cmdline
             );
@@ -1002,7 +1067,6 @@ mod tests {
             })
         };
         assert!(ui("lutris").is_none());
-        assert!(ui("heroic").is_none());
         assert!(ui("").is_none());
 
         let Some(exe) = playnite_fullscreen_exe() else {
@@ -1239,5 +1303,43 @@ mod tests {
             args: None,
         })
         .is_none());
+    }
+
+    /// A Heroic title hands Heroic's link to Heroic.exe, else to the player's shell, as one quoted
+    /// argv element; the lease finds the game by the entry's install dir. A value the link can't
+    /// carry runs nothing.
+    #[test]
+    fn heroic_titles_hand_their_link_to_heroic() {
+        let heroic = |v: &str| {
+            windows_launch_for(&LaunchSpec {
+                kind: "heroic".into(),
+                value: v.into(),
+                ..Default::default()
+            })
+        };
+        let link = "heroic://launch?appName=1207658924&runner=gog&gui=false";
+        let r = heroic("gog:1207658924").expect("heroic recipe");
+        assert_eq!(
+            r.cmdline,
+            heroic_cmdline(store_client_exe("heroic").as_deref(), link)
+        );
+        assert_eq!(
+            heroic_cmdline(Some(Path::new(r"C:\Program Files\Heroic\Heroic.exe")), link),
+            format!(r#""C:\Program Files\Heroic\Heroic.exe" "{link}""#)
+        );
+        assert_eq!(
+            heroic_cmdline(None, link),
+            format!(r#"explorer.exe "{link}""#)
+        );
+        assert!(r.workdir.is_none());
+        assert!(!r.owns_game, "a protocol hand-off is not the game");
+        for bad in [
+            "sideload:x",
+            "legendary:bad name",
+            "legendary:Q\" & calc",
+            "nile:",
+        ] {
+            assert!(heroic(bad).is_none(), "{bad}");
+        }
     }
 }

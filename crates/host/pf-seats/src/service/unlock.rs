@@ -1,12 +1,15 @@
-//! The commands of a seat on a person's own Linux account: the supervisor, never the door,
-//! decides which device opens the person's desktop. The multi-seat contract page lists the
-//! commands ("Who opens a person's seat"); the rules are in [`crate::unlock`].
+//! The commands for a seat on a person's own Linux account. The supervisor decides which device
+//! opens the person's desktop; the door never does. The multi-seat contract page lists the
+//! commands under "Who opens a person's seat". The rules are in [`crate::unlock`].
 //!
-//! A password goes through the attempt limits and the PAM child outside `ops`, then everything it
-//! rested on is read again under `ops`, where a stopped session is started through the same path
-//! as a `start` and the device is let on once it runs. A key proof costs its device's allowance
-//! alone and never reaches PAM. Every unlock writes one `punktfunk::audit` line; nothing in it,
-//! or in any other line, carries the secret.
+//! A password unlock runs in two parts. First, outside `ops`, the password passes the attempt
+//! limits and the PAM child checks it. Then, under `ops`, every fact the first part relied on is
+//! read again, a stopped session is started the same way `start` starts it, and the device is
+//! let on once the session runs.
+//!
+//! A key proof counts only against its own device's allowance and never reaches PAM. Every
+//! unlock writes one `punktfunk::audit` log line. No log line, that one included, carries a
+//! secret.
 
 use super::{not_found, SeatService};
 use crate::attempts::Target;
@@ -50,13 +53,12 @@ fn checked_fingerprint(fingerprint: &str) -> Result<[u8; 32], ApiError> {
 
 /// The code an answer leads with: a backend refusal's own, else the error's.
 fn code_of(error: &ApiError) -> String {
-    match (error.code, error.message.split_once(": ")) {
-        (ErrorCode::Backend, Some((code, _))) => code.to_owned(),
-        (code, _) => serde_json::to_value(code)
+    error.refusal_code().map(str::to_owned).unwrap_or_else(|| {
+        serde_json::to_value(error.code)
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_default(),
-    }
+            .unwrap_or_default()
+    })
 }
 
 impl<B: PlatformBackend> SeatService<B> {
@@ -390,4 +392,20 @@ fn full() -> ApiError {
         "This profile has too many signed-in devices. Sign one out in the console, then try again.",
     )
     .said("devices_full")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An audit line names a backend refusal by its own code, whether the answer carries it as
+    /// a field or only in its message, and any other error by the error's code.
+    #[test]
+    fn an_audit_line_names_a_backend_refusal_by_its_own_code() {
+        let current = ApiError::from(BackendError::new("credential_wrong", "No."));
+        assert_eq!(code_of(&current), "credential_wrong");
+        let older = ApiError::new(ErrorCode::Backend, "credential_wrong: No.");
+        assert_eq!(code_of(&older), "credential_wrong");
+        assert_eq!(code_of(&invalid("bad")), "invalid_request");
+    }
 }

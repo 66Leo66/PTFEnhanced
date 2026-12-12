@@ -1,5 +1,7 @@
 import { ChevronDown, ChevronRight } from "lucide-react";
+import { motion } from "motion/react";
 import { type FC, useEffect, useState } from "react";
+import { ROW } from "@/components/stagger";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { InputNumber } from "@/components/ui/input-number";
@@ -34,11 +36,11 @@ export const GRANT_ALL = 0x1ff;
 
 /** `GRANT_ALL` before the Power bit existed (hosts ≤ 0.32.x). */
 const GRANT_ALL_PRE_POWER = 0x3f;
-/** `GRANT_ALL` before the Manage games bit existed. */
+/** `GRANT_ALL` before the Manage host bit existed. */
 const GRANT_ALL_PRE_MANAGE = 0x7f;
 
 /**
- * The stored-mask read rule: exactly the Full of before Power or before Manage games reads as
+ * The stored-mask read rule: exactly the Full of before Power or before Manage host reads as
  * today's `GRANT_ALL`. `0xff` is not lifted: the host's API speaks the current vocabulary, where
  * it means everything except Choose its screen.
  */
@@ -260,8 +262,8 @@ const GRANT_TOGGLES: {
 	},
 	{
 		bit: GRANT_MANAGE_GAMES,
-		label: () => m.access_grant_manage_games(),
-		caption: () => m.access_grant_manage_games_caption(),
+		label: () => m.access_grant_manage_host(),
+		caption: () => m.access_grant_manage_host_caption(),
 	},
 	{
 		bit: GRANT_DISPLAY,
@@ -324,7 +326,7 @@ export const AccessPicker: FC<{
 
 				<button
 					type="button"
-					className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+					className="flex items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
 					aria-expanded={advanced}
 					onClick={() => setAdvanced((v) => !v)}
 				>
@@ -336,7 +338,10 @@ export const AccessPicker: FC<{
 					{m.access_advanced()}
 				</button>
 				{advanced && (
-					<div className="grid grid-cols-2 gap-x-4 gap-y-2 rounded-md border p-3">
+					<motion.div
+						variants={ROW}
+						className="grid grid-cols-2 gap-x-4 gap-y-2 rounded-md border p-3"
+					>
 						{GRANT_TOGGLES.map(({ bit, label, caption }) => (
 							<Label
 								key={bit}
@@ -366,7 +371,7 @@ export const AccessPicker: FC<{
 								)}
 							</Label>
 						))}
-					</div>
+					</motion.div>
 				)}
 			</div>
 
@@ -400,7 +405,7 @@ export const AccessPicker: FC<{
 					</SelectContent>
 				</Select>
 				{value.expiry === "custom" && (
-					<div className="space-y-2">
+					<motion.div variants={ROW} className="space-y-2">
 						<Label htmlFor={`${idPrefix}-hours`}>
 							{m.access_expires_custom_hours()}
 						</Label>
@@ -411,7 +416,7 @@ export const AccessPicker: FC<{
 							value={value.customHours}
 							onChange={(customHours) => onChange({ ...value, customHours })}
 						/>
-					</div>
+					</motion.div>
 				)}
 			</div>
 		</div>

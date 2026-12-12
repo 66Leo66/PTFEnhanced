@@ -868,15 +868,31 @@ impl StreamState {
     /// Follow the latest session switch, the watcher's or the seat's: rebuild the backend in
     /// place, with the session's display request, the switch's launch and the cursor plan of the
     /// compositor it switches to, and keep streaming. A launched game the old session takes
-    /// down with it does not end the stream.
+    /// down with it does not end the stream. A session on its own gamescope spawn is not the
+    /// box's, and stays where it is when the box switches.
     pub(super) fn on_session_switch(&mut self) {
         let Some(sw) = self.ends.session_rx.try_iter().last() else {
             return;
         };
+        #[cfg(target_os = "linux")]
+        if sw.env.is_some()
+            && crate::vdisplay::launch_is_nested(
+                self.display.compositor,
+                self.display.vd_params.route.as_ref(),
+            )
+        {
+            tracing::debug!(
+                to = ?sw.kind,
+                "session switch: the box switched under a session on its own gamescope — staying"
+            );
+            return;
+        }
         // The box's sessions end on a switch, and so does a seat's Game Mode; a seat's desktop
-        // runs on under its Game Mode.
-        let leaves_its_apps =
-            sw.env.is_some() || self.display.compositor == crate::vdisplay::Compositor::Gamescope;
+        // runs on under its Game Mode. A switch to the compositor the stream is on moves
+        // nothing: the capture-loss rebuild followed it first.
+        let leaves_its_apps = sw.compositor != self.display.compositor
+            && (sw.env.is_some()
+                || self.display.compositor == crate::vdisplay::Compositor::Gamescope);
         if let Some(g) = self.game_life.as_ref().filter(|_| leaves_its_apps) {
             g.shared().end_with_session();
         }
@@ -902,11 +918,16 @@ impl StreamState {
     /// The client's latest accepted mode and view: in place on Windows IDD-push, else a full
     /// rebuild; a new view alone reopens the encoder; the mode and view the session already runs
     /// rebuild nothing. A failed rebuild stays on what runs and tells the client so. PyroWave
-    /// re-resolves its pin for the new picture.
+    /// re-resolves its pin for the new picture. The size the ask's picture has on the glass
+    /// goes to the display first, so the rebuild scales the desktop for it.
     pub(super) fn on_mode_switch(&mut self) {
         let Some(asked) = self.ends.reconfig.try_iter().last() else {
             return;
         };
+        if let Some(mm) = self.ends.display_mm.try_iter().last() {
+            self.display.vd_params.display_mm = mm;
+            self.display.vd.set_display_mm(mm);
+        }
         let new_mode = asked.mode();
         if let Ok(Rebuilt::Kept(e)) | Err(e) = self.rebuild(RebuildAsk::Mode(asked)) {
             tracing::warn!(error = %format!("{e:#}"), ?new_mode,
@@ -2278,6 +2299,7 @@ pub(crate) mod tests {
             mode,
             exclude_codecs: 0,
             view,
+            ..Default::default()
         };
         let (live, small) = (mode((1920, 1080), 60), mode((1280, 720), 60));
         let framed_720 = Some((VideoFit::Fit, (1280, 720)));
@@ -2456,6 +2478,31 @@ pub(crate) mod tests {
                 "{name} ({verdict:?}): {joins_at:?} / {ran:?}"
             );
         }
+    }
+
+    /// A mode ask whose picture changed size on the glass makes that the display's size, the
+    /// newest one winning, and glass of no known size clears it. Any other ask leaves the size
+    /// the session holds.
+    #[test]
+    fn a_mode_switch_takes_the_size_its_picture_has_on_the_glass() {
+        let mut f = super::super::swap::tests::fake();
+        let held = f.st.display.vd_params.display_mm;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mm_tx, mm_rx) = std::sync::mpsc::channel();
+        (f.st.ends.reconfig, f.st.ends.display_mm) = (rx, mm_rx);
+        tx.send(ask(wide(), None)).expect("the loop's end is open");
+        f.st.on_mode_switch();
+        assert_eq!(f.st.display.vd_params.display_mm, held);
+        for mm in [(286, 179), (143, 90)] {
+            mm_tx.send(Some(mm)).expect("the loop's end is open");
+        }
+        tx.send(ask(wide(), None)).expect("the loop's end is open");
+        f.st.on_mode_switch();
+        assert_eq!(f.st.display.vd_params.display_mm, Some((143, 90)));
+        mm_tx.send(None).expect("the loop's end is open");
+        tx.send(ask(wide(), None)).expect("the loop's end is open");
+        f.st.on_mode_switch();
+        assert_eq!(f.st.display.vd_params.display_mm, None);
     }
 
     /// U12: a mode switch runs no format rule at the new size: the depth and chroma stay under
@@ -2711,6 +2758,7 @@ pub(crate) mod tests {
             mode: vector_mode(&row["ask"]["mode"]),
             exclude_codecs: 0,
             view: vector_size(&row["ask"]["view"]),
+            ..Default::default()
         };
         let hold = ask(
             vector_mode(&row["hold"]["mode"]),

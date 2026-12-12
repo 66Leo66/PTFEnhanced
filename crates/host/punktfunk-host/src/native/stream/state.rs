@@ -54,8 +54,12 @@ pub(super) struct AuClock {
     pub(super) wire_frame_open: bool,
     pub(super) inflight: Inflight,
     pub(super) watchdog: crate::encode_recovery::EncoderWatchdog,
-    /// The last IDR the loop forced or opened on. The keyframe cooldown counts from it.
+    /// The last IDR the loop forced or opened on, or the last keyframe the encoder put out.
+    /// The keyframe cooldown counts from it.
     pub(super) last_forced_idr: Option<std::time::Instant>,
+    /// The wire index of the last keyframe the encoder put out. A loss after it is one that
+    /// keyframe cannot have repaired.
+    pub(super) last_key_idx: Option<u32>,
 }
 
 impl AuClock {
@@ -68,6 +72,7 @@ impl AuClock {
             inflight: Inflight::new(),
             watchdog: crate::encode_recovery::EncoderWatchdog::new(),
             last_forced_idr: Some(now),
+            last_key_idx: None,
         }
     }
 
@@ -87,6 +92,19 @@ impl AuClock {
             self.au_seq = self.au_seq.wrapping_add(1);
         }
         self.last_forced_idr = Some(std::time::Instant::now());
+    }
+
+    /// The keyframe at `au_seq` left the encoder. One the encoder made unasked starts the
+    /// keyframe cooldown as a forced one does, so the client's echo of the same loss forces
+    /// no second one.
+    pub(super) fn keyframe_out(&mut self) {
+        self.last_forced_idr = Some(std::time::Instant::now());
+        self.last_key_idx = Some(self.au_seq);
+    }
+
+    /// The wire index the next submitted frame takes.
+    pub(super) fn next_submit(&self) -> u32 {
+        self.au_seq.wrapping_add(self.inflight.len() as u32)
     }
 }
 
@@ -272,6 +290,12 @@ pub(super) struct StreamState {
     /// A host-origin repair IDR (a torn reference, an operator's force) waiting out the base
     /// cooldown after the last IDR. It never rides the client's echo gate.
     pub(super) owed_idr: bool,
+    /// The wire index of the first frame coded after the last RFI the encoder anchored: a
+    /// keyframe ask that names a frame from there on says that anchor failed.
+    pub(super) rfi_answer_idx: Option<u32>,
+    /// The next wire index when the keyframe gate first held a client ask back as owed. A
+    /// frame the client confirms from there on says it has its picture back.
+    pub(super) kf_owed_idx: Option<u32>,
     pub(super) loss_mode: super::recovery::LossMode,
     pub(super) kf_gate: super::recovery::KeyframeGate,
     pub(super) recovery_cadence: pf_frame::metronome::Metronome,
@@ -376,7 +400,7 @@ impl StreamState {
     pub(super) fn on_screens(&mut self) {
         let g = &self.live.geometry;
         if let Some(set) = self.screens.as_mut() {
-            set.poll(g.delivered(), g.picture(), self.live.cur_display_gen);
+            set.poll(g.delivered(), g.picture());
         }
         let share = self
             .shared
@@ -426,6 +450,7 @@ impl StreamState {
             wire: self.shared.screen_wire.clone(),
             life: self.facts.life.clone(),
             first: Arc::default(),
+            screens: Arc::default(),
         };
         super::screens::ScreenSet::new(base, rx, asked)
     }
@@ -561,9 +586,15 @@ impl StreamState {
             .compositor
             .expect("the Virtual source resolves a compositor during the handshake");
         let mut plan = session_plan(&ctx, compositor);
-        let (cursor, vd_params) = display_request(&ctx, &plan, compositor);
+        let (cursor, mut vd_params) = display_request(&ctx, &plan, compositor);
         let (streamed_wire, slice_wire) = wire_request(&ctx);
         let (intent, bitrate_kbps, adopted) = settle_mode(&ctx, &plan, prepared.is_some());
+        // A mode queued meanwhile brings the size its picture has on the glass.
+        if prepared.is_none()
+            && let Some(mm) = ctx.common.ends.display_mm.try_iter().last()
+        {
+            vd_params.display_mm = mm;
+        }
         let mut facts = session_facts(&ctx, streamed_wire);
         let (shared, fec) = shared_handles(&ctx);
         let c = ctx.common;
@@ -659,6 +690,7 @@ impl StreamState {
                 #[cfg(target_os = "linux")]
                 inj_session_tx: ctx.inj_session_tx,
                 reconfig: c.ends.reconfig,
+                display_mm: c.ends.display_mm,
                 keyframe: c.ends.keyframe,
                 rfi: c.ends.rfi,
                 bitrate_rx: c.ends.bitrate_rx,
@@ -684,6 +716,8 @@ impl StreamState {
             diag: Diag::new(now),
             last_rfi: None,
             owed_idr: false,
+            rfi_answer_idx: None,
+            kf_owed_idx: None,
             loss_mode: super::recovery::LossMode::new(ctx.host_knobs.acked_refs),
             kf_gate,
             recovery_cadence: pf_frame::metronome::Metronome::new(),
@@ -754,9 +788,12 @@ impl StreamState {
         let (session_tx, session_rx) = std::sync::mpsc::channel::<SessionSwitch>();
         self.ends.session_rx = session_rx;
         let stop = self.facts.life.stop_flag().clone();
+        // A switch while this session was starting went by unheard.
+        let left_game_mode = self.display.compositor == crate::vdisplay::Compositor::Gamescope
+            && crate::vdisplay::box_left_game_mode();
         self._watcher = std::thread::Builder::new()
             .name("punktfunk1-watcher".into())
-            .spawn(move || session_watcher_loop(session_tx, stop))
+            .spawn(move || session_watcher_loop(session_tx, stop, left_game_mode))
             .ok();
     }
 
@@ -922,11 +959,16 @@ fn display_request(
              compositor never embeds a pointer on a virtual stream)"
         );
     }
+    if let Some(fp) = ctx.conn.peer_fingerprint() {
+        super::screens::note_screens(fp, ctx.screens.as_deref().unwrap_or_default());
+    }
     let params = crate::vdisplay::SessionParams {
         screen: terms.wanted.clone(),
         topology: terms.topology,
         client_fp: ctx.conn.peer_fingerprint(),
+        screen_of: None,
         client_hdr: terms.client_hdr(),
+        display_mm: terms.display_mm,
         hdr: terms.verdict.display_hdr,
         hw_cursor: terms.cursor_forward || metadata_composite,
         join_live: terms.tenure.join_live(),
@@ -1382,6 +1424,8 @@ fn spawn_launch_and_lease(
             nested_spawn,
             seat: seat.as_deref(),
             place: crate::library::Place::Stream,
+            compositor_pid: cur_display_gen.and_then(crate::vdisplay::registry::compositor_pid_for),
+            joined: vd_params.join_live,
         },
         #[cfg(windows)]
         &crate::library::View::here(),
@@ -1405,10 +1449,16 @@ fn spawn_launch_and_lease(
     #[cfg(not(target_os = "linux"))]
     let steam_exit_appid: Option<u32> = None;
 
+    // The box session the game lands in; one in its own gamescope spawn has none.
+    #[cfg(target_os = "linux")]
+    let box_session = (!crate::vdisplay::launch_is_nested(compositor, gamescope_route))
+        .then(crate::vdisplay::mark_session);
+    #[cfg(not(target_os = "linux"))]
+    let box_session = None;
     let end_on_game_exit = {
         let conn = conn.clone();
         let life = life.clone();
-        crate::session_launch::end_on_game_exit(move || {
+        crate::session_launch::end_on_game_exit(box_session, move || {
             tracing::info!("the launched game exited — ending the session cleanly (APP_EXITED)");
             life.end(crate::events::SessionEndReason::GameExited);
             conn.close(punktfunk_core::quic::APP_EXITED_CLOSE_CODE, b"game exited");
@@ -1520,8 +1570,8 @@ fn launch_verdict(
             Kind::Adopted,
             "launch_adopted",
             format!(
-                "{title} was already running from an earlier session — this picked that copy up \
-                 instead of starting a second one."
+                "{title} was already running from an earlier stream, so it wasn't started a \
+                 second time."
             ),
         ),
         // Adopted on the in-flight window: the host reused a launch it cannot see.
@@ -1529,8 +1579,8 @@ fn launch_verdict(
             Kind::AdoptedUnknown,
             "launch_adopted_unknown",
             format!(
-                "{title} was started a moment ago, so this picked that launch up rather than \
-                 starting a second copy. Start it again if nothing comes up."
+                "{title} was started a moment ago, so it wasn't started a second time. If it \
+                 doesn't open, start it again."
             ),
         ),
         None => (
@@ -1820,6 +1870,7 @@ mod tests {
             counters: Default::default(),
             ends: crate::native::wiring::StreamEnds {
                 reconfig,
+                display_mm: channel().1,
                 format_rx: channel().1,
                 format_result_tx: unbounded_channel().0,
                 keyframe: channel().1,
@@ -1882,8 +1933,10 @@ mod tests {
                 profile: None,
                 pads: crate::session_launch::Pads::Session {
                     kind: punktfunk_core::config::GamepadPref::Auto,
-                    slots: None,
+                    roster: None,
+                    device: None,
                 },
+                screen: None,
             },
             launch_outcome: unbounded_channel().0,
             frame_map: Default::default(),
@@ -2329,7 +2382,7 @@ mod tests {
         assert!(!blind.must_spawn());
         let out = launch_verdict("Quail", Some(&blind), false);
         assert_eq!(out.kind, Kind::AdoptedUnknown);
-        assert!(out.message.contains("Start it again"));
+        assert!(out.message.contains("start it again"));
         assert!(out.kind.needs_telling());
         blind.abandon();
         drop(first);

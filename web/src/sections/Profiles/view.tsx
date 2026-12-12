@@ -6,6 +6,7 @@ import {
 	ImageMinus,
 	ImagePlus,
 	KeyRound,
+	Lock,
 	Pencil,
 	Plus,
 	RotateCw,
@@ -15,7 +16,7 @@ import {
 	UserRound,
 	Users,
 } from "lucide-react";
-import { motion } from "motion/react";
+import { AnimatePresence, motion } from "motion/react";
 import { type FC, type ReactNode, useEffect, useRef, useState } from "react";
 import type { ProfileAdmin } from "@/api/gen/model/profileAdmin";
 import type { ProfileCreate } from "@/api/gen/model/profileCreate";
@@ -27,7 +28,13 @@ import { DocsLink } from "@/components/docs-link";
 import { PasswordConfirmDialog } from "@/components/password-confirm";
 import { ProfileAvatar } from "@/components/profile-avatar";
 import { QueryState } from "@/components/query-state";
-import { ROW, Stagger } from "@/components/stagger";
+import {
+	ROW,
+	ROW_EXIT,
+	ROW_GAP,
+	Stagger,
+	staggerProps,
+} from "@/components/stagger";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -41,6 +48,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { MenuItem, MenuSeparator, RowMenu } from "@/components/ui/menu";
 import {
 	Select,
 	SelectContent,
@@ -57,10 +65,10 @@ import { cn } from "@/lib/utils";
 import { m } from "@/paraglide/messages";
 import { DeskPadsCard, type PadLending } from "./deskPadsCard";
 import {
-	LockAction,
 	type LockCard,
 	LockChip,
 	LockLines,
+	lockActionLabel,
 	lockCard,
 } from "./lock";
 import {
@@ -143,8 +151,9 @@ export type DoorControl = {
 	onChange: () => void;
 };
 
-/** The page: one card per profile, the owner first, and **Add profile**. A profile on a person's
- * own account shows its signed-in devices under its row; every other card carries its lock. */
+/** The page: a row per profile in one card, the owner first, and **Add profile**. A profile on
+ * a person's own account shows its signed-in devices under its row; every other row carries its
+ * lock. */
 export const ProfilesView: FC<{
 	profiles: Loadable<ProfileAdmin[]>;
 	onAdd: () => void;
@@ -161,7 +170,7 @@ export const ProfilesView: FC<{
 	devices?: (p: ProfileAdmin) => ReactNode;
 	/** Opens the lock dialog of `holder`, the profile whose lock a card shows. */
 	onLock?: (holder: string, locked: boolean) => void;
-	/** A host that can give a controller to a profile, with one plugged in: **Controllers on this PC**. */
+	/** A host that can give a controller to a profile, with one plugged in: **Controllers on this host**. */
 	pads?: PadLending;
 }> = ({
 	profiles,
@@ -188,7 +197,10 @@ export const ProfilesView: FC<{
 	return (
 		<Section maxWidth={false}>
 			<div className="flex flex-col gap-card">
-				<div className="flex items-center justify-between gap-4">
+				<motion.div
+					variants={ROW}
+					className="flex items-center justify-between gap-4"
+				>
 					<h1 className="text-2xl font-semibold">{m.profiles_title()}</h1>
 					<div className="flex gap-2">
 						{seats?.onSeats && (
@@ -201,35 +213,46 @@ export const ProfilesView: FC<{
 							{m.profiles_add()}
 						</Button>
 					</div>
-				</div>
+				</motion.div>
 				{door && <DoorRow door={door} />}
 				<QueryState
 					isLoading={profiles.isLoading}
 					error={profiles.error}
 					refetch={profiles.refetch}
 				>
-					<Card>
-						<CardContent className="flex flex-col gap-4 pt-6">
-							{list.map((p) => (
-								<ProfileRow
-									key={p.id}
-									profile={p}
-									ownerName={ownerName}
-									seats={seats}
-									linux={door !== undefined}
-									devices={p.seat?.account ? devices?.(p) : undefined}
-									lock={lockOf(p)}
-									busy={busyId === p.id}
-									onRename={() => onRename(p)}
-									onPicture={(f) => onPicture(p, f)}
-									onRemovePicture={() => onRemovePicture(p)}
-									onRemove={() => onRemove(p)}
-								/>
-							))}
-						</CardContent>
-					</Card>
-					{pads && <DeskPadsCard {...pads} profiles={list} />}
-					{seats?.doctor && <DoctorFooter line={seats.doctor} />}
+					<Stagger className="flex flex-col gap-card">
+						<Card>
+							<CardContent className="pt-6">
+								<motion.div
+									{...staggerProps(ROW_GAP)}
+									className="flex flex-col gap-4"
+								>
+									<AnimatePresence>
+										{list.map((p) => (
+											<ProfileRow
+												key={p.id}
+												profile={p}
+												ownerName={ownerName}
+												seats={seats}
+												linux={door !== undefined}
+												devices={p.seat?.account ? devices?.(p) : undefined}
+												lock={lockOf(p)}
+												busy={busyId === p.id}
+												onRename={() => onRename(p)}
+												onPicture={(f) => onPicture(p, f)}
+												onRemovePicture={() => onRemovePicture(p)}
+												onRemove={() => onRemove(p)}
+											/>
+										))}
+									</AnimatePresence>
+								</motion.div>
+							</CardContent>
+						</Card>
+						<AnimatePresence>
+							{pads && <DeskPadsCard key="pads" {...pads} profiles={list} />}
+						</AnimatePresence>
+						{seats?.doctor && <DoctorFooter line={seats.doctor} />}
+					</Stagger>
 				</QueryState>
 			</div>
 		</Section>
@@ -238,7 +261,10 @@ export const ProfilesView: FC<{
 
 /** The door's switch and the one line of what it does. The change itself asks for the password. */
 const DoorRow: FC<{ door: DoorControl }> = ({ door }) => (
-	<div className="flex items-start justify-between gap-4 rounded-md border p-4">
+	<motion.div
+		variants={ROW}
+		className="flex items-start justify-between gap-4 rounded-md border p-4"
+	>
 		<div className="space-y-1">
 			<Label htmlFor="door-switch" className="font-medium">
 				{m.profiles_door()}
@@ -276,7 +302,7 @@ const DoorRow: FC<{ door: DoorControl }> = ({ door }) => (
 				onCheckedChange={() => door.onChange()}
 			/>
 		)}
-	</div>
+	</motion.div>
 );
 
 /** The door's confirmation: what turning it on or off does, and the console password. */
@@ -334,6 +360,7 @@ const ProfileRow: FC<{
 }) => {
 	const file = useRef<HTMLInputElement>(null);
 	const state = p.seat?.state;
+	const lockLabel = lock && lockActionLabel(lock);
 	// A take-turns profile has no managed seat to start/stop by hand — the client drives the
 	// switch. Its card shows no seat buttons. Only its person's unlock starts a desktop on their
 	// own Linux account.
@@ -349,8 +376,12 @@ const ProfileRow: FC<{
 			: m.profiles_never_used(),
 	];
 	return (
-		<div className="flex flex-col gap-3 border-b pb-4 last:border-0 last:pb-0 sm:flex-row sm:flex-wrap sm:items-center">
-			<div className="flex min-w-0 flex-1 items-center gap-3">
+		<motion.div
+			variants={ROW}
+			exit={ROW_EXIT}
+			className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b pb-4 last:border-0 last:pb-0"
+		>
+			<div className="flex min-w-0 flex-1 basis-56 items-center gap-3">
 				<ProfileAvatar profile={p} className="size-11" />
 				<div className="min-w-0">
 					<div className="flex flex-wrap items-center gap-2">
@@ -378,7 +409,7 @@ const ProfileRow: FC<{
 					{lock && <LockLines lock={lock} />}
 				</div>
 			</div>
-			<div className="flex shrink-0 items-center justify-end gap-1">
+			<div className="ml-auto flex shrink-0 items-center justify-end gap-1">
 				{managed && startable && state === "stopped" && (
 					<Button
 						variant="outline"
@@ -412,29 +443,6 @@ const ProfileRow: FC<{
 							{m.profiles_seat_stop()}
 						</Button>
 					)}
-				{managed?.onPassword && p.seat?.account && (
-					<Button
-						variant="ghost"
-						size="icon"
-						aria-label={m.profiles_seat_password_update()}
-						title={m.profiles_seat_password_update()}
-						disabled={busy}
-						onClick={() => managed.onPassword?.(p)}
-					>
-						<KeyRound className="size-4" />
-					</Button>
-				)}
-				{lock && <LockAction lock={lock} disabled={busy} />}
-				<Button
-					variant="ghost"
-					size="icon"
-					aria-label={m.action_rename()}
-					title={m.action_rename()}
-					disabled={busy}
-					onClick={onRename}
-				>
-					<Pencil className="size-4" />
-				</Button>
 				<input
 					ref={file}
 					type="file"
@@ -446,43 +454,46 @@ const ProfileRow: FC<{
 						if (picked) onPicture(picked);
 					}}
 				/>
-				<Button
-					variant="ghost"
-					size="icon"
-					aria-label={m.profiles_picture_set()}
-					title={m.profiles_picture_set()}
-					disabled={busy}
-					onClick={() => file.current?.click()}
-				>
-					<ImagePlus className="size-4" />
-				</Button>
-				{p.avatar && (
-					<Button
-						variant="ghost"
-						size="icon"
-						aria-label={m.profiles_picture_remove()}
-						title={m.profiles_picture_remove()}
-						disabled={busy}
-						onClick={onRemovePicture}
-					>
-						<ImageMinus className="size-4" />
-					</Button>
-				)}
-				{!p.owner && (
-					<Button
-						variant="ghost"
-						size="icon"
-						aria-label={m.profiles_remove()}
-						title={m.profiles_remove()}
-						disabled={busy}
-						onClick={onRemove}
-					>
-						<Trash2 className="size-4 text-destructive" />
-					</Button>
-				)}
+				<RowMenu label={m.common_more_actions()} disabled={busy}>
+					<MenuItem onSelect={onRename}>
+						<Pencil />
+						{m.action_rename()}
+					</MenuItem>
+					<MenuItem onSelect={() => file.current?.click()}>
+						<ImagePlus />
+						{m.profiles_picture_set()}
+					</MenuItem>
+					{p.avatar && (
+						<MenuItem onSelect={onRemovePicture}>
+							<ImageMinus />
+							{m.profiles_picture_remove()}
+						</MenuItem>
+					)}
+					{lock?.onOpen && lockLabel && (
+						<MenuItem onSelect={lock.onOpen}>
+							<Lock />
+							{lockLabel}
+						</MenuItem>
+					)}
+					{managed?.onPassword && p.seat?.account && (
+						<MenuItem onSelect={() => managed.onPassword?.(p)}>
+							<KeyRound />
+							{m.profiles_seat_password_update()}
+						</MenuItem>
+					)}
+					{!p.owner && (
+						<>
+							<MenuSeparator />
+							<MenuItem destructive onSelect={onRemove}>
+								<Trash2 />
+								{m.profiles_remove()}
+							</MenuItem>
+						</>
+					)}
+				</RowMenu>
 			</div>
-			{devices && <div className="sm:basis-full">{devices}</div>}
-		</div>
+			{devices && <div className="basis-full">{devices}</div>}
+		</motion.div>
 	);
 };
 
@@ -996,7 +1007,10 @@ export const EditProfileDialog: FC<{
 
 /** The doctor's verdict under the cards: its first error, else how many notes, else healthy. */
 const DoctorFooter: FC<{ line: DoctorLine }> = ({ line }) => (
-	<div className="flex items-center justify-between gap-4 text-sm text-muted-foreground">
+	<motion.div
+		variants={ROW}
+		className="flex items-center justify-between gap-4 text-sm text-muted-foreground"
+	>
 		<span
 			className={cn(
 				line.message && "text-destructive",
@@ -1011,7 +1025,7 @@ const DoctorFooter: FC<{ line: DoctorLine }> = ({ line }) => (
 		<Button variant="outline" size="sm" onClick={line.onOpen}>
 			{m.profiles_seats_doctor()}
 		</Button>
-	</div>
+	</motion.div>
 );
 
 /** The first palette colour no profile has, so two new profiles don't look alike. */

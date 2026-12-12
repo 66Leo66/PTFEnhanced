@@ -74,8 +74,13 @@ pub struct HostRow {
     pub online: bool,
     /// Management API port (mDNS TXT or store).
     pub mgmt_port: u16,
-    /// Offline with a stored MAC: Wake & Connect is offered.
+    /// Offline with a stored MAC: the menu's Wake is offered.
     pub can_wake: bool,
+    /// Auto-wake is off (`Settings::auto_wake`): OK on a sleeping host dials and sends no
+    /// packet, and its card promises no wake. The menu's Wake stays. A producer that omits
+    /// the field wakes on OK.
+    #[serde(default)]
+    pub auto_wake_off: bool,
     /// Per-host clipboard share while streaming (`KnownHost::clipboard_sync`).
     #[serde(default)]
     pub clipboard_sync: bool,
@@ -147,6 +152,12 @@ impl HostRow {
 }
 
 impl HostRow {
+    /// OK on this card wakes its host before it connects: the host sleeps, has a MAC, and
+    /// Auto-wake is on.
+    pub fn wakes_on_ok(&self) -> bool {
+        !self.online && self.can_wake && !self.auto_wake_off
+    }
+
     /// The host half of [`Self::key`]: commands, bindings and the store address the host,
     /// never a pinned card's composite key.
     pub fn host_key(&self) -> &str {
@@ -335,6 +346,8 @@ struct ConsoleState {
     other_devices: Vec<OtherDevice>,
     /// Answers to [`ConsoleCmd::FetchProfiles`] by fingerprint, each taken once.
     profiles: BTreeMap<String, ProfilesAnswer>,
+    /// The last [`ConsoleCmd::WakeProfile`] that did not start its seat: host, profile, why.
+    seat_wake: Option<(String, String, SeatWake)>,
     /// Answers to [`ConsoleCmd::FetchAvatar`] by URL, each taken once.
     avatars: Vec<(String, Arc<[u8]>)>,
     /// The profile unlock the last `Launch` carries, until its dial takes it.
@@ -343,6 +356,8 @@ struct ConsoleState {
     hidden: Vec<(String, String, HiddenAnswer)>,
     /// Answers to [`ConsoleCmd::SetHidden`], in order.
     hide_answers: Vec<HideAnswer>,
+    /// A session streams from this console's process: the host list is off screen.
+    streaming: bool,
 }
 
 /// What a host answered [`ConsoleCmd::FetchHidden`] with.
@@ -376,15 +391,30 @@ pub enum ProfilesAnswer {
     Failed(String),
 }
 
+/// Why a [`ConsoleCmd::WakeProfile`] did not start its seat.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SeatWake {
+    /// The host refuses this device another profile's seat.
+    Refused,
+    /// The wake failed; the phrase says why.
+    Failed(String),
+}
+
 /// One reading of the controller under test. `held` names buttons by Xbox position: `A` `B`
-/// `X` `Y` `LB` `RB` `LT` `RT` `Back` `Start` `Guide` `LS` `RS` `Up` `Down` `Left` `Right`.
-/// `axes` are `LX` `LY` `RX` `RY` (−1…1, +y down) and `LT` `RT` (0…1).
+/// `X` `Y` `LB` `RB` `LT` `RT` `Back` `Start` `Guide` `LS` `RS` `Up` `Down` `Left` `Right`,
+/// then `Misc`, the rear `L4` `R4` `L5` `R5`, and trackpad clicks: `Touchpad` (a Valve pad's
+/// right pad) and `LPad` (its left). `axes` are `LX` `LY` `RX` `RY` (−1…1, +y down) and `LT`
+/// `RT` (0…1); a touched trackpad adds `<pad>X` `<pad>Y` (−1…1, +y down), absent untouched.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PadTestState {
     #[serde(default)]
     pub held: Vec<String>,
     #[serde(default)]
     pub axes: Vec<(String, f32)>,
+    /// The pad read, as its wire byte, when the pads push shows it as another kind (a Mac's
+    /// GameController twin of a Steam Controller 2) or not at all. Absent: the driving pad.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pref: Option<u8>,
 }
 
 /// An input device that is not a controller: `kind` is `keyboard`, `mouse` or `other`.
@@ -409,6 +439,16 @@ pub struct LicenseSection {
 pub struct ConsoleShared(Arc<Mutex<ConsoleState>>);
 
 impl ConsoleShared {
+    /// A session streams, from its first frame until it ends or fails. The service leaves
+    /// the hosts alone meanwhile: one of them is streaming.
+    pub fn streaming(&self) -> bool {
+        self.0.lock().unwrap().streaming
+    }
+
+    pub(crate) fn set_streaming(&self, on: bool) {
+        self.0.lock().unwrap().streaming = on;
+    }
+
     pub fn set_hosts(&self, hosts: Vec<HostRow>) {
         let mut s = self.0.lock().unwrap();
         if s.hosts != hosts {
@@ -538,6 +578,16 @@ impl ConsoleShared {
         self.0.lock().unwrap().profiles.remove(fp_hex)
     }
 
+    /// The wake of profile `id`'s seat on the host pinned as `fp_hex` did not start it. A
+    /// started seat sends nothing: the shell's poll sees it come up.
+    pub fn set_seat_wake(&self, fp_hex: &str, id: &str, answer: SeatWake) {
+        self.0.lock().unwrap().seat_wake = Some((fp_hex.into(), id.into(), answer));
+    }
+
+    pub(crate) fn take_seat_wake(&self) -> Option<(String, String, SeatWake)> {
+        self.0.lock().unwrap().seat_wake.take()
+    }
+
     /// What `profile` hides on the host pinned as `fp_hex`. A newer one replaces an untaken one.
     pub fn set_hidden_list(&self, fp_hex: &str, profile: &str, answer: HiddenAnswer) {
         let mut s = self.0.lock().unwrap();
@@ -598,7 +648,7 @@ impl ConsoleShared {
         self.0.lock().unwrap().local_launch.take()
     }
 
-    /// This device's code ([`crate::shell::ConsoleOptions::device_code`]), for a host that
+    /// This device's code ([`crate::Device::code`]), for a host that
     /// learns it after the console is built.
     pub fn set_device_code(&self, code: String) {
         self.0.lock().unwrap().device_code = Some(code);
@@ -657,6 +707,12 @@ pub enum ConsoleCmd {
         port: u16,
         fp_hex: String,
         device_name: String,
+        req: RequestKey,
+    },
+    /// Withdraw the [`Self::RequestAccess`] sent under `req`, which still waits. A host that
+    /// can closes it: the host's operator is no longer asked, and an approval that still comes
+    /// is not saved. A host that can't lets it run on. The Pair screen has closed already.
+    CancelPair {
         req: RequestKey,
     },
     /// Upload the log ring to this paired host's management API. Same transport as
@@ -735,8 +791,9 @@ pub enum ConsoleCmd {
         fp_hex: String,
         url: String,
     },
-    /// Start profile `id`'s stopped seat (`POST /api/v1/profiles/{id}/wake`). No answer: the
-    /// shell polls [`Self::FetchProfiles`] until the seat is `ready`.
+    /// Start profile `id`'s stopped seat (`POST /api/v1/profiles/{id}/wake`). A seat that does
+    /// not start answers as [`ConsoleShared::set_seat_wake`]; one that does answers nothing, and
+    /// the shell polls [`Self::FetchProfiles`] until it is `ready`.
     WakeProfile {
         addr: String,
         mgmt: u16,
@@ -869,8 +926,8 @@ pub enum ConsoleCmd {
     },
     /// Hide (`hidden`) or show title `app_id` for `profile`, this device being its person
     /// ([`pf_client_core::hide::set_hidden`]). Answered as [`ConsoleShared::set_hide_answer`],
-    /// whose notice names `title` and the profile's `name`. Only a host whose options say
-    /// [`crate::ConsoleOptions::hides`] receives one.
+    /// whose notice names `title` and the profile's `name`. Only a host whose device says
+    /// [`crate::Device::hides`] receives one.
     SetHidden {
         addr: String,
         mgmt: u16,
@@ -914,25 +971,72 @@ impl ConsoleCmd {
 }
 
 /// Overlay→binary command queue. Same locking as the shared models. Drain cadence
-/// is not latency-critical: every effect arrives via a model snapshot.
+/// is not latency-critical: every effect arrives via a model snapshot. A binary that waits
+/// for work blocks in [`Self::wait`].
 #[derive(Clone, Default)]
-pub struct ConsoleBus(Arc<Mutex<VecDeque<ConsoleCmd>>>);
+pub struct ConsoleBus(Arc<Bus>);
+
+#[derive(Default)]
+struct Bus {
+    /// The commands not yet drained, and whether a [`ConsoleBus::nudge`] came since the last
+    /// wait.
+    queued: Mutex<(VecDeque<ConsoleCmd>, bool)>,
+    arrived: std::sync::Condvar,
+}
 
 impl ConsoleBus {
     /// Queue a command. The binary may seed one too (direct-entry library fetch) —
     /// same lane, same handler.
     pub fn send(&self, cmd: ConsoleCmd) {
-        self.0.lock().unwrap().push_back(cmd);
+        self.0.queued.lock().unwrap().0.push_back(cmd);
+        self.0.arrived.notify_all();
     }
 
     pub fn drain(&self) -> Vec<ConsoleCmd> {
-        self.0.lock().unwrap().drain(..).collect()
+        self.0.queued.lock().unwrap().0.drain(..).collect()
+    }
+
+    /// End a [`Self::wait`] with no command: something the binary reads changed.
+    pub fn nudge(&self) {
+        self.0.queued.lock().unwrap().1 = true;
+        self.0.arrived.notify_all();
+    }
+
+    /// [`Self::drain`] once a command or a nudge comes, or `timeout` passes.
+    pub fn wait(&self, timeout: std::time::Duration) -> Vec<ConsoleCmd> {
+        let queued = self.0.queued.lock().unwrap();
+        let idle = |q: &mut (VecDeque<ConsoleCmd>, bool)| q.0.is_empty() && !q.1;
+        let (mut queued, _) = (self.0.arrived)
+            .wait_timeout_while(queued, timeout, idle)
+            .unwrap();
+        queued.1 = false;
+        queued.0.drain(..).collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wait ends on a command or a nudge, and otherwise when its time is up.
+    #[test]
+    fn a_bus_wait_ends_on_a_command_or_a_nudge() {
+        use std::time::{Duration, Instant};
+        let bus = ConsoleBus::default();
+        let started = Instant::now();
+        assert!(bus.wait(Duration::from_millis(20)).is_empty());
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        let sender = bus.clone();
+        let t = std::thread::spawn(move || sender.send(ConsoleCmd::LoadLicenses));
+        assert_eq!(bus.wait(Duration::from_secs(30)).len(), 1);
+        t.join().unwrap();
+        let nudger = bus.clone();
+        let started = Instant::now();
+        let t = std::thread::spawn(move || nudger.nudge());
+        assert!(bus.wait(Duration::from_secs(30)).is_empty());
+        assert!(started.elapsed() < Duration::from_secs(30));
+        t.join().unwrap();
+    }
 
     fn tower() -> HostRow {
         HostRow {
@@ -1000,6 +1104,33 @@ mod tests {
             ..row
         }]);
         assert_eq!(shared.hosts_gen(), g1 + 1);
+    }
+
+    /// OK wakes a sleeping host that can be woken, unless Auto-wake is off. The menu's Wake
+    /// reads `can_wake` alone, so it is offered either way.
+    #[test]
+    fn ok_wakes_only_with_auto_wake_on() {
+        let asleep = HostRow {
+            online: false,
+            can_wake: true,
+            ..HostRow::fixture("aa", "Tower")
+        };
+        assert!(asleep.wakes_on_ok());
+        let off = HostRow {
+            auto_wake_off: true,
+            ..asleep.clone()
+        };
+        assert!(!off.wakes_on_ok() && off.can_wake, "the menu's Wake stays");
+        let awake = HostRow {
+            online: true,
+            ..asleep.clone()
+        };
+        assert!(!awake.wakes_on_ok());
+        let no_mac = HostRow {
+            can_wake: false,
+            ..asleep
+        };
+        assert!(!no_mac.wakes_on_ok());
     }
 
     /// A status lands on its own request's card. Once the card is closed a late tick stays

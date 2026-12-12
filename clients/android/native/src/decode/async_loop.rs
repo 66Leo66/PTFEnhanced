@@ -362,7 +362,8 @@ pub(super) fn run_async(
 /// presented leaves its own layer there. `last_gap_ns`: where the feeder stamps each loss gap,
 /// for the rebuild log. `floor`: the ladder rung bring-up starts at. `memory`: told of every
 /// presented frame, so a settled floor is written mid-run. `carry`: the first frame of a new
-/// format, which ended the last run and is fed first.
+/// format, which ended the last run and is fed first. `stats` learns of each decoder output and
+/// of a bring-up with no codec ([`crate::stats::VideoStats::no_picture`]).
 #[allow(clippy::too_many_arguments)]
 fn run_codec(
     client: &Arc<NativeClient>,
@@ -389,6 +390,11 @@ fn run_codec(
         backend,
     }) = bring_up(client, window, opts, &ev_tx, stats, floor)
     else {
+        // Only a first codec's refusal says the size: a rebuild's can be the hung codec still
+        // holding the decoder hardware ([`no_codec`]).
+        if !rebuilt {
+            stats.note_refused(client.mode());
+        }
         return no_codec(rebuilt, shutdown);
     };
     // ASC votes the rate on its own layer instead (the SurfaceView window shows nothing there).
@@ -517,6 +523,7 @@ fn run_codec(
     // when the pump, audio and feeder threads have registered their tids too.
     client.register_hot_thread();
 
+    let mut completes = Vec::new();
     while !shutdown.load(Ordering::Relaxed)
         && !state.fatal
         && !state.wedged
@@ -532,7 +539,10 @@ fn run_codec(
         let work_t0 = Instant::now();
         // Coalesce every event already queued into this one work pass — correct newest-only
         // presentation across a decode burst, and batched feeding.
-        let mut pass = Pass::default();
+        let mut pass = Pass {
+            present_completes: std::mem::take(&mut completes),
+            ..Pass::default()
+        };
         for ev in ev0
             .into_iter()
             .chain(std::iter::from_fn(|| ev_rx.try_recv().ok()))
@@ -541,6 +551,9 @@ fn run_codec(
             state.dispatch(client, ev, &mut pass);
         }
         let had_output = !state.ready.is_empty();
+        if let Some(pts_us) = state.ready.iter().map(|o| o.pts_us).max() {
+            stats.note_output(client.mode(), pts_us);
+        }
         let rendered_before = state.rendered;
         state.apply(&ctx, &mut pass);
         state.pump(&ctx, aux.clock(), pass.lost);
@@ -554,6 +567,9 @@ fn run_codec(
             }
         }
         state.housekeeping(&ctx, had_output, &pass);
+        // Only the completion list's capacity carries over: `apply` ran each one.
+        completes = pass.present_completes;
+        completes.clear();
     }
     // A decoder that hung or failed under a tail does not get that tail again.
     let tail = state.trial.tail();
@@ -1800,9 +1816,8 @@ impl State {
             return;
         }
         self.note_decode_stage(ctx);
-        let ready = std::mem::take(&mut self.ready);
         let flags = &mut self.recovery_flags;
-        let routed = self.sink.on_outputs(ctx, ready, &mut |pts_us| {
+        let routed = self.sink.on_outputs(ctx, &mut self.ready, &mut |pts_us| {
             shows(&ctx.client, take_flags(flags, pts_us))
         });
         self.rendered += routed.rendered;
@@ -1966,10 +1981,10 @@ impl Feeder {
 
 /// The `pf-decode-feed` thread: block on the connector for the next access unit so the async loop
 /// never has to. Drops what core refuses, and what passes the loop's backlog ([`Handoff`]), a
-/// loss the next AU sent carries; stamps `last_gap_ns` on a loss gap, stamps receipt for the
-/// decode stage (the connector already noted it for the overlay), then hands the AU to the loop
-/// via the event channel. Registers with ADPF: a stall here is a late frame. Exits when
-/// `shutdown` is set, the session closes, or the loop's receiver is gone.
+/// loss the next AU sent carries; stamps each arrival's stream mode in `stats`, `last_gap_ns` on
+/// a loss gap, receipt for the decode stage (the connector already noted it for the overlay), then
+/// hands the AU to the loop via the event channel. Registers with ADPF: a stall here is a late
+/// frame. Exits when `shutdown` is set, the session closes, or the loop's receiver is gone.
 #[allow(clippy::too_many_arguments)]
 fn feeder_loop(
     client: Arc<NativeClient>,
@@ -1986,6 +2001,7 @@ fn feeder_loop(
     while !shutdown.load(Ordering::Relaxed) {
         match client.next_frame(Duration::from_millis(5)) {
             Ok(frame) => {
+                stats.note_au(client.mode(), frame.pts_ns / 1000);
                 // Reported here so core asks for a lost range the moment it shows. Parts repeat
                 // their AU's index: once, on the first. A refused straggler would rewind the
                 // decoder's references; it never reaches the loop and is no loss.

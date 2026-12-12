@@ -2,6 +2,8 @@
 //! adverts and connects teach them.
 
 use super::{config_dir, load_json_or_default, read_json, write_atomic};
+use crate::connect::CardKey;
+use crate::host_list::{same_host, Adverts};
 use crate::presets::{PresetsFile, StreamPreset};
 use anyhow::Result;
 use punktfunk_core::discovery::DiscoveredHost;
@@ -18,8 +20,16 @@ pub struct KnownHost {
     pub name: String,
     pub addr: String,
     pub port: u16,
-    /// SHA-256 of the host certificate, lowercase hex — the pin for later connects.
+    /// SHA-256 of the host certificate, lowercase hex — the pin for later connects. It names the
+    /// record for good, also once the host's pin has moved to [`Self::pq_pin`].
     pub fp_hex: String,
+    /// SHA-256 of the host's ML-DSA-87 certificate, lowercase hex, from the host's answer to
+    /// this client's offer. Empty before.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pq_pin: String,
+    /// A connect succeeded on `pq_pin`: the host is dialed on nothing else.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pq_confirmed: bool,
     /// True if trust came from the SPAKE2 PIN ceremony (vs. trust-on-first-use).
     pub paired: bool,
     /// Unix seconds of the last successful connect. `default` so older stores load.
@@ -133,6 +143,8 @@ impl Default for KnownHost {
             addr: String::new(),
             port: 9777,
             fp_hex: String::new(),
+            pq_pin: String::new(),
+            pq_confirmed: false,
             paired: false,
             last_used: None,
             mac: Vec::new(),
@@ -152,14 +164,9 @@ impl Default for KnownHost {
 }
 
 impl KnownHost {
-    /// The key a host card and its probe result go by: the pin, else `addr:port`. A bare
-    /// `fp_hex` is empty for every unpaired placeholder, so they would all share one key.
-    pub fn card_key(&self) -> String {
-        if self.fp_hex.is_empty() {
-            format!("{}:{}", self.addr, self.port)
-        } else {
-            self.fp_hex.clone()
-        }
+    /// The key this host's card and its probe result go by ([`CardKey::of`]).
+    pub fn card_key(&self) -> CardKey {
+        CardKey::of(self)
     }
 
     /// Learned mgmt port, else the compiled-in default. Library/art calls must use this, not
@@ -198,10 +205,11 @@ impl KnownHost {
         true
     }
 
-    /// Drop the pin and keep the record: the next connect pairs again. Returns the
+    /// Drop both pins and keep the record: the next connect pairs again. Returns the
     /// fingerprint it leaves, which the host's caches are keyed on.
     pub fn unpair(&mut self) -> String {
         self.paired = false;
+        (self.pq_pin, self.pq_confirmed) = (String::new(), false);
         std::mem::take(&mut self.fp_hex)
     }
 
@@ -382,6 +390,40 @@ impl HostEdit {
     }
 }
 
+// The pin's type is in the `quic` half of punktfunk-core, which wasm leaves out.
+#[cfg(not(target_family = "wasm"))]
+impl KnownHost {
+    /// The host's ML-DSA-87 pin as this record holds it, `Confirmed` once a dial landed on it.
+    pub fn pq(&self) -> Option<punktfunk_core::client::PqPin> {
+        use punktfunk_core::client::PqPin;
+        super::parse_hex32(&self.pq_pin).map(|pin| match self.pq_confirmed {
+            true => PqPin::Confirmed(pin),
+            false => PqPin::Pending(pin),
+        })
+    }
+
+    /// Hold `pin` as the host's ML-DSA-87 pin. `None` drops it.
+    pub fn set_pq(&mut self, pin: Option<punktfunk_core::client::PqPin>) {
+        use punktfunk_core::client::PqPin;
+        self.pq_pin = pin
+            .map(|p| super::hex(&p.fingerprint()))
+            .unwrap_or_default();
+        self.pq_confirmed = matches!(pin, Some(PqPin::Confirmed(_)));
+    }
+}
+
+impl KnownHost {
+    /// Whether a host showing `fp`, its name, and `pq`, its ML-DSA-87 fingerprint, is this
+    /// record: the names agree or the ML-DSA-87 pins do ([`same_pin`]). `None` when neither
+    /// pair has both sides, and then only the address may decide.
+    pub fn names(&self, fp: &str, pq: &str) -> Option<bool> {
+        match (same_pin(&self.fp_hex, fp), same_pin(&self.pq_pin, pq)) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (name, pin) => name.or(pin),
+        }
+    }
+}
+
 /// The identity rule, in one place: whether two fingerprints name one host. `Some` when
 /// both sides have one, and then the address is not asked: both OS installs of a dual-boot
 /// box answer at one lease with a certificate each. `None` when a side has none — an empty
@@ -449,26 +491,40 @@ impl Drop for StoreLock {
     }
 }
 
-/// Size and modification time of a store's files: whether a re-read could find anything new.
-/// A save renames a new file over the old one, so equal stamps mean no save landed between
-/// them. A missing file is a stamp of its own.
+/// Size, modification time and unix inode of a store's files, and how many known-hosts and
+/// preset saves this process has made: whether a re-read could find anything new. Equal stamps
+/// mean no save landed between them, except two same-size saves by another process inside one
+/// clock tick to a file that keeps its inode: on Windows, or a save written in place. A save
+/// renames a new file over the old one, which on unix always brings a new inode. A missing file
+/// is a stamp of its own.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FileStamp(Vec<Option<(u64, Option<std::time::SystemTime>)>>);
+pub struct FileStamp(Vec<Option<(u64, Option<std::time::SystemTime>, u64)>>, u64);
+
+/// Known-hosts and preset-catalog saves by this process.
+static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl FileStamp {
     /// Take `paths`' stamp into `self`; `true` when it differs from the one held. A fresh
-    /// `FileStamp::default()` matches no file, so its first call is always `true`.
+    /// `FileStamp::default()` matches no file, so its first call is always `true`. The save
+    /// count is read first, so a save during the stamp shows at the next call.
     pub(crate) fn moved(&mut self, paths: &[&Path]) -> bool {
-        let now = FileStamp(
-            paths
-                .iter()
-                .map(|p| {
-                    let meta = std::fs::metadata(p).ok()?;
-                    Some((meta.len(), meta.modified().ok()))
-                })
-                .collect(),
-        );
-        std::mem::replace(self, now) != *self
+        let saves = SAVES.load(std::sync::atomic::Ordering::SeqCst);
+        let files = (paths.iter())
+            .map(|p| {
+                let meta = std::fs::metadata(p).ok()?;
+                #[cfg(unix)]
+                let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+                #[cfg(not(unix))]
+                let inode = 0;
+                Some((meta.len(), meta.modified().ok(), inode))
+            })
+            .collect();
+        std::mem::replace(self, FileStamp(files, saves)) != *self
+    }
+
+    /// This process wrote a store. Call after the write lands.
+    pub(crate) fn saved() {
+        SAVES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -529,6 +585,7 @@ impl KnownHosts {
         std::fs::create_dir_all(p.parent().unwrap())?;
         // Temp+rename: losing this file to a torn write costs the user every pairing.
         write_atomic(p, serde_json::to_string_pretty(self)?.as_bytes())?;
+        FileStamp::saved();
         // Omarchy menu mirrors this store; this is the one door every mutation walks.
         // No-op unless `--omarchy-menu on` — a scoped test HOME never has that.
         // `desktop` too: `trust` is portable, and a TV build has no omarchy_menu to call.
@@ -699,6 +756,8 @@ impl KnownHosts {
                 h.addr = entry.addr;
                 h.port = entry.port;
             }
+            // The host's ML-DSA-87 pin stays: only a pairing ceremony starts it over
+            // ([`save_paired`]), and an approval during a session keeps the host's records.
             h.paired |= entry.paired;
             // A refresh without a timestamp must not erase the stored one.
             if entry.last_used.is_some() {
@@ -882,19 +941,31 @@ pub fn persist_host(
     paired: bool,
     mac: &[String],
 ) -> Result<()> {
-    // `..Default::default()` so user-set fields arrive uncarried; a literal would
-    // reset them on re-pair. `upsert_trusted`: this is the authorised decision.
+    // `upsert_trusted`: this is the authorised decision.
     KnownHosts::update(|known| {
-        known.upsert_trusted(KnownHost {
-            name: name.to_string(),
-            addr: addr.to_string(),
-            port,
-            fp_hex: fp_hex.to_string(),
-            paired,
-            mac: mac.to_vec(),
-            ..Default::default()
-        })
+        known.upsert_trusted(trusted_entry(name, addr, port, fp_hex, paired, mac))
     })
+}
+
+/// The entry a trust decision upserts. `..Default::default()` so user-set fields arrive
+/// uncarried; a literal would reset them on re-pair.
+fn trusted_entry(
+    name: &str,
+    addr: &str,
+    port: u16,
+    fp_hex: &str,
+    paired: bool,
+    mac: &[String],
+) -> KnownHost {
+    KnownHost {
+        name: name.to_string(),
+        addr: addr.to_string(),
+        port,
+        fp_hex: fp_hex.to_string(),
+        paired,
+        mac: mac.to_vec(),
+        ..Default::default()
+    }
 }
 
 /// A host a pairing ceremony verified, and the store's answer to saving it.
@@ -908,11 +979,28 @@ pub struct Paired {
     pub saved: Result<()>,
 }
 
-/// The save every pairing ceremony ends in: the host `fp` names, trusted and `paired`, by
-/// [`persist_host`]. `mac` is as there.
-pub fn save_paired(name: &str, addr: &str, port: u16, fp: [u8; 32], mac: &[String]) -> Paired {
+/// The save every pairing ceremony ends in: the host `fp` names, trusted and `paired`, as
+/// [`persist_host`] writes it, with the host's ML-DSA-87 pin the ceremony gave. A ceremony
+/// starts that pin over, as the host does with this client's, so `None` clears a kept one.
+/// `mac` is as there.
+// The pin's type is in the `quic` half of punktfunk-core, which wasm leaves out.
+#[cfg(not(target_family = "wasm"))]
+pub fn save_paired(
+    name: &str,
+    addr: &str,
+    port: u16,
+    fp: [u8; 32],
+    pq: Option<punktfunk_core::client::PqPin>,
+    mac: &[String],
+) -> Paired {
     let fp_hex = punktfunk_core::fp::hex(&fp);
-    let saved = persist_host(name, addr, port, &fp_hex, true, mac);
+    let saved = KnownHosts::update(|known| {
+        known.upsert_trusted(trusted_entry(name, addr, port, &fp_hex, true, mac));
+        let named = |h: &&mut KnownHost| same_pin(&h.fp_hex, &fp_hex) == Some(true);
+        if let Some(h) = known.hosts.iter_mut().find(named) {
+            h.set_pq(pq);
+        }
+    });
     Paired { fp, fp_hex, saved }
 }
 
@@ -983,20 +1071,35 @@ fn apply_advert(
 
 /// Persist name / MAC / OS / mgmt port from a live advert onto the record saved at
 /// `addr:port`, and keep the advert's address as a place [`probe_known`](super::probe_known)
-/// asks. No-op, and no disk write, when nothing changed — call it on every discovery tick.
+/// asks. `true` when the record changed and was saved. No-op, and no disk write, when nothing
+/// changed — call it on every discovery tick.
 ///
 /// Mints no record ids: `punktfunk discover` calls this, and hands none out.
-pub fn learn_from_advert(fp_hex: &str, addr: &str, port: u16, advert: &DiscoveredHost) {
+pub fn learn_from_advert(fp_hex: &str, addr: &str, port: u16, advert: &DiscoveredHost) -> bool {
     let Ok(path) = KnownHosts::path() else {
-        return;
+        return false;
     };
-    let _ = KnownHosts::locked_at(&path, |known| {
+    KnownHosts::locked_at(&path, |known| {
         let learned = learn_target(known, fp_hex, addr, port).is_some_and(|h| {
             apply_advert(h, &advert.addr, &advert.mac, &advert.os, advert.mgmt_port)
                 | h.follow_advert_name(&advert.name)
         });
-        (learned, ())
-    });
+        (learned, learned)
+    })
+    .unwrap_or(false)
+}
+
+/// What each saved host's advert teaches it: for every record in `known`, the advert
+/// [`same_host`] matches, through [`learn_from_advert`]. `true` when a record changed. Call it
+/// after a discovery event or a store change; it writes nothing when nothing moved.
+pub fn learn_from_adverts(known: &KnownHosts, adverts: &Adverts) -> bool {
+    let mut changed = false;
+    for k in &known.hosts {
+        if let Some(a) = adverts.values().find(|a| same_host(k, a)) {
+            changed |= learn_from_advert(&k.fp_hex, &k.addr, k.port, a);
+        }
+    }
+    changed
 }
 
 /// Re-point a saved host at the address it now answers at, matched by fingerprint, keeping
@@ -1060,7 +1163,7 @@ mod tests {
             port: 9777,
             ..Default::default()
         };
-        assert_eq!(placeholder("10.0.0.2").card_key(), "10.0.0.2:9777");
+        assert_eq!(placeholder("10.0.0.2").card_key().as_str(), "10.0.0.2:9777");
         assert_ne!(
             placeholder("10.0.0.2").card_key(),
             placeholder("10.0.0.3").card_key()
@@ -1069,7 +1172,7 @@ mod tests {
             fp_hex: "ab".repeat(32),
             ..placeholder("10.0.0.2")
         };
-        assert_eq!(pinned.card_key(), "ab".repeat(32));
+        assert_eq!(pinned.card_key().as_str(), "ab".repeat(32));
     }
 
     /// 64-hex fingerprint of one repeated digit — readable and distinct per letter.
@@ -1201,6 +1304,19 @@ mod tests {
         assert!(!seen.moved(&[&path]));
         KnownHosts::locked_at(&path, |k| (true, k.hosts.push(named("two")))).unwrap();
         assert!(seen.moved(&[&path]), "a save that grew the file");
+        // A save in the same clock tick at the same size: the file looks untouched.
+        let at = std::fs::metadata(&path).unwrap().modified().unwrap();
+        KnownHosts::locked_at(&path, |k| (true, k.hosts[1].name = "TWO".into())).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(at).unwrap();
+        assert!(seen.moved(&[&path]), "this process's own save");
+        assert!(!seen.moved(&[&path]));
+        // Another process's save, same tick and size: on unix the rename brings a new inode.
+        let bytes = std::fs::read(&path).unwrap();
+        crate::trust::write_atomic(&path, &bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(at).unwrap();
+        assert_eq!(seen.moved(&[&path]), cfg!(unix), "another process's save");
         std::fs::remove_file(&path).unwrap();
         assert!(seen.moved(&[&path]), "the file went");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -1335,6 +1451,8 @@ mod tests {
         let fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let mut k = KnownHosts {
             hosts: vec![KnownHost {
+                pq_pin: String::new(),
+                pq_confirmed: false,
                 name: "Desk".into(),
                 addr: "192.168.1.50".into(),
                 port: 9777,
@@ -1508,6 +1626,8 @@ mod tests {
         let (first, second) = (fp('c'), fp('a'));
         let mut k = KnownHosts {
             hosts: vec![KnownHost {
+                pq_pin: String::new(),
+                pq_confirmed: false,
                 name: "ENRICOS-DESKTOP (local)".into(),
                 addr: "127.0.0.1".into(),
                 port: 9777,

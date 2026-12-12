@@ -24,14 +24,19 @@ use crate::monitors::PhysicalMonitor;
 use crate::policy::Topology;
 use crate::{Compositor, Mode};
 use anyhow::{bail, Context, Result};
+use objc2_core_foundation::CFString;
 use objc2_core_graphics::{
     kCGNullDirectDisplay, CGBeginDisplayConfiguration, CGCancelDisplayConfiguration,
     CGCompleteDisplayConfiguration, CGConfigureDisplayMirrorOfDisplay, CGConfigureDisplayOrigin,
     CGConfigureOption, CGDisplayBounds, CGDisplayConfigRef, CGDisplayCopyDisplayMode,
-    CGDisplayIsActive, CGDisplayMirrorsDisplay, CGDisplayMode, CGDisplayModelNumber,
-    CGDisplayPixelsHigh, CGDisplayPixelsWide, CGDisplayVendorNumber, CGError,
+    CGDisplayIsActive, CGDisplayIsAsleep, CGDisplayMirrorsDisplay, CGDisplayMode,
+    CGDisplayModelNumber, CGDisplayPixelsHigh, CGDisplayPixelsWide, CGDisplayVendorNumber, CGError,
     CGGetActiveDisplayList, CGGetOnlineDisplayList, CGMainDisplayID,
 };
+use objc2_io_kit::{
+    kIOReturnSuccess, IOPMAssertionDeclareUserActivity, IOPMAssertionID, IOPMUserActiveType,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -183,6 +188,7 @@ fn head(
         },
         primary,
         enabled,
+        extent: None,
         managed: false,
     }
 }
@@ -190,7 +196,9 @@ fn head(
 /// A session's own screen: a virtual display at the asked mode. A rebuild at the same mode keeps
 /// the display it made; another mode changes it in place, or replaces it when the display
 /// refuses the mode. A `join` session shares the oldest live one. A display that can't be made
-/// falls back to a mirror of the main display, framed at the asked size.
+/// falls back to a mirror of another display ([`mirror_instead`]), framed at the asked size;
+/// with none, the session fails. A sleeping display is woken before a new display is made,
+/// never for a kept one.
 #[derive(Default)]
 pub(crate) struct OwnScreen {
     topology: Option<Topology>,
@@ -198,6 +206,7 @@ pub(crate) struct OwnScreen {
     slot: Option<u32>,
     join: bool,
     hdr: bool,
+    mm: Option<(u16, u16)>,
     live: Weak<Screen>,
 }
 
@@ -208,6 +217,10 @@ impl VirtualDisplay for OwnScreen {
 
     fn set_hdr(&mut self, on: bool) {
         self.hdr = on;
+    }
+
+    fn set_display_mm(&mut self, mm: Option<(u16, u16)>) {
+        self.mm = mm;
     }
 
     fn hdr(&self) -> bool {
@@ -248,7 +261,7 @@ impl VirtualDisplay for OwnScreen {
                     return Ok(output(screen, l.id, mode.millihz()));
                 }
                 let start = Instant::now();
-                match screen.change(mode) {
+                match screen.change(mode, self.mm) {
                     Ok(()) => {
                         tracing::info!(
                             display_id = l.id,
@@ -275,15 +288,19 @@ impl VirtualDisplay for OwnScreen {
             tracing::info!(display_id = l.id, "sharing the live virtual display");
             return Ok(output(screen, l.id, l.mode.2.saturating_mul(1000)));
         }
+        wake_displays();
         match self.make(mode) {
             Ok(out) => Ok(out),
             Err(e) => {
+                let Some(head) = list_monitors().ok().and_then(|h| mirror_instead(&h)) else {
+                    return Err(e.context("no display to mirror in place of the virtual display"));
+                };
                 tracing::warn!(
                     error = %format!("{e:#}"),
-                    "virtual display not created: mirroring the main display instead"
+                    display = %head,
+                    "virtual display not created: mirroring another display instead"
                 );
-                let mut mirror =
-                    crate::mirror::MirrorDisplay::new(Compositor::MacOs, main_display())?;
+                let mut mirror = crate::mirror::MirrorDisplay::new(Compositor::MacOs, head)?;
                 mirror.set_client_identity(self.client);
                 let mut out = mirror.create(mode)?;
                 // ScreenCaptureKit fits the display into the asked size, as a virtual display
@@ -316,6 +333,7 @@ impl OwnScreen {
             product: PRODUCT,
             serial,
             hdr: self.hdr,
+            mm: self.mm,
         })?;
         let id = display.id();
         settle(SETTLE, "come online", || {
@@ -326,7 +344,7 @@ impl OwnScreen {
             let head = read(id, 0);
             let listed = online().unwrap_or_default();
             format!(
-                "display {id} reads {}x{} active={} listed={listed:?}",
+                "display {id} reads {}x{} of {width}x{height} asked, active={} listed={listed:?}",
                 head.width, head.height, head.enabled
             )
         })?;
@@ -342,7 +360,7 @@ impl OwnScreen {
             None
         };
         let hdr = display.hdr();
-        let screen = Screen::new(display, restore, mode, self.slot, serial);
+        let screen = Screen::new(display, restore, mode, (self.client, self.slot), serial);
         let label = format!("{width}x{height}@{}", mode.refresh_hz);
         tracing::info!(display_id = id, mode = %label, ?topology, hdr, "virtual display created");
         crate::emit_display_event(crate::DisplayEvent::Created {
@@ -352,6 +370,9 @@ impl OwnScreen {
             refresh_hz: mode.refresh_hz,
         });
         self.live = Arc::downgrade(&screen);
+        if let Some(device) = crate::identity::device_of(self.client.map(hex::encode)) {
+            place_further(&device);
+        }
         Ok(output(screen, id, mode.millihz()))
     }
 }
@@ -392,6 +413,78 @@ fn serial(slot: Option<u32>, mode: Mode, hdr: bool, taken: &[u32]) -> u32 {
     serial
 }
 
+/// Light a sleeping display before a session builds a display on it: a sleeping display lists
+/// disabled and paints nothing to capture. A display still asleep after [`SETTLE`] is logged
+/// once, and the build goes on to its own errors.
+pub(crate) fn wake_displays() {
+    // Set while a display has not lit after a full wait, so builds after it skip the wait.
+    static GAVE_UP: AtomicBool = AtomicBool::new(false);
+    let start = Instant::now();
+    let warned = GAVE_UP.load(Ordering::Relaxed);
+    match wake(SETTLE, &GAVE_UP, any_asleep, declare_user_activity) {
+        Ok(true) => tracing::info!(
+            wake_ms = start.elapsed().as_millis() as u64,
+            "sleeping display woken for the session"
+        ),
+        Ok(false) => {}
+        Err(e) if !warned => {
+            tracing::warn!(error = %format!("{e:#}"), "display still asleep after the wake");
+        }
+        Err(_) => {}
+    }
+}
+
+/// `declare` once when `asleep` reads a sleeping display, then wait up to `limit` for every
+/// display to light: `Ok(true)` when they do, `Ok(false)` when none slept, an error when one
+/// still sleeps. After an error `gave_up` is set and the next call declares without waiting,
+/// so a display that never lights costs one wait. A call that finds none asleep clears it.
+fn wake(
+    limit: Duration,
+    gave_up: &AtomicBool,
+    asleep: impl Fn() -> bool,
+    declare: impl FnOnce(),
+) -> Result<bool> {
+    if !asleep() {
+        gave_up.store(false, Ordering::Relaxed);
+        return Ok(false);
+    }
+    declare();
+    let limit = if gave_up.load(Ordering::Relaxed) {
+        Duration::ZERO
+    } else {
+        limit
+    };
+    let lit = settle(limit, "wake", || !asleep());
+    gave_up.store(lit.is_err(), Ordering::Relaxed);
+    lit.map(|()| true)
+}
+
+/// Whether any online display sleeps. Not the main display alone: a session may mirror another
+/// display, and the `primary` arrangement makes a virtual display the main one.
+fn any_asleep() -> bool {
+    online()
+        .unwrap_or_default()
+        .into_iter()
+        .any(|id| CGDisplayIsAsleep(id))
+}
+
+/// Report a user at this Mac, which lights a sleeping display until the display-sleep timer
+/// runs out. The process keeps one assertion id and passes it back, so a call renews that
+/// assertion instead of adding one.
+fn declare_user_activity() {
+    static ID: Mutex<IOPMAssertionID> = Mutex::new(0);
+    let mut id = ID.lock().unwrap_or_else(|e| e.into_inner());
+    let name = CFString::from_static_str("Punktfunk display wake");
+    // SAFETY: `name` is a live CFString for the call, which copies what it keeps, and `id`
+    // points at the locked static, which the call reads and writes before it returns.
+    let rc = unsafe {
+        IOPMAssertionDeclareUserActivity(Some(&name), IOPMUserActiveType::Local, &mut *id)
+    };
+    if rc != kIOReturnSuccess {
+        tracing::warn!(code = rc, "user activity not declared");
+    }
+}
+
 /// Poll `done` until it holds, for at most `limit`.
 fn settle(limit: Duration, what: &str, done: impl Fn() -> bool) -> Result<()> {
     let start = Instant::now();
@@ -421,7 +514,7 @@ impl Screen {
         display: Display,
         restore: Option<Restore>,
         mode: Mode,
-        slot: Option<u32>,
+        (client, slot): (Option<[u8; 32]>, Option<u32>),
         serial: u32,
     ) -> Arc<Screen> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -436,6 +529,7 @@ impl Screen {
             entry,
             id,
             mode: (mode.width, mode.height, mode.refresh_hz),
+            client,
             slot,
             serial,
             screen: Arc::downgrade(&screen),
@@ -443,13 +537,13 @@ impl Screen {
         screen
     }
 
-    /// Change the display to `mode` where it stands, then mirror again each head the change
-    /// let go.
-    fn change(&self, mode: Mode) -> Result<()> {
+    /// Change the display to `mode` where it stands, for a picture `mm` large on the client,
+    /// then mirror again each head the change let go.
+    fn change(&self, mode: Mode, mm: Option<(u16, u16)>) -> Result<()> {
         let display = self.display.lock().unwrap_or_else(|e| e.into_inner());
         let display = display.as_ref().context("the display is gone")?;
         let (id, width, height) = (display.id(), mode.width, mode.height);
-        if !display.apply(width, height, f64::from(mode.millihz()) / 1000.0)? {
+        if !display.apply(width, height, f64::from(mode.millihz()) / 1000.0, mm)? {
             bail!("the display refused {width}x{height}");
         }
         settle(SETTLE, "take the mode", || {
@@ -530,6 +624,8 @@ struct Live {
     entry: u64,
     id: u32,
     mode: (u32, u32, u32),
+    /// The identity the display was made for: a further screen's own, not its device's.
+    client: Option<[u8; 32]>,
     slot: Option<u32>,
     serial: u32,
     screen: Weak<Screen>,
@@ -564,7 +660,7 @@ pub(crate) fn snapshot() -> Vec<crate::registry::DisplayInfo> {
                 group: 1,
                 display_index: idx as u32,
                 position: (origin.x as i32, origin.y as i32),
-                scale: 1.0,
+                scale: read(l.id, 0).scale,
                 identity_slot: l.slot,
                 topology: topology.clone(),
             }
@@ -630,6 +726,75 @@ impl Restore {
             Ok(()) => tracing::info!(mirrors = ?self.mirrors, "display arrangement restored"),
             Err(e) => tracing::warn!(error = %format!("{e:#}"), "display arrangement not restored"),
         }
+    }
+}
+
+/// Move each live further screen of `device` (hex) beside that device's first screen as the
+/// client's monitors sit ([`crate::client_screens::place_screens`]), clear of every other
+/// display. Nothing moves without the first screen or the client's screen list.
+pub fn place_further(device: &str) {
+    use crate::client_screens::{place_screens, Spot};
+    let Some(asks) = crate::client_screens::noted(device) else {
+        return;
+    };
+    // (display, the client's number for its screen) for each live display of `device`.
+    let ours: Vec<(u32, u8)> = (live().into_iter())
+        .filter(|l| l.screen.strong_count() > 0)
+        .filter_map(|l| {
+            let (owner, index) = crate::identity::screen_of(l.client.map(hex::encode))?;
+            (owner == device).then_some((l.id, index))
+        })
+        .collect();
+    let shown = |index: u8| ours.iter().find(|o| o.1 == index).map(|o| o.0);
+    let Some(first) = shown(0) else {
+        return;
+    };
+    let rect = |id: u32| {
+        let b = CGDisplayBounds(id);
+        let (x, y) = (b.origin.x as i32, b.origin.y as i32);
+        crate::layout::Rect {
+            x,
+            y,
+            w: b.size.width as i32,
+            h: b.size.height as i32,
+        }
+    };
+    let spots: Vec<Spot> = (asks.iter())
+        .map(|a| match shown(a.index) {
+            Some(id) if id == first => Spot::At(rect(id)),
+            Some(id) => Spot::Size(rect(id).w, rect(id).h),
+            None => Spot::Unbuilt,
+        })
+        .collect();
+    let mine = |id: &u32| ours.iter().any(|o| o.0 == *id);
+    let others: Vec<_> = (active().unwrap_or_default().into_iter())
+        .filter(|id| !mine(id))
+        .map(rect)
+        .collect();
+    let placed = place_screens(&asks, &spots, &others);
+    let moves: Vec<(u32, i32, i32)> = (asks.iter().zip(&placed))
+        .filter_map(|(a, p)| {
+            let id = shown(a.index).filter(|&id| id != first)?;
+            let p = p.as_ref()?;
+            Some((id, p.x, p.y)).filter(|_| (p.x, p.y) != (rect(id).x, rect(id).y))
+        })
+        .collect();
+    if moves.is_empty() {
+        return;
+    }
+    let result = configure(|cfg| {
+        for &(id, x, y) in &moves {
+            // SAFETY: `cfg` is the open configuration `configure` passes in.
+            check(unsafe { CGConfigureDisplayOrigin(cfg, id, x, y) })?;
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => tracing::info!(
+            ?moves,
+            "further screens placed as the client's monitors sit"
+        ),
+        Err(e) => tracing::warn!(error = %format!("{e:#}"), "further screens not placed"),
     }
 }
 
@@ -711,6 +876,14 @@ fn primary_origins(origins: &[(u32, i32, i32)], ours: u32) -> Option<Vec<(u32, i
             .map(|&(id, x, y)| (id, x - ox, y - oy))
             .collect(),
     )
+}
+
+/// The head a session mirrors when its own display can't be made: the main display, else the
+/// first lit one. Never one of ours: a Mac with no monitor lists only the display that failed.
+fn mirror_instead(heads: &[PhysicalMonitor]) -> Option<String> {
+    (heads.iter().filter(|h| h.enabled && !h.managed))
+        .min_by_key(|h| !h.primary)
+        .map(|h| h.connector.clone())
 }
 
 /// The heads `exclusive` makes mirrors of `ours`: what it would darken elsewhere.
@@ -822,6 +995,75 @@ mod tests {
         assert_eq!(exclusive_mirrors(&heads, 9, &["4".into()]), [3]);
     }
 
+    /// The fallback mirrors the main display, else another lit one, and never ours: on a Mac
+    /// with no monitor, the failed display is the main one and the only one listed.
+    #[test]
+    fn the_fallback_never_mirrors_our_own_display() {
+        let mut ours = head(93, (0.0, 0.0), (1920, 810), 1920, 60.0, true, true);
+        ours.managed = true;
+        assert_eq!(mirror_instead(std::slice::from_ref(&ours)), None);
+        let side = head(4, (1920.0, 0.0), (3024, 1964), 1512, 120.0, false, true);
+        let dark = head(5, (-1920.0, 0.0), (1920, 1080), 1920, 60.0, false, false);
+        let heads = [dark, ours, side.clone()];
+        assert_eq!(mirror_instead(&heads).as_deref(), Some("4"));
+        let main = head(3, (0.0, 0.0), (5120, 1440), 5120, 240.0, true, true);
+        assert_eq!(mirror_instead(&[side, main]).as_deref(), Some("3"));
+    }
+
+    /// An awake display declares nothing. A sleeping one declares once, whether it lights or not.
+    #[test]
+    fn a_sleeping_display_is_woken_once() {
+        use std::cell::Cell;
+        let (limit, gave_up) = (Duration::from_millis(60), AtomicBool::new(false));
+        let awake = wake(
+            limit,
+            &gave_up,
+            || false,
+            || panic!("declared for an awake display"),
+        );
+        assert!(!awake.unwrap());
+
+        let (reads, declared) = (Cell::new(0), Cell::new(0));
+        let lights = || {
+            reads.set(reads.get() + 1);
+            reads.get() <= 2
+        };
+        assert!(wake(limit, &gave_up, lights, || declared.set(declared.get() + 1)).unwrap());
+        assert_eq!(declared.get(), 1);
+
+        declared.set(0);
+        assert!(wake(
+            limit,
+            &gave_up,
+            || true,
+            || declared.set(declared.get() + 1)
+        )
+        .is_err());
+        assert_eq!(declared.get(), 1);
+    }
+
+    /// After one full wait runs out, a display that stays asleep costs no further wait until a
+    /// call finds every display awake.
+    #[test]
+    fn a_display_that_never_lights_is_waited_for_once() {
+        let (limit, gave_up) = (Duration::from_millis(200), AtomicBool::new(false));
+        let start = Instant::now();
+        assert!(wake(limit, &gave_up, || true, || {}).is_err());
+        assert!(start.elapsed() >= limit);
+
+        let start = Instant::now();
+        assert!(wake(limit, &gave_up, || true, || {}).is_err());
+        assert!(start.elapsed() < limit, "the second build waits again");
+
+        assert!(!wake(limit, &gave_up, || false, || {}).unwrap());
+        let start = Instant::now();
+        assert!(wake(limit, &gave_up, || true, || {}).is_err());
+        assert!(
+            start.elapsed() >= limit,
+            "a fresh sleep is waited for again"
+        );
+    }
+
     /// Reads this Mac's displays: no permission, no change to any of them.
     #[test]
     #[ignore = "needs a Mac with a display"]
@@ -855,6 +1097,14 @@ mod tests {
         let first = screen.create(mode(1280, 720)).expect("create");
         let id = first.cg_display.expect("display id");
         assert_eq!(first.preferred_mode.map(|m| (m.0, m.1)), Some((1280, 720)));
+        let ours = list_monitors()
+            .expect("list")
+            .into_iter()
+            .find(|h| h.connector == id.to_string());
+        assert!(
+            ours.expect("listed").managed,
+            "the console hides it as one of ours"
+        );
         let again = screen.create(mode(1280, 720)).expect("same mode");
         assert_eq!(
             again.cg_display,
@@ -893,5 +1143,59 @@ mod tests {
         drop(joined);
         assert!(!listed(id2));
         assert!(live().is_empty());
+    }
+
+    /// Makes a display for a 12.9-inch tablet, changes its mode in place, once for a smaller
+    /// picture on the same glass, then makes one for a 27-inch 1080p monitor: a dense mode
+    /// draws two pixels to a point, the others one. Needs the SkyLight route. Changes the
+    /// desktop for a few seconds.
+    #[test]
+    #[ignore = "adds a display to this Mac's desktop"]
+    fn a_dense_panel_gets_two_pixels_to_a_point() {
+        if !creates_displays() {
+            return;
+        }
+        let own = |mm| OwnScreen {
+            topology: Some(Topology::Extend),
+            mm,
+            ..OwnScreen::default()
+        };
+        // `screen`'s output at `width`x`height`, its pixels to a point and its points.
+        let head = |screen: &mut OwnScreen, width, height| {
+            let mode = Mode {
+                width,
+                height,
+                refresh_hz: 60,
+                refresh_mhz: 60_000,
+            };
+            let out = screen.create(mode).expect("create");
+            let id = out.cg_display.expect("display id");
+            assert_eq!(
+                out.preferred_mode.map(|m| (m.0, m.1)),
+                Some((width, height))
+            );
+            let points = CGDisplayBounds(id).size;
+            let points = (points.width as u32, points.height as u32);
+            (out, read(id, 0).scale, points)
+        };
+        let mut tablet = own(Some((262, 197)));
+        let (first, scale, points) = head(&mut tablet, 2732, 2048);
+        assert_eq!((scale, points), (2.0, (1366, 1024)));
+        let (smaller, scale, points) = head(&mut tablet, 2048, 1536);
+        assert_eq!(smaller.cg_display, first.cg_display, "changed in place");
+        assert_eq!((scale, points), (2.0, (1024, 768)));
+        // A window of 1600x1200 on that glass is as dense as the glass: at the first size the
+        // same pixels read 1.
+        tablet.set_display_mm(Some((153, 115)));
+        let (window, scale, points) = head(&mut tablet, 1600, 1200);
+        assert_eq!(window.cg_display, first.cg_display, "changed in place");
+        assert_eq!((scale, points), (2.0, (800, 600)));
+        tablet.set_display_mm(Some((262, 197)));
+        let (coarse, scale, points) = head(&mut tablet, 1366, 1024);
+        assert_eq!(coarse.cg_display, first.cg_display, "changed in place");
+        assert_eq!((scale, points), (1.0, (1366, 1024)));
+        drop((first, smaller, window, coarse));
+        let (_desk, scale, points) = head(&mut own(Some((598, 336))), 1920, 1080);
+        assert_eq!((scale, points), (1.0, (1920, 1080)));
     }
 }

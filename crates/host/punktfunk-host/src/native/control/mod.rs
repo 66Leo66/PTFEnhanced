@@ -144,6 +144,15 @@ fn refute_on_dead_windows(
     }
 }
 
+/// A report window that showed loss: an ask landed in it, a frame died in it, or its lost
+/// shards fell at the frames' heads or tails. A client whose frames lean on confirmed
+/// references asks for nothing when one dies, so the dead frame's own share has to count.
+fn window_shows_loss(unrecovered_run: u32, fb: &Feedback) -> bool {
+    unrecovered_run > 0
+        || fb.dead_ppm > 0
+        || punktfunk_core::abr::shows_loss_shape(fb.head, fb.mid, fb.tail, fb.sock_drops)
+}
+
 /// A probe's target, the bring-up ramp's steps included, under 0.9 `L_hard` when a port is
 /// known. The result reports what was offered, so a bounded round says so itself.
 fn probe_bound(target_kbps: u32, ports: crate::send_pacing::Ports) -> u32 {
@@ -550,6 +559,7 @@ impl ControlTask {
             (!punktfunk_core::transport::shared::offload_pinned()).then(|| OffloadGuard {
                 switch: task.shared.offload_switch.clone(),
                 over: 0,
+                send_dropped: 0,
             });
         let mut link_tick = tokio::time::interval(std::time::Duration::from_secs(60));
         link_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -657,7 +667,10 @@ impl ControlTask {
             // Encode loop coalesces: a wedge fires several requests before the IDR lands.
             tracing::debug!("client requested keyframe (decode recovery)");
             self.link.note_keyframe_req();
-            task.ends.keyframe_tx.send(())?;
+            // The frame a keyframe ask names is the anchor that did not repair the client.
+            task.ends
+                .keyframe_tx
+                .send(fb.invalidate.map(|(first, _)| first))?;
             poke_capture(&task.shared.arrival_poke);
         } else if let Some((first, last)) = fb.invalidate {
             // Encode loop falls back to a coalesced IDR when the range is too old or the
@@ -688,19 +701,17 @@ impl ControlTask {
 
     /// A report window, newly closed: the offload guard, the dead-window refutation, the loss
     /// and link notes, adaptive FEC, the delivery count, then the share of the path this
-    /// session is on. Link health reads the dead frames' share too; the guard and FEC read
-    /// `loss_ppm` alone ([`Feedback::dead_ppm`]).
+    /// session is on. Link health and the hold on confirmed references read the dead frames'
+    /// share too; the guard and FEC read `loss_ppm` alone ([`Feedback::dead_ppm`]).
     async fn on_report_window(&mut self, fb: &Feedback) -> Step {
         // Before FEC: the send mode is not FEC's business, pinned or adaptive.
         if let Some(g) = self.offload_guard.as_mut() {
-            g.on_report(fb.loss_ppm);
+            g.on_report(fb.loss_ppm, self.task.counters.link.send_dropped());
         }
         let unrecovered_run = self.unrecovered.report(std::time::Instant::now());
         let shared = &self.task.shared;
         refute_on_dead_windows(&shared.refuted, unrecovered_run, fb);
-        if unrecovered_run > 0
-            || punktfunk_core::abr::shows_loss_shape(fb.head, fb.mid, fb.tail, fb.sock_drops)
-        {
+        if window_shows_loss(unrecovered_run, fb) {
             shared.lossy_window.store(true, Ordering::Relaxed);
         }
         let lost_ppm = fb.loss_ppm.saturating_add(fb.dead_ppm).min(1_000_000);
@@ -922,8 +933,8 @@ impl ControlTask {
         }
     }
 
-    /// A grant change. Clearing `clip_enabled` only stops host→client: the selection this
-    /// device installed stays on the host clipboard until `SetEnabled(false)` drops it.
+    /// A grant change. Without CLIPBOARD the device's selection leaves the host clipboard; every
+    /// clipboard gate reads the live grant itself (`pf_clipboard::sync_permitted`).
     async fn on_access(&mut self, update: Option<punktfunk_core::quic::AccessUpdate>) -> Step {
         let Some(u) = update else {
             self.closed.access = true;
@@ -935,14 +946,13 @@ impl ControlTask {
         self.send(&u).await
     }
 
-    /// A host clipboard offer, forwarded only while sync is on: a race with a just-received
-    /// disable would leak a stale offer.
+    /// A host clipboard offer, forwarded only while sync is permitted, read at send time.
     async fn on_host_clip_offer(&mut self, offer: Option<ClipOffer>) -> Step {
         let Some(offer) = offer else {
             self.closed.clip_offer = true;
             return Ok(());
         };
-        if self.task.clip_enabled.load(Ordering::SeqCst) {
+        if pf_clipboard::sync_permitted(&self.task.session_grants, &self.task.clip_enabled) {
             self.send(&offer).await?;
         }
         Ok(())
@@ -1073,12 +1083,6 @@ fn resolve_clip_control(
     }
 }
 
-/// LIVE CLIPBOARD grant ANDed with the last resolved sync state. Both are
-/// read at offer time so a mid-session revoke closes this direction too.
-fn clip_offer_permitted(grants: u32, clip_enabled: bool) -> bool {
-    grants & punktfunk_core::quic::GRANT_CLIPBOARD != 0 && clip_enabled
-}
-
 /// An edge off the control stream joins the datagram plane's queue: the same grant gate
 /// and count, and a press drops when the input thread is behind. A release and a typed
 /// character wait up to [`MUST_ARRIVE_WAIT`] for room: a lost release holds the key down,
@@ -1129,7 +1133,8 @@ async fn offer_edge(
 /// wait for room outlasts both. Longer, and the session is gone anyway.
 const MUST_ARRIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Fire the stream loop's capture poke, so a recovery ask goes out this tick, not the next.
+/// Fire the stream loop's capture poke, so a recovery ask ends the tick's wait, unless a tick
+/// carried an ask less than a poke window ago (`send_pacing::ASK_EVERY`).
 fn poke_capture(poke: &super::wiring::ArrivalPoke) {
     let poke = poke.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(poke) = poke {
@@ -1149,17 +1154,22 @@ const OFFLOAD_LOSS_WINDOWS: u8 = 2;
 /// super-buffers that leave at NIC line rate; where the path's bottleneck sits below that,
 /// the train overruns a queue the one-packet sends did not. Nothing on the host predicts that
 /// path, so the client's own loss reports decide, and the verdict is sticky for the session:
-/// the send mode never oscillates mid-stream.
+/// the send mode never oscillates mid-stream. Packets the host's own send path refused never
+/// reached the path, so a window that lost those is no verdict on it.
 struct OffloadGuard {
     /// Cleared to downshift; the media sender reads it per send.
     switch: std::sync::Arc<std::sync::atomic::AtomicBool>,
     over: u8,
+    /// The host's refused packets as of the last window.
+    send_dropped: u64,
 }
 
 impl OffloadGuard {
-    /// One report window. Built only when the offload is not pinned by `PUNKTFUNK_GSO`.
-    fn on_report(&mut self, loss_ppm: u32) {
-        if loss_ppm < OFFLOAD_LOSS_PPM {
+    /// One report window, with the host's cumulative refused packets. Built only when the
+    /// offload is not pinned by `PUNKTFUNK_GSO`.
+    fn on_report(&mut self, loss_ppm: u32, send_dropped: u64) {
+        let refused = std::mem::replace(&mut self.send_dropped, send_dropped) != send_dropped;
+        if loss_ppm < OFFLOAD_LOSS_PPM || refused {
             self.over = 0;
             return;
         }
@@ -1213,6 +1223,7 @@ pub(crate) mod tests {
                 OffloadGuard {
                     switch: switch.clone(),
                     over: 0,
+                    send_dropped: 0,
                 },
                 switch,
             )
@@ -1220,28 +1231,38 @@ pub(crate) mod tests {
         // Loss under the threshold never downshifts, however long it runs.
         let (mut g, sw) = mk();
         for _ in 0..100 {
-            g.on_report(OFFLOAD_LOSS_PPM - 1);
+            g.on_report(OFFLOAD_LOSS_PPM - 1, 0);
         }
         assert!(sw.load(Ordering::Relaxed));
         // One window over is not enough; the second takes the offload away.
         let (mut g, sw) = mk();
-        g.on_report(OFFLOAD_LOSS_PPM);
+        g.on_report(OFFLOAD_LOSS_PPM, 0);
         assert!(sw.load(Ordering::Relaxed));
-        g.on_report(OFFLOAD_LOSS_PPM);
+        g.on_report(OFFLOAD_LOSS_PPM, 0);
         assert!(!sw.load(Ordering::Relaxed));
         // A clean window between two bad ones resets the run: an isolated burst is no verdict.
         let (mut g, sw) = mk();
-        g.on_report(OFFLOAD_LOSS_PPM);
-        g.on_report(0);
-        g.on_report(OFFLOAD_LOSS_PPM);
+        g.on_report(OFFLOAD_LOSS_PPM, 0);
+        g.on_report(0, 0);
+        g.on_report(OFFLOAD_LOSS_PPM, 0);
         assert!(sw.load(Ordering::Relaxed));
-        g.on_report(OFFLOAD_LOSS_PPM);
+        g.on_report(OFFLOAD_LOSS_PPM, 0);
+        assert!(!sw.load(Ordering::Relaxed));
+        // Loss the host's own send path produced is no verdict, however long it runs; once
+        // the refusals stop, the same loss is the path's again.
+        let (mut g, sw) = mk();
+        for refused in 1..=100 {
+            g.on_report(1_000_000, refused);
+        }
+        assert!(sw.load(Ordering::Relaxed));
+        g.on_report(OFFLOAD_LOSS_PPM, 100);
+        g.on_report(OFFLOAD_LOSS_PPM, 100);
         assert!(!sw.load(Ordering::Relaxed));
     }
     use punktfunk_core::quic::{
         CLIP_FLAG_FILES, CLIP_POLICY_FILES, CLIP_POLICY_TEXT, CLIP_REASON_BACKEND_UNAVAILABLE,
         CLIP_REASON_NOT_PERMITTED, CLIP_REASON_NO_FILES, CLIP_REASON_OK,
-        CLIP_REASON_POLICY_DISABLED, GRANT_ALL, GRANT_CLIPBOARD,
+        CLIP_REASON_POLICY_DISABLED,
     };
 
     /// A probe into a 1 GbE port is served at 900 Mbit/s at most; unknown ports bound nothing.
@@ -1252,6 +1273,25 @@ pub(crate) mod tests {
         assert_eq!(probe_bound(1_200_000, gbe), 900_000);
         assert_eq!(probe_bound(50_000, gbe), 50_000);
         assert_eq!(probe_bound(1_200_000, Default::default()), 1_200_000);
+    }
+
+    /// A frame that died counts with or without an ask: on confirmed references the client
+    /// skips it and asks for nothing. Loss that parity repaired does not count.
+    #[test]
+    fn a_dead_frame_makes_a_lossy_window_without_an_ask() {
+        let dead = Feedback {
+            dead_ppm: 1_000,
+            ..Feedback::default()
+        };
+        let repaired = Feedback {
+            loss_ppm: 5_000,
+            mid: 6,
+            ..Feedback::default()
+        };
+        assert!(window_shows_loss(0, &dead));
+        assert!(window_shows_loss(1, &Feedback::default()), "an ask landed");
+        assert!(!window_shows_loss(0, &repaired));
+        assert!(!window_shows_loss(0, &Feedback::default()));
     }
 
     /// Two report windows running with an RFI ask in each refute an unmeasured link; one
@@ -1806,17 +1846,6 @@ pub(crate) mod tests {
             resolve_clip_control(Some(both), true, true, ON),
             (true, both, CLIP_REASON_OK)
         );
-    }
-
-    #[test]
-    fn clip_offer_needs_the_live_grant() {
-        assert!(clip_offer_permitted(GRANT_ALL, true));
-
-        assert!(!clip_offer_permitted(GRANT_ALL & !GRANT_CLIPBOARD, true));
-        assert!(!clip_offer_permitted(0, true));
-
-        assert!(!clip_offer_permitted(GRANT_ALL & !GRANT_CLIPBOARD, false));
-        assert!(!clip_offer_permitted(GRANT_ALL, false));
     }
 
     /// The bring-up exemption is bounded twice: the step has to be short, and

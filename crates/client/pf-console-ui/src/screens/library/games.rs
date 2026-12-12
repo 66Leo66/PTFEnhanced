@@ -29,8 +29,6 @@ use pf_client_core::profiles::ProfilePick;
 use skia_safe::{Canvas, Rect};
 use std::cell::RefCell;
 
-/// Recently played shows at most this many.
-const RECENT_MAX: usize = 12;
 // Design units. A band is its heading, its row, then air.
 const HEADING_H: f64 = 30.0;
 const BAND_AIR: f64 = 22.0;
@@ -194,7 +192,9 @@ impl LibraryScreen {
     }
 
     /// The bands with something in them, in order; `.1` of them sit above the field. Until
-    /// the list is ready only Desktops, which needs no list, shows.
+    /// the list is ready only Desktops, which needs no list, shows. What Recently played and
+    /// Favorites hold is `pf_client_core::library_rows`'s rule. Runs at least once a frame,
+    /// so each band is one pass over the titles.
     pub(super) fn bands(&self, ctx: &Ctx) -> (Vec<Band>, usize) {
         let mut out = Vec::new();
         let mut before = None;
@@ -224,26 +224,19 @@ impl LibraryScreen {
                         .map(|h| Item::Desktop(Box::new(h.clone())))
                         .collect()
                 }
-                Section::Recent => {
-                    let mut played: Vec<(u64, usize)> = (self.games.iter().enumerate())
-                        .filter(|(_, g)| !g.leads())
-                        .filter_map(|(i, g)| Some((g.stats.as_ref()?.last_played_unix_ms, i)))
-                        .filter(|&(at, _)| at > 0)
-                        .collect();
-                    played.sort_by_key(|&(at, _)| std::cmp::Reverse(at));
-                    (played.into_iter().take(RECENT_MAX))
-                        .map(|(_, i)| Item::Game(i))
-                        .collect()
-                }
-                Section::Favorites => {
-                    // The shelf's sort, then what a band keeps out of the grid.
-                    let mut marked: Vec<usize> = (0..self.games.len())
-                        .filter(|&i| favorites.contains(&self.games[i].id))
-                        .collect();
-                    marked.sort_by_key(|i| self.view.iter().position(|v| v == i));
-                    marked.sort_by_key(|i| !self.view.contains(i));
-                    marked.into_iter().map(Item::Game).collect()
-                }
+                Section::Recent => pf_client_core::library_rows::recent(&self.games[..], |_| true)
+                    .into_iter()
+                    .map(Item::Game)
+                    .collect(),
+                Section::Favorites => pf_client_core::library_rows::favorites(
+                    &self.games[..],
+                    self.sort,
+                    &favorites,
+                    |_| true,
+                )
+                .into_iter()
+                .map(Item::Game)
+                .collect(),
                 Section::Launchers => (0..self.games.len())
                     .filter(|&i| self.games[i].launcher)
                     .map(Item::Game)
@@ -450,7 +443,7 @@ impl LibraryScreen {
                         Item::Desktop(h) => fx.options(CardMenu::for_host(h)),
                         Item::Game(i) => {
                             let g = &self.games[*i];
-                            let cover = self.art.get(&g.id).cloned();
+                            let cover = self.covers.art.get(&g.id).cloned();
                             fx.options(CardMenu::for_game(&self.host, g, cover));
                         }
                         Item::Collection(_) => return Some(Some(MenuPulse::Boundary)),
@@ -477,7 +470,7 @@ impl LibraryScreen {
         let c = &self.collections[c];
         let mut shelf = LibraryScreen::new(&self.host);
         shelf.set_filter(c.key.clone(), c.label.clone());
-        shelf.adopt_art(self.art.clone());
+        shelf.adopt_art(self.covers.art.clone());
         fx.push(Screen::Library(shelf));
     }
 
@@ -486,7 +479,7 @@ impl LibraryScreen {
     fn apply_pill(&mut self, i: usize, ctx: &mut Ctx, fx: &mut Outbox) -> Option<MenuPulse> {
         match Pill::all(true)[i] {
             Pill::Search => {
-                let search = super::super::search::SearchScreen::new(&self.host, &self.art);
+                let search = super::super::search::SearchScreen::new(&self.host, &self.covers.art);
                 fx.push(crate::screens::Screen::Search(search));
                 Some(MenuPulse::Confirm)
             }
@@ -668,10 +661,13 @@ impl LibraryScreen {
         }
     }
 
-    /// The legend off the field; `None` on it.
+    /// The legend off the field; `None` on it. Only a band zone needs the bands.
     pub(super) fn zone_hints(&self, ctx: &Ctx) -> Option<Vec<Hint>> {
         use pf_l10n::{client as m, common as c};
-        let (bands, _) = self.bands(ctx);
+        let bands = match self.zone {
+            Zone::Band { .. } => self.bands(ctx).0,
+            _ => Vec::new(),
+        };
         let ok = match self.zone {
             Zone::Grid => return None,
             Zone::Bar(_) => c::common_select(),
@@ -834,7 +830,7 @@ impl LibraryScreen {
                         }
                         Item::Collection(c) => {
                             let c = &self.collections[*c];
-                            paint_tile(canvas, ui, fonts, c, &self.games, &self.art, slot, k)
+                            paint_tile(canvas, ui, fonts, c, &self.games, &self.covers.art, slot, k)
                         }
                     }
                 })
@@ -859,7 +855,7 @@ impl LibraryScreen {
             )
     }
 
-    /// A card in a band; Recently played captions it with when it was played.
+    /// A card in a band; on Recently played its meta line ends with when it was played.
     #[allow(clippy::too_many_arguments)]
     fn band_card(
         &self,
@@ -875,18 +871,18 @@ impl LibraryScreen {
     ) {
         let g = &self.games[i];
         let played = g.stats.as_ref().map_or(0, |s| s.last_played_unix_ms);
-        let caption = (section == Section::Recent && played > 0).then(|| {
+        let stat = (section == Section::Recent && played > 0).then(|| {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64);
             crate::library::ago(now.saturating_sub(played))
         });
+        let meta = card::meta(g, &self.host.name, stat.as_deref());
         let card = Card {
             game: g,
-            art: self.art.get(&g.id),
+            art: self.covers.art.get(&g.id),
             title: &g.title,
-            host: &self.host,
-            caption: caption.as_deref(),
+            meta: &meta,
             focused: self.zone == z && !self.quiet,
         };
         card.paint(canvas, ui, fonts, slot, ch, k, 1.0);
@@ -956,12 +952,12 @@ fn draw_host_pill(
     );
 }
 
-/// A band's row height at grid poster height `ch`. Recently played holds a caption line.
+/// A band's row height at grid poster height `ch`: a poster band's is the grid's card.
 fn row_h(band: &Band, ch: f64, k: f64) -> f64 {
     match band.section {
         Section::Desktops => DESK_H * k,
         Section::Collections => TILE_H * k,
-        s => ch + card::text_h(s == Section::Recent) * k,
+        _ => ch + card::text_h() * k,
     }
 }
 
@@ -1112,8 +1108,10 @@ impl ScreenView for CustomizeScreen {
         let rows: Vec<RowSpec> = crate::library::sections(&ctx.settings.library_sections)
             .iter()
             .enumerate()
-            .map(|(i, (s, on))| {
-                RowSpec::toggle(s.label(), *on).with_handle(self.held && i == self.list.cursor)
+            // A held section moves: its id goes with it.
+            .map(|(i, (s, on))| RowSpec {
+                id: Some(s.id().into()),
+                ..RowSpec::toggle(s.label(), *on).with_handle(self.held && i == self.list.cursor)
             })
             .collect();
         self.list
@@ -1128,18 +1126,27 @@ impl ScreenView for CustomizeScreen {
         pf_l10n::client::player_library_sections().into()
     }
 
-    fn press(&mut self) {
-        self.list.dip();
-    }
-
-    fn pan(&mut self, p: Pointer) -> bool {
-        self.list.pan(p)
+    fn list(&self) -> Option<&MenuList> {
+        Some(&self.list)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every poster band stands as tall as a grid card, Recently played's figure included.
+    #[test]
+    fn a_poster_band_is_one_card_tall() {
+        let band = |section| Band {
+            section,
+            items: Vec::new(),
+        };
+        let (ch, k) = (240.0, 1.5);
+        for s in [Section::Recent, Section::Favorites, Section::Launchers] {
+            assert_eq!(row_h(&band(s), ch, k), ch + card::text_h() * k, "{s:?}");
+        }
+    }
 
     /// OK picks a row up, Down carries it, OK sets it down; Left hides the section.
     /// Each step lands in `library_sections` in the Mac's format.

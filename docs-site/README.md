@@ -35,16 +35,34 @@ the two commands above.
 
 ## Install commands and ports
 
-`src/data/platforms.json` is a byte-identical snapshot of the repo-root
-[`data/platforms.json`](../data/platforms.json) — the single source for install commands, repo
+`src/data/platforms.json` is a byte-identical snapshot of
+[`packaging/platforms.json`](../packaging/platforms.json) — the single source for install commands, repo
 URLs, port facts and the Sunshine/Apollo/Vibeshine conflict facts. The `<Install platform="…" />`
 and `<Ports />` MDX components (`src/components/platforms.tsx`) render from it, so no page restates
 a command or a port. It's a snapshot for the same reason as `openapi.json` (the Docker build context
 is this directory alone), and the same `docs-drift` job fails unless it matches:
 
 ```sh
-cp data/platforms.json docs-site/src/data/platforms.json   # from the repo root, after editing the canonical file
+cp packaging/platforms.json docs-site/src/data/platforms.json   # from the repo root, after editing the canonical file
 ```
+
+## Diagrams
+
+A `mermaid` fence becomes an inline SVG at build time (`source.config.ts`, rendered by
+`beautiful-mermaid`), so a page ships no diagram library and the picture follows light and dark.
+The fence's info string is the caption and the accessible name; a fence without one, or one that
+does not parse, fails the build.
+
+````md
+```mermaid A frame, from the host's GPU to the client's screen
+graph LR
+  CAP[Capture] --> ENC[Encode] --> TX[Send]
+```
+````
+
+Flowcharts (`graph LR` / `graph TD`, with `subgraph`) and `sequenceDiagram` lay out well. Keep a
+graph to one direction and about 780 px: five short boxes across, or go top-down. A wider one
+scrolls. A sequence label longer than the gap between two participants is clipped.
 
 ## Develop
 

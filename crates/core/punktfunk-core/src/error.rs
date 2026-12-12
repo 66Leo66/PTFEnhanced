@@ -75,7 +75,9 @@ pub enum PunktfunkStatus {
     RejectedSeatOccupied = -35,
     RejectedSeatUnavailable = -36,
     RejectedProfileLocked = -37,
-    RejectedUnpaired = -38,
+    RejectedPairAgain = -38,
+    RejectedHostNeedsUpdate = -39,
+    RejectedUnpaired = -40,
     Panic = -99,
 }
 
@@ -112,6 +114,8 @@ impl PunktfunkError {
                     R::SeatOccupied => PunktfunkStatus::RejectedSeatOccupied,
                     R::SeatUnavailable => PunktfunkStatus::RejectedSeatUnavailable,
                     R::ProfileLocked => PunktfunkStatus::RejectedProfileLocked,
+                    R::PairAgain => PunktfunkStatus::RejectedPairAgain,
+                    R::HostNeedsUpdate => PunktfunkStatus::RejectedHostNeedsUpdate,
                     R::Unpaired => PunktfunkStatus::RejectedUnpaired,
                 }
             }

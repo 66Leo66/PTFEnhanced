@@ -194,6 +194,24 @@ fn engine_vectors() {
     }
 }
 
+/// A PlayStation shape button is named by a message, so it reads in the player's language.
+/// A lettered button is its letter in every language.
+#[test]
+fn a_shape_button_is_named_in_the_players_language() {
+    let chords = |c| {
+        let pad = pf_l10n::with_language("en-XA", || groups(c, true).pop().unwrap());
+        let keys = pad.items.into_iter().filter_map(|i| match i.keys {
+            Keys(k) => Some(k),
+            _ => None,
+        });
+        keys.collect::<Vec<_>>()
+    };
+    let ps5 = chords(Client::Ps5);
+    assert!(ps5.iter().any(|k| k.starts_with("Touchpad + [")), "{ps5:?}");
+    let desktop = chords(Client::Desktop);
+    assert!(desktop.contains(&"Select + A"), "{desktop:?}");
+}
+
 /// Every client lists its dial chord and its exit chord; the PS5's use the touchpad for Select.
 #[test]
 fn every_client_lists_the_controller_chords() {
@@ -323,6 +341,43 @@ fn rows_point_at_their_bindings() {
     );
 }
 
+/// Choosing buttons: one is a hold, a second makes a press, a third keeps the player's pick,
+/// and letting the last one go leaves no trigger.
+#[test]
+fn chosen_buttons_make_a_pad_trigger() {
+    let bit = |name| button_bit(name).unwrap();
+    let label = |t: &Option<Trigger>| t.as_ref().map(|t| t.label(Client::Desktop));
+    let one = with_button(None, bit("select"), true);
+    assert_eq!(label(&one).as_deref(), Some("Hold Select"));
+    let two = with_button(one.as_ref(), bit("a"), true);
+    assert_eq!(label(&two).as_deref(), Some("Select + A"));
+    let held = Trigger::Pad {
+        buttons: vec![bit("select"), bit("a")],
+        hold: true,
+    };
+    let three = with_button(Some(&held), bit("b"), true);
+    assert_eq!(label(&three).as_deref(), Some("Hold Select + A + B"));
+    let alone = with_button(None, bit("a"), true);
+    assert_eq!(with_button(alone.as_ref(), bit("a"), false), None);
+}
+
+/// The second chord of an `Either` row is the next press of the same action on the same
+/// device; a binding with no such twin has none.
+#[test]
+fn an_either_row_names_its_partner() {
+    let desktop = defaults(Client::Desktop, true, "auto");
+    let at = |label: &str| {
+        let found = desktop
+            .bindings
+            .iter()
+            .position(|b| b.trigger.label(Client::Desktop) == label);
+        found.unwrap_or_else(|| panic!("no {label}"))
+    };
+    assert_eq!(desktop.partner(at("F11")), Some(at("Alt+Enter")));
+    assert_eq!(desktop.partner(at("Alt+Enter")), None);
+    assert_eq!(desktop.partner(at("Hold Select")), None);
+}
+
 /// A client that writes chords and headings as text gets whole English lines.
 #[test]
 fn a_chord_and_a_group_read_as_one_line() {
@@ -338,11 +393,14 @@ fn a_chord_and_a_group_read_as_one_line() {
         [
             "Keyboard",
             "Touchscreen (Trackpad and Direct pointer modes)",
-            "Controller (Select is Back or View)"
+            "Controller (Select is also called Back or View)"
         ]
     );
     let pad = desktop.last().unwrap();
-    assert_eq!(pad.note().as_deref(), Some("Select is Back or View"));
+    assert_eq!(
+        pad.note().as_deref(),
+        Some("Select is also called Back or View")
+    );
     let ps5 = groups(Client::Ps5, true).pop().unwrap();
     assert_eq!((ps5.title(), ps5.note()), ("DualSense", None));
     let switch = groups(Client::Switch, false);
@@ -355,7 +413,10 @@ fn a_chord_and_a_group_read_as_one_line() {
         .find(|i| i.keys == Keys("Control+Command+F"))
         .unwrap()
         .text();
-    assert!(fullscreen.contains("(after Command+Esc,"), "{fullscreen}");
+    assert!(
+        fullscreen.contains("after you press Command+Esc,"),
+        "{fullscreen}"
+    );
     assert!(mac[0]
         .items
         .iter()

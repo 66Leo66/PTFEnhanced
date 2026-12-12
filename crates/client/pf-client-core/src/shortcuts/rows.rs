@@ -1,7 +1,7 @@
 //! What the Shortcuts screen draws: the bindings as rows, plus the fixed touch, remote and
 //! system rows. Key and button names are English data; the words around them are messages.
 
-use super::model::{Action, Binding, Device, Shortcuts, Trigger};
+use super::model::{Action, Device, Shortcuts, Trigger};
 use super::Client;
 use crate::host_actions::ActionInfo;
 use crate::overlay_actions::{catalogue, key_legend, OverlayConfig, RingPlatform, SlotId};
@@ -285,6 +285,16 @@ impl Shortcuts {
             .map(|b| b.trigger.label(client))
     }
 
+    /// The binding an [`Press::Either`] row names second after binding `i`: the next press of
+    /// the same action on the same device.
+    pub fn partner(&self, i: usize) -> Option<usize> {
+        let b = &self.bindings[i];
+        (i + 1..self.bindings.len()).find(|&j| {
+            let o = &self.bindings[j];
+            o.action == b.action && o.trigger.device() == b.trigger.device() && !o.trigger.hold()
+        })
+    }
+
     /// One row per binding on `device`; two presses of one action share an `Either` row.
     fn items(&self, device: Device, client: Client, labels: &[(String, String)]) -> Vec<Item> {
         let mut shown = vec![false; self.bindings.len()];
@@ -294,14 +304,9 @@ impl Shortcuts {
                 continue;
             }
             let first = intern(b.trigger.chord(client));
-            let also_pressed = |o: &Binding| {
-                o.action == b.action && o.trigger.device() == device && !o.trigger.hold()
-            };
             let keys = if b.trigger.hold() {
                 Hold(first)
-            } else if let Some(j) =
-                (i + 1..self.bindings.len()).find(|&j| also_pressed(&self.bindings[j]))
-            {
+            } else if let Some(j) = self.partner(i) {
                 shown[j] = true;
                 Either(first, intern(self.bindings[j].trigger.chord(client)))
             } else {
@@ -367,14 +372,15 @@ impl Trigger {
 
 /// A button as the reference screens name it: Xbox positions with Select and Start and
 /// PlayStation shoulders, or the DualSense's or the Switch's own names. The Switch's letters
-/// sit swapped: its A is the east button, wire `b`.
+/// sit swapped: its A is the east button, wire `b`. The DualSense's four shapes are words,
+/// so they are messages; a name printed on a pad stays as printed.
 fn button_label(bit: u32, legend: Legend) -> &'static str {
     use Legend::{DualSense, Nintendo};
     match (legend, bit) {
-        (DualSense, wire::BTN_A) => "Cross",
-        (DualSense, wire::BTN_B) => "Circle",
-        (DualSense, wire::BTN_X) => "Square",
-        (DualSense, wire::BTN_Y) => "Triangle",
+        (DualSense, wire::BTN_A) => c::pad_button_cross(),
+        (DualSense, wire::BTN_B) => c::pad_button_circle(),
+        (DualSense, wire::BTN_X) => c::pad_button_square(),
+        (DualSense, wire::BTN_Y) => c::pad_button_triangle(),
         (DualSense, wire::BTN_START) => "Options",
         (DualSense, wire::BTN_BACK) => "Create",
         (DualSense, wire::BTN_GUIDE) => "PS",

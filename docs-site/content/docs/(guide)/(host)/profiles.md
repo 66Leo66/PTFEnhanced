@@ -40,7 +40,7 @@ Set it up:
    account. Repeat for each person.
 
 A player who picks a profile whose account isn't on the screen sees `Switching to Kid…` while the PC
-changes over; the stream lands once it does. A card's **Start**, **Stop** and **End session** do the
+changes over; the stream lands once it does. A card's **Start**, **Stop** and **End stream** do the
 same by hand. The owner profile is **this desktop as it is**: picking it streams whoever is signed in
 now and switches nobody, which is what you want for playing at the PC itself.
 
@@ -48,7 +48,7 @@ Each person needs their own Steam account; [Steam Families](https://store.steamp
 shares the games.
 
 An account has to have been signed in since the PC last started before a profile can switch to it;
-until then its card reads `Sign Kid in at the host once.`
+until then its card reads `Sign in to Kid's Windows account on the host computer first.`
 
 ## On Windows Server
 
@@ -61,8 +61,8 @@ an existing account as a seat, and Steam on a seat.
 **Reachable without logging in** makes the box answer clients from boot, with the lock screen still
 on your monitor. A paired device that picks your profile starts a session of yours in the
 background, and the monitor is never touched. It is also what gives a profile a desktop of its
-own: **Own desktop** is a user of its own with its own Steam, and up to four seats share the box,
-yours included.
+own: **Own desktop** is a user of its own with its own Steam. Your seat counts toward the box's
+[seat limit](#how-many-seats).
 
 1. Add your user to the group that may start the switch, then restart the computer. The host
    keeps the groups it started with, so logging out is not enough:
@@ -102,10 +102,14 @@ What turning it on does:
   starts.
 - **Your library is the box's.** Every profile's apps list the games your own host found. A
   profile with a desktop of its own plays your Steam games with its own Steam, and ROM Manager
-  games with the box's emulators and its own saves. RPCS3, shadPS4, Supermodel, Vita3K and Xenia
-  Canary play on your desktop only. So does an emulator installed while seats were off or by an
-  earlier version, until you reinstall it under **Library** → **Sources** → **Emulators**. Your
-  own custom emulators and games from other launchers play on your desktop only.
+  games with the box's emulators and its own saves. An emulator installed while seats were off
+  or by an earlier version plays on your desktop only until you reinstall it under **Library** →
+  **Sources** → **Emulators**. RPCS3, shadPS4, KytyPS5, Vita3K and Xenia Canary move over on
+  their own at the host's daily update check. An emulator you added with **Use my copy** plays
+  on a seat when it is outside your home folder, every account can open it, and no other
+  account can change it or a folder above it. **Doctor** names a copy that doesn't fit and the
+  folder at fault. Your own custom emulators and games from other launchers play on your
+  desktop only.
   Change the library on your own **Library** page; another seat's is read only.
 - **A seat has Game Mode too.** **Return to Gaming Mode** on a seat's desktop opens Steam's Game
   Mode on that seat, and Steam's **Switch to Desktop** goes back. The stream carries on, and
@@ -134,8 +138,8 @@ it. Give it to one profile that has a seat, and that seat's Steam and games open
 controller: rumble, haptics, gyro, trackpads and its own sound card work as the hardware does them.
 
 1. Plug the controller into the PC and open **Profiles**.
-2. On the card **Controllers on this PC**, open **Used by** on the controller's row.
-3. Pick the profile. **This PC** gives it back.
+2. On the card **Controllers on this host**, open **Used by** on the controller's row.
+3. Pick the profile. **This host** gives it back.
 
 Two controllers of one model show the same name. **Rename** on a row gives that controller a name
 of your own, and an empty name brings back its own.
@@ -176,7 +180,7 @@ has the fixes.
 ## What a seat can do
 
 A player who picks a stopped seat sees `Getting Kid's desktop ready…` while it starts. A card's
-**Start**, **Stop** and **End session** do the same by hand; **End session** keeps the seat
+**Start**, **Stop** and **End stream** do the same by hand; **End stream** keeps the seat
 running.
 
 A seat's desktop is one virtual screen at its player's resolution. It never shows, turns off or
@@ -191,6 +195,8 @@ seat. With **Browser streaming** on, a browser plays on its profile's seat too, 
 
 Every seat shares one set of **Seats** settings on **Host**, shown while seats are on:
 
+- **Seat limit**: the most seats the box holds. [How many seats](#how-many-seats) has what a
+  higher limit costs.
 - **Seats kept warm**: the seats of the most recent players start with the host.
 - **Stop an idle seat after**: 240 minutes by default; 0 never stops one. Your own seat never
   stops for this. A seat on [someone's own account](/docs/own-account) neither stops for this nor
@@ -200,6 +206,36 @@ Every seat shares one set of **Seats** settings on **Host**, shown while seats a
 - **Highest mode per seat**, such as `2560x1440@120`: a device's own cap outranks it.
 - **Seats update your games** (Linux): off, seats play the games you installed but can't update
   them or install into your libraries. A seat picks up a change when it next starts.
+
+## How many seats
+
+**Seat limit** is the most seats the box holds: 6 until you change it, 8 at most. At the limit,
+**Add profile** refuses another **Own desktop**. **Restart Punktfunk** applies a change.
+
+Every seat that plays shares the one graphics card, so the limit says how many seats can exist,
+not how many play well at once. Seats five to eight use [ports](/docs/ports) of their own.
+
+| | Linux | Windows Server |
+|---|---|---|
+| Where to set it | **Host** only: a `host.env` line doesn't reach the seats | **Host**, or `PUNKTFUNK_SEAT_LIMIT` in [`host.env`](/docs/configuration#hostenv) |
+| What counts | Every seat, yours included | Every seat |
+| A higher limit | Costs nothing until the seats exist | Sets displays aside for seats at once: the table below |
+| A lower limit | Removes no seat, and every seat keeps starting | Removes no seat. One added as the fifth or later may not start until you raise it again |
+
+On Windows the host keeps a display for each device that streams your own desktop, so Windows
+remembers its scale and its place among your monitors. With seats on, the limit decides how many
+of those displays are left:
+
+| Seat limit | Displays for your own desktop |
+|---|---|
+| 1 to 4 | 11 |
+| 5 | 10 |
+| 6 | 9 |
+| 7 | 8 |
+| 8 | 7 |
+
+With more devices than displays, the device that streamed longest ago gives its display to the
+next one, and Windows sets that display up afresh.
 
 ## Each profile's own library
 
@@ -236,18 +272,19 @@ copy.
 
 ## How players pick
 
-On a host with two or more profiles, the Apple, Android, Linux and Windows apps ask **Who's playing
-on Living Room PC?** on the first connect and remember the answer for that host. The host card then
-shows the pick's initials, and **Switch profile…** in the host's menu changes it.
-
-The controller interface asks on every connect instead:
+On a host with two or more profiles, the iPhone, iPad, Mac, Apple TV and Android apps and the
+controller interface ask **Who's playing on Living Room PC?** on every connect:
 
 - Turn on **Remember on this device** under the profiles to stop the question on that host. The
   card then shows the pick's initials.
-- The button under a host card, **Playing as Kid** or **Who's playing?**, changes the pick or sets
-  **Always ask**.
-- On **Games**, the pill with the host's name opens **Host and profile**: pick the host whose games
-  show and who plays there.
+- **Switch profile…** in the host's menu changes the pick or sets **Ask every time**. In the
+  controller interface it is the button under a host card, **Playing as Kid** or **Who's
+  playing?**, and the choice reads **Always ask**.
+- On **Games**, the controller interface's pill with the host's name opens **Host and profile**:
+  pick the host whose games show and who plays there.
+
+The Linux and Windows apps ask on the first connect and remember the answer for that host.
+**Switch profile…** in the host's menu changes it.
 
 Elsewhere:
 
@@ -274,7 +311,7 @@ password.
   every device's picker, and the right PIN puts that device on its list for the visit, or until
   you sign it out when the device stays signed in. A device with a fingerprint reader or face
   unlock can keep that instead, and opens the profile with it from then on. An app that can't
-  ask for a PIN yet says `This profile needs its PIN. Update Punktfunk on this device.`
+  ask for a PIN yet says `This profile needs a PIN, and this version of Punktfunk can't send one. Update Punktfunk on this device.`
 - Wrong PINs make a device wait, as a wrong account password does. Ten wrong PINs for one profile
   within 15 minutes, from any devices, stop PIN entry for it for a while. Each further round of
   ten doubles the wait, up to a day, until the right PIN or a new one; the devices on its list

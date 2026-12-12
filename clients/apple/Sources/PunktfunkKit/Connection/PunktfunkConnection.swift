@@ -2,9 +2,9 @@
 //
 // Threading contract (mirrors the C header): each plane has one puller thread. Video pulls
 // nextAU() and nextHdrMeta(); each further screen's pump pulls nextScreenAU(); audio pulls
-// nextAudioPcm()/audioPlc(); feedback pulls nextRumbleCommand() and nextHidOutput() in turn;
-// cursor pulls nextCursorShape()/nextCursorState(); nextClipboard() and nextHostTiming() each
-// have their own. The core keeps per-plane borrow slots, so the planes never alias. send() is
+// withNextAudioPcm()/withAudioPlc(); feedback pulls nextRumbleCommand() and nextHidOutput() in
+// turn; cursor pulls nextCursorShape()/nextCursorState(); nextClipboard() and nextHostTiming()
+// each have their own. The core keeps per-plane borrow slots, so the planes never alias. send() is
 // enqueue-only and safe alongside all of them.
 // A borrowed pointer is valid only until the next call of the same kind, so every puller
 // copies into an owned value.
@@ -36,7 +36,9 @@ private let statusClosed: Int32 = PUNKTFUNK_STATUS_CLOSED.rawValue
 public struct ScreenAsk: Sendable {
     let records: [PunktfunkScreen]
     let views: [PunktfunkScreenView]
-    public static let none = ScreenAsk(records: [], views: [])
+    /// Each further screen's area and panel size; zero for none.
+    let areas: [PunktfunkScreenArea]
+    public static let none = ScreenAsk(records: [], views: [], areas: [])
 }
 
 /// One reassembled, FEC-recovered, decrypted access unit in the session's codec
@@ -198,7 +200,7 @@ final class AccessUnitLenders {
     func removeAll() { boxes.removeAll() }
 }
 
-/// One raw audio packet as it came off the wire. The app reads decoded PCM from `nextAudioPcm`;
+/// One raw audio packet as it came off the wire. The app reads decoded PCM from `withNextAudioPcm`;
 /// this form is for tests (`nextAudio`).
 public struct AudioPacket: Sendable {
     public let data: Data
@@ -259,6 +261,12 @@ public enum HostRejection: Sendable {
     /// this connect sent. A close with no sentence means the password is needed; one with a
     /// sentence is the refusal.
     case profileLocked
+    /// The keys this device and the host hold for each other no longer match. Only a PIN
+    /// pairing starts them over.
+    case pairAgain
+    /// The core's own verdict: this device holds the host's ML-DSA-87 pin and the host has no
+    /// such certificate, so the host runs a version older than 0.49.
+    case hostNeedsUpdate
 
     init?(status: Int32) {
         switch status {
@@ -280,6 +288,8 @@ public enum HostRejection: Sendable {
         case PUNKTFUNK_STATUS_REJECTED_SEAT_OCCUPIED.rawValue: self = .seatOccupied
         case PUNKTFUNK_STATUS_REJECTED_SEAT_UNAVAILABLE.rawValue: self = .seatUnavailable
         case PUNKTFUNK_STATUS_REJECTED_PROFILE_LOCKED.rawValue: self = .profileLocked
+        case PUNKTFUNK_STATUS_REJECTED_PAIR_AGAIN.rawValue: self = .pairAgain
+        case PUNKTFUNK_STATUS_REJECTED_HOST_NEEDS_UPDATE.rawValue: self = .hostNeedsUpdate
         default: return nil
         }
     }
@@ -305,6 +315,8 @@ public enum HostRejection: Sendable {
         case .seatOccupied: return PUNKTFUNK_STATUS_REJECTED_SEAT_OCCUPIED.rawValue
         case .seatUnavailable: return PUNKTFUNK_STATUS_REJECTED_SEAT_UNAVAILABLE.rawValue
         case .profileLocked: return PUNKTFUNK_STATUS_REJECTED_PROFILE_LOCKED.rawValue
+        case .pairAgain: return PUNKTFUNK_STATUS_REJECTED_PAIR_AGAIN.rawValue
+        case .hostNeedsUpdate: return PUNKTFUNK_STATUS_REJECTED_HOST_NEEDS_UPDATE.rawValue
         }
     }
 
@@ -329,6 +341,8 @@ public enum HostRejection: Sendable {
         case .seatOccupied: return String(localized: L10n.rejectSeatOccupied)
         case .seatUnavailable: return String(localized: L10n.rejectSeatUnavailable)
         case .profileLocked: return String(localized: L10n.rejectProfileLocked)
+        case .pairAgain: return String(localized: L10n.rejectPairAgain)
+        case .hostNeedsUpdate: return String(localized: L10n.rejectHostNeedsUpdate)
         }
     }
 }
@@ -337,6 +351,22 @@ public enum HostRejection: Sendable {
 func withOptionalCString<R>(_ s: String?, _ body: (UnsafePointer<CChar>?) -> R) -> R {
     guard let s else { return body(nil) }
     return s.withCString { body($0) }
+}
+
+/// An identity's certificate and key as C strings; nil maps to two NULL pointers.
+private func withPEMs<R>(
+    _ identity: ClientIdentity?,
+    _ body: (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> R
+) -> R {
+    withOptionalCString(identity?.certPEM) { cert in
+        withOptionalCString(identity?.keyPEM) { key in body(cert, key) }
+    }
+}
+
+/// `withUnsafeBytes` over an optional — nil maps to a NULL pointer.
+private func withOptionalBytes<R>(_ data: Data?, _ body: (UnsafePointer<UInt8>?) -> R) -> R {
+    guard let data else { return body(nil) }
+    return data.withUnsafeBytes { body($0.bindMemory(to: UInt8.self).baseAddress) }
 }
 
 /// A connect's `onPending`, carried through the C callback's context pointer.
@@ -471,6 +501,11 @@ public final class PunktfunkConnection: @unchecked Sendable {
     /// SHA-256 fingerprint of the certificate the host presented (32 bytes). After a
     /// trust-on-first-use connect, persist this and pass it as `pinSHA256` next time.
     public private(set) var hostFingerprint: Data = Data()
+
+    /// The host's ML-DSA-87 pin this connect learned, or nil when it learned none and the saved
+    /// one stands. Pending: the host holds this device's offer, and the next connect dials it.
+    /// Confirmed: this connect ran on it. Keep it beside the saved host.
+    public private(set) var pqPin: PQPin?
 
     /// Compositor preference for the host's per-session virtual output (the
     /// `PUNKTFUNK_COMPOSITOR_*` ABI values). `.auto` lets the host auto-detect from its
@@ -804,7 +839,8 @@ public final class PunktfunkConnection: @unchecked Sendable {
     /// The audio channel count the host resolved for this session (the Welcome's echo of the
     /// requested `audioChannels`, clamped to what the host can capture): `2` (stereo), `6` (5.1)
     /// or `8` (7.1). Build the playback layout from THIS, never the request. `2` for an older host.
-    /// PCM from `nextAudioPcm` is interleaved in the canonical wire order FL FR FC LFE RL RR SL SR.
+    /// PCM from `withNextAudioPcm` is interleaved in the canonical wire order
+    /// FL FR FC LFE RL RR SL SR.
     public private(set) var resolvedAudioChannels: UInt8 = 2
 
     /// The sample rate the host RESOLVED for this session: `48000` on every Opus session and every
@@ -815,13 +851,13 @@ public final class PunktfunkConnection: @unchecked Sendable {
     /// **Open the output device and size the jitter ring from THIS, never from the request.**
     /// Opening at 96 kHz because we asked for 96 kHz, when the host answered 48 kHz, is §4.3's
     /// failure repeated at the client end: everything audits clean and the content is wrong. The
-    /// samples `nextAudioPcm` hands back are at this rate, so it is also what every ms↔sample
+    /// samples `withNextAudioPcm` hands back are at this rate, so it is also what every ms↔sample
     /// conversion in `AudioRing`/`AvSync` has to be denominated in.
     public private(set) var resolvedAudioRateHz: UInt32 = 48_000
 
     /// The sample depth the host resolved: `16` on every Opus session and every older host, `16` or
-    /// `24` on the lossless plane. Reporting only — `nextAudioPcm` unpacks either depth in core and
-    /// hands back f32 regardless. It exists so a UI can state the format HONESTLY; a client that
+    /// `24` on the lossless plane. Reporting only — `withNextAudioPcm` unpacks either depth in
+    /// core and hands back f32 regardless. It exists so a UI can state the format HONESTLY; a client that
     /// says "24-bit" while the host declined is the same class of lie as claiming a rate it did not
     /// get. Which PLANE a session runs is `hostCaps & PUNKTFUNK_HOST_CAP_AUDIO_HIRES`, not this:
     /// 48 kHz/16-bit reads identically on both.
@@ -844,11 +880,11 @@ public final class PunktfunkConnection: @unchecked Sendable {
     /// Needed only because this client ports the de-jitter policy into Swift rather than letting
     /// core run it: the smooth shed drops exactly one frame and the effective-target floor is a
     /// device quantum plus one, so a ring compiled against 5 ms sheds two and a half frames at a
-    /// time on a 96 kHz session. **Not derivable from `nextAudioPcm`**: concealed frames are
+    /// time on a 96 kHz session. **Not derivable from `withNextAudioPcm`**: concealed frames are
     /// prepended into the same buffer, so `frameCount` is not the length of one frame.
     public private(set) var resolvedAudioFrameUs: UInt16 = UInt16(PUNKTFUNK_AUDIO_FRAME_MS * 1000)
 
-    /// What the audio `nextAudioPcm` hands back is in now: the `resolvedAudio*` values until it
+    /// What the audio `withNextAudioPcm` hands back is in now: the `resolvedAudio*` values until it
     /// throws `PUNKTFUNK_STATUS_AUDIO_FORMAT`, which says the host moved the format at the next
     /// frame. Read live from the core; the connect-time values once the session closed.
     public struct AudioFormat: Sendable, Equatable {
@@ -1225,25 +1261,31 @@ public final class PunktfunkConnection: @unchecked Sendable {
     /// trusts on first use (read `hostFingerprint` after). A pinned mismatch throws. `identity`
     /// is this client's stored identity, so a paired host knows it; nil is anonymous.
     ///
+    /// `pq` is this device's ML-DSA-87 identity and the host's ML-DSA-87 pin, if saved: the
+    /// connect dials that pin first and reads the one it learned back as `pqPin`. A host whose
+    /// pin is confirmed refuses a connect without it.
+    ///
     /// `compositor`, `gamepad` and `bitrateKbps` default to the host's choice; read the
     /// `resolved…` values after. `audioRateHz`/`audioBits` ask for a format: 48 000/16 is the
-    /// Opus plane, anything else the bit-exact `0xD3` plane, which takes 2.1–8.5 Mbps for stereo
-    /// outside ABR and so is an explicit opt-in. The request is not the answer: open the output
-    /// from `resolvedAudioRateHz`/`resolvedAudioBits`/`resolvedAudioChannels`. A format the host
-    /// declines (`resolve_audio_plane`) falls back to Opus 48 kHz.
+    /// Opus plane, anything else the bit-exact `0xD3` plane, an opt-in (2.1–8.5 Mbps for stereo).
+    /// A format the host declines falls back to Opus 48 kHz: open the output from `resolvedAudio…`.
     ///
     /// `unlock` opens a profile on a person's own account and goes to a pinned host only
     /// (`invalidPin` without a pin). It is wiped when this returns, so it dials once.
     ///
     /// `view` is the size the picture is shown at when smaller than the mode
     /// (`EffectiveSettings.streamView`): a host that reads it encodes that size instead.
+    /// `displayMM` is the picture's size on the glass in mm, `0` on a side unknown: the host
+    /// declares a display that size.
     public init(
         host: String, port: UInt16 = 9777,
         width: UInt32, height: UInt32, refreshHz: UInt32,
         refreshMilliHz: UInt32 = 0,
         view: (width: UInt32, height: UInt32)? = nil,
+        displayMM: (width: UInt16, height: UInt16) = (0, 0),
         pinSHA256: Data? = nil,
         identity: ClientIdentity? = nil,
+        pq: PQTrust? = nil,
         compositor: Compositor = .auto,
         gamepad: GamepadType = .auto,
         bitrateKbps: UInt32 = 0,
@@ -1278,6 +1320,7 @@ public final class PunktfunkConnection: @unchecked Sendable {
         self.connectView = view
         _ = Self.abiVersionGate // version-equality guard — fail loudly before the first C call
         if let pin = pinSHA256, pin.count != 32 { throw PunktfunkClientError.invalidPin }
+        if let pin = pq?.hostPin, pin.sha256.count != 32 { throw PunktfunkClientError.invalidPin }
         if unlock != nil, pinSHA256 == nil { throw PunktfunkClientError.invalidPin }
         // A wiped unlock already dialed once.
         if let unlock, unlock.secret.count == 0 {
@@ -1310,6 +1353,8 @@ public final class PunktfunkConnection: @unchecked Sendable {
         opts.max_wire_mtu = maxWireMtu
         opts.view_width = view?.width ?? 0
         opts.view_height = view?.height ?? 0
+        opts.display_width_mm = displayMM.width
+        opts.display_height_mm = displayMM.height
         opts.compositor = compositor.rawValue
         opts.gamepad = gamepad.rawValue
         opts.bitrate_kbps = bitrateKbps
@@ -1321,7 +1366,7 @@ public final class PunktfunkConnection: @unchecked Sendable {
         opts.delivery_flags = deliveryFlags
         opts.audio_rate_hz = wantsHiRes ? audioRateHz : 0
         opts.audio_bits = wantsHiRes ? audioBits : 0
-        // The drain reopens playback when `nextAudioPcm` reports a new audio format.
+        // The drain reopens playback when `withNextAudioPcm` reports a new audio format.
         opts.reformat |= UInt8(PUNKTFUNK_REFORMAT_AUDIO)
         opts.video_codecs = videoCodecs
         opts.preferred_codec = preferredCodec
@@ -1341,8 +1386,8 @@ public final class PunktfunkConnection: @unchecked Sendable {
             opts.on_pending_ctx = Unmanaged.passUnretained(pending).toOpaque()
         }
         let dialed = withExtendedLifetime(pending) { host.withCString { cs in
-            withOptionalCString(identity?.certPEM) { cert in
-                withOptionalCString(identity?.keyPEM) { key in
+            withPEMs(identity) { cert, key in
+                withPEMs(pq?.identity) { pqCert, pqKey in
                     withOptionalCString(launchID) { launch in
                         withOptionalCString(profileID) { profile in
                             withOptionalCString(settings.presetID) { presetID in
@@ -1353,6 +1398,10 @@ public final class PunktfunkConnection: @unchecked Sendable {
                                             opts.host = cs
                                             opts.client_cert_pem = cert
                                             opts.client_key_pem = key
+                                            // Offered on every connect; the saved pin is dialed first.
+                                            opts.pq_cert_pem = pqCert
+                                            opts.pq_key_pem = pqKey
+                                            opts.pq_pin_confirmed = pq?.hostPin?.confirmed == true ? 1 : 0
                                             opts.launch_id = launch
                                             opts.device_name = name
                                             // This dial's preset; nil names none.
@@ -1360,16 +1409,22 @@ public final class PunktfunkConnection: @unchecked Sendable {
                                             opts.preset_name = presetName
                                             // The preset's screen wish; empty asks for none.
                                             opts.host_screen = hostScreen
-                                            func dial(_ pin: UnsafePointer<UInt8>?) -> OpaquePointer? {
+                                            func dial(
+                                                _ pin: UnsafePointer<UInt8>?, _ pqPin: UnsafePointer<UInt8>?
+                                            ) -> OpaquePointer? {
                                                 opts.pin_sha256 = pin
+                                                opts.pq_pin_sha256 = pqPin
                                                 // Read during the call only.
-                                                let views = screens.views
+                                                let (views, areas) = (screens.views, screens.areas)
                                                 return screens.records.withUnsafeBufferPointer { list in
                                                     views.withUnsafeBufferPointer { views in
+                                                        areas.withUnsafeBufferPointer { areas in
                                                         opts.screens = list.baseAddress
                                                         opts.screen_count = UInt8(clamping: list.count)
                                                         opts.screen_views =
                                                             views.count == list.count ? views.baseAddress : nil
+                                                        opts.screen_areas =
+                                                            areas.count == list.count ? areas.baseAddress : nil
                                                         func call() -> OpaquePointer? {
                                                             punktfunk_connect_opts(
                                                                 &opts, &observed, &connectStatus)
@@ -1380,15 +1435,15 @@ public final class PunktfunkConnection: @unchecked Sendable {
                                                             defer { opts.unlock = nil }
                                                             return call()
                                                         }
+                                                        }
                                                     }
                                                 }
                                             }
-                                            if let pin = pinSHA256 {
-                                                return pin.withUnsafeBytes { p in
-                                                    dial(p.bindMemory(to: UInt8.self).baseAddress)
+                                            return withOptionalBytes(pinSHA256) { pin in
+                                                withOptionalBytes(pq?.hostPin?.sha256) { pqPin in
+                                                    dial(pin, pqPin)
                                                 }
                                             }
-                                            return dial(nil)
                                         }
                                     }
                                 }
@@ -1414,6 +1469,13 @@ public final class PunktfunkConnection: @unchecked Sendable {
         // settings; a live change goes through `setInvertScroll`, not a per-event reseed.
         _ = punktfunk_connection_set_invert_scroll(opened, settings.invertScroll)
         hostFingerprint = Data(observed)
+        var learned: UInt8 = UInt8(PUNKTFUNK_PQ_PIN_NONE)
+        var learnedPin = [UInt8](repeating: 0, count: 32)
+        _ = punktfunk_connection_pq_pin(opened, &learned, &learnedPin)
+        if learned != UInt8(PUNKTFUNK_PQ_PIN_NONE) {
+            pqPin = PQPin(
+                sha256: Data(learnedPin), confirmed: learned == UInt8(PUNKTFUNK_PQ_PIN_CONFIRMED))
+        }
         var w: UInt32 = 0, h: UInt32 = 0, hz: UInt32 = 0
         _ = punktfunk_connection_mode(opened, &w, &h, &hz)
         self.width = w
@@ -1638,14 +1700,26 @@ public final class PunktfunkConnection: @unchecked Sendable {
 
     /// `requestMode` shown at `view`, the size the picture is shown at when smaller
     /// (`RenderScale.view`). nil asks for the mode itself and clears a view the host keeps.
+    /// `exactMilliHz` is `refreshHz` to the millihertz, for a screen whose rate is a fraction.
+    /// `sizeMM` is the size the picture then has on the glass, for one that changed size or
+    /// moved to another screen: the host scales its desktop for it. Zero is glass of no known
+    /// size, and nil a picture as large as before.
     public func requestMode(
         width: UInt32, height: UInt32, refreshHz: UInt32,
-        view: (width: UInt32, height: UInt32)?
+        view: (width: UInt32, height: UInt32)?, exactMilliHz: UInt32? = nil,
+        sizeMM: (width: UInt16, height: UInt16)? = nil
     ) {
         withLiveHandle(or: ()) { h in
-            _ = punktfunk_connection_request_mode_exact(
-                h, width, height, exactRate(refreshHz, live: h), false,
-                view?.width ?? 0, view?.height ?? 0)
+            let mhz = exactMilliHz ?? exactRate(refreshHz, live: h)
+            let shown = (width: view?.width ?? 0, height: view?.height ?? 0)
+            guard let sizeMM else {
+                _ = punktfunk_connection_request_mode_exact(
+                    h, width, height, mhz, false, shown.width, shown.height)
+                return
+            }
+            _ = punktfunk_connection_request_mode_sized(
+                h, width, height, mhz, false, shown.width, shown.height,
+                sizeMM.width, sizeMM.height)
         }
     }
 
@@ -1726,6 +1800,14 @@ public final class PunktfunkConnection: @unchecked Sendable {
     public func recoveryReset() {
         withLiveHandle(or: ()) { h in
             _ = punktfunk_connection_recovery_reset(h)
+        }
+    }
+
+    /// Whether an intra-refresh wave heals the decoder in use. `false` makes the host answer a
+    /// loss it cannot anchor with a keyframe. Say it for each decoder opened.
+    public func setWaveHeals(_ heals: Bool) {
+        withLiveHandle(or: ()) { h in
+            _ = punktfunk_connection_set_wave_heals(h, heals)
         }
     }
 
@@ -1815,6 +1897,16 @@ public final class PunktfunkConnection: @unchecked Sendable {
         withLiveHandle(or: ()) { h in
             _ = punktfunk_connection_hud_displayed(
                 h, ptsNs, UInt64(max(0, decodedNs)), UInt64(max(0, displayedNs)))
+        }
+    }
+
+    /// One shown frame's Moonlight display time: the decoder returned, rendering started, the
+    /// render call returned (all client `CLOCK_REALTIME`).
+    public func hudRendered(returnedNs: Int64, startedNs: Int64, presentedNs: Int64) {
+        withLiveHandle(or: ()) { h in
+            _ = punktfunk_connection_hud_rendered(
+                h, UInt64(max(0, returnedNs)), UInt64(max(0, startedNs)),
+                UInt64(max(0, presentedNs)))
         }
     }
 
@@ -1999,16 +2091,23 @@ public final class PunktfunkConnection: @unchecked Sendable {
         }
     }
 
-    /// Show these screens from now on, screen 0 first, each at its view in `views` (zero for
-    /// none): the host adds, drops and resizes the others and answers with a new
-    /// `screenLayout()`. A host without screens ignores it.
-    public func requestScreens(_ screens: [PunktfunkScreen], views: [PunktfunkScreenView] = []) {
+    /// Show these screens from now on, screen 0 first, each at its view in `views` and its area
+    /// in `areas` (zero for none): the host adds, drops and resizes the others and answers with
+    /// a new `screenLayout()`. A host without screens ignores it.
+    public func requestScreens(
+        _ screens: [PunktfunkScreen], views: [PunktfunkScreenView] = [],
+        areas: [PunktfunkScreenArea] = []
+    ) {
         withLiveHandle(or: ()) { h in
             _ = screens.withUnsafeBufferPointer { list in
-                views.withUnsafeBufferPointer {
-                    punktfunk_connection_request_screens_view(
-                        h, list.baseAddress, $0.count == list.count ? $0.baseAddress : nil,
-                        UInt(list.count))
+                views.withUnsafeBufferPointer { views in
+                    areas.withUnsafeBufferPointer { areas in
+                        punktfunk_connection_request_screens_areas(
+                            h, list.baseAddress,
+                            views.count == list.count ? views.baseAddress : nil,
+                            areas.count == list.count ? areas.baseAddress : nil,
+                            UInt(list.count))
+                    }
                 }
             }
         }
@@ -2040,7 +2139,8 @@ public final class PunktfunkConnection: @unchecked Sendable {
     }
 
     /// Pull the next raw Opus packet; nil on timeout, throws `.closed` once the session ended.
-    /// Tests only: it drains the queue `nextAudioPcm` reads, so a session uses one or the other.
+    /// Tests only: it drains the queue `withNextAudioPcm` reads, so a session uses one or the
+    /// other.
     func nextAudio(timeoutMs: UInt32 = 100) throws -> AudioPacket? {
         var pkt = PunktfunkAudioPacket()
         return try poll(audioLock) { h in
@@ -2052,12 +2152,14 @@ public final class PunktfunkConnection: @unchecked Sendable {
         }
     }
 
-    /// One decoded audio frame from `nextAudioPcm`: interleaved 32-bit float at
+    /// One decoded audio frame from `withNextAudioPcm`: interleaved 32-bit float at
     /// `resolvedAudioRateHz` — 48 kHz on the Opus plane, any rate on the lossless ladder on `0xD3`
     /// — in the canonical wire channel order FL FR FC LFE RL RR SL SR (the first `channels`).
-    public struct AudioPCM: Sendable {
-        /// Interleaved f32 samples (`frameCount * channels` long), wire channel order.
-        public let samples: [Float]
+    /// Lent, not owned: valid only inside the call that hands it over.
+    public struct AudioPCM {
+        /// Interleaved f32 samples (`frameCount * channels` long), wire channel order, in the
+        /// core's slot, which the next PCM call overwrites.
+        public let samples: UnsafeBufferPointer<Float>
         /// Samples per channel.
         public let frameCount: Int
         /// Channel count (2/6/8) — `resolvedAudioChannels`.
@@ -2067,50 +2169,52 @@ public final class PunktfunkConnection: @unchecked Sendable {
     }
 
     /// Pull the next audio frame, **decoded in-core** to interleaved f32 PCM by the Rust core,
-    /// stereo and surround alike (Opus through libopus multistream). nil on timeout, throws
-    /// `.closed` once the session ended. Drain from a dedicated audio thread. The returned
-    /// `samples` are copied out, so the buffer is owned.
-    public func nextAudioPcm(timeoutMs: UInt32 = 100) throws -> AudioPCM? {
+    /// stereo and surround alike (Opus through libopus multistream), and lend it to `play` in
+    /// the core's slot with the audio plane locked. `false` on timeout, throws `.closed` once
+    /// the session ended. From the dedicated audio thread; `play` must not keep `samples`.
+    public func withNextAudioPcm(
+        timeoutMs: UInt32 = 100, _ play: (AudioPCM) -> Void
+    ) throws -> Bool {
         var out = PunktfunkAudioPcm()
         return try poll(audioLock) { h in
             punktfunk_connection_next_audio_pcm(h, &out, timeoutMs)
         } decode: {
-            Self.decodePcm(out)
-        }
+            Self.lend(out, to: play)
+        } ?? false
     }
 
-    /// Copy one in-core PCM frame out of its slot, which the next PCM call overwrites.
-    private static func decodePcm(_ out: PunktfunkAudioPcm) -> AudioPCM? {
+    /// Hand one in-core PCM frame to `play` in its slot; nil when it holds no samples.
+    private static func lend(_ out: PunktfunkAudioPcm, to play: (AudioPCM) -> Void) -> Bool? {
         let channels = Int(out.channels)
         let total = Int(out.frame_count) * channels
         guard let base = out.samples, total > 0 else { return nil }
-        let samples = Array(UnsafeBufferPointer(start: base, count: total))
-        return AudioPCM(
-            samples: samples, frameCount: Int(out.frame_count),
-            channels: channels, ptsNs: out.pts_ns, seq: out.seq)
+        play(AudioPCM(
+            samples: UnsafeBufferPointer(start: base, count: total),
+            frameCount: Int(out.frame_count), channels: channels, ptsNs: out.pts_ns, seq: out.seq))
+        return true
     }
 
     /// Synthesize one frame of concealment from the in-core decoder's own state — no packet
-    /// involved, nothing pulled off the wire. `nil` when there is nothing to extrapolate from
+    /// involved, nothing pulled off the wire. `false` when there is nothing to extrapolate from
     /// (before the first decode, or when libopus declines), which the caller treats exactly like a
     /// timeout: write nothing this tick. Throws `.closed` once the session ended.
     ///
-    /// `nextAudioPcm` heals a gap the SEQUENCE reveals; that needs a later packet to arrive and
-    /// reveal it. This is for the wire simply going quiet, where nothing arrives to reveal
+    /// `withNextAudioPcm` heals a gap the SEQUENCE reveals; that needs a later packet to arrive
+    /// and reveal it. This is for the wire simply going quiet, where nothing arrives to reveal
     /// anything and the ring drains into an underrun and a de-prime whose re-prime is a longer
     /// artifact than the audio that was missing. `DroughtConceal` owns WHEN to ask — bounded in
     /// time, and only while the ring is genuinely running out.
     ///
-    /// Same audio thread as `nextAudioPcm`, whose borrowed buffer this call invalidates (they
-    /// share the slot). The returned `samples` are copied out. `ptsNs`/`seq` read 0: this frame was
-    /// never on the wire, so it has no capture instant and must not reach an `AvSync` observation.
-    public func audioPlc() throws -> AudioPCM? {
+    /// Same audio thread and slot as `withNextAudioPcm`, and lent to `play` the same way.
+    /// `ptsNs`/`seq` read 0: this frame was never on the wire, so it has no capture instant and
+    /// must not reach an `AvSync` observation.
+    public func withAudioPlc(_ play: (AudioPCM) -> Void) throws -> Bool {
         var out = PunktfunkAudioPcm()
         return try poll(audioLock) { h in
             punktfunk_connection_audio_plc(h, &out)
         } decode: {
-            Self.decodePcm(out)
-        }
+            Self.lend(out, to: play)
+        } ?? false
     }
 
     /// Pull the next raw rumble envelope `(pad, low, high, ttlMs)`, reorder gate already applied.
@@ -2174,7 +2278,9 @@ public final class PunktfunkConnection: @unchecked Sendable {
         /// to replay verbatim on the physical device: `kind` is `PUNKTFUNK_HID_RAW_OUTPUT` (0,
         /// an OUTPUT report — Triton rumble/haptics) or `PUNKTFUNK_HID_RAW_FEATURE` (1, a
         /// SET_REPORT — lizard mode, IMU enable); `data` the full report, id byte first, ≤ 64
-        /// bytes (feature frames arrive whole/zero-padded by design).
+        /// bytes (feature frames arrive whole/zero-padded by design). It also carries a game's
+        /// rumble report to a virtual Switch Pro: `kind` 0, `data` 10 bytes, id `0x10`, then
+        /// the packet number and 4 bytes per side.
         case hidRaw(pad: UInt8, kind: UInt8, data: [UInt8])
         /// DualSense mic-mute LED: `mode` 0 off, 1 on, 2 pulse.
         case micLED(pad: UInt8, mode: UInt8)
@@ -2221,14 +2327,18 @@ public final class PunktfunkConnection: @unchecked Sendable {
     /// Extensions). Advertise only when the device can *hardware*-decode it (`Stage444Probe`);
     /// the host then emits 4:4:4 only if it too opted in. `chromaFormat` reflects the real value.
     public static let videoCap444: UInt8 = UInt8(PUNKTFUNK_VIDEO_CAP_444)
+    /// Video-capability bit: the decoder takes H.264/HEVC pictures cut into several slices.
+    public static let videoCapMultiSlice: UInt8 = UInt8(PUNKTFUNK_VIDEO_CAP_MULTI_SLICE)
 
     /// The capability byte for one session.
     ///
     /// Depth and HDR are separate asks: 10-bit without the HDR bit is an SDR Main10 desktop,
     /// which is what `ten_bit_sdr` buys. The HDR bit always carries the depth with it, so a
-    /// caller cannot advertise HDR the decoder would be handed at 8-bit.
+    /// caller cannot advertise HDR the decoder would be handed at 8-bit. Multi-slice is always
+    /// set: one sample buffer carries every slice of a picture, and VideoToolbox decodes it.
+    /// The host splits a frame across NVENC engines only toward this bit.
     public static func videoCaps(tenBit: Bool, hdr: Bool, chroma444: Bool) -> UInt8 {
-        var caps: UInt8 = tenBit ? videoCap10Bit : 0
+        var caps: UInt8 = videoCapMultiSlice | (tenBit ? videoCap10Bit : 0)
         if hdr { caps |= videoCap10Bit | videoCapHDR }
         if chroma444 { caps |= videoCap444 }
         return caps

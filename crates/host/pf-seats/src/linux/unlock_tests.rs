@@ -1,8 +1,12 @@
-//! A person's row unlocked through the service, against [`fake`]. The backend is the real Linux
-//! one, with its device list, trust copy and box pin, behind [`Warm`]: a real start writes into
-//! `/run` and waits on a port the person's host would open, so `Warm` runs the real start only
-//! where it refuses, at the desk, and otherwise brings the unit up itself.
+//! Tests that unlock a person's row through the service, against [`fake`].
+//!
+//! The backend is the real Linux one, with its device list, trust copy and box pin, wrapped in
+//! [`Warm`]. A real start writes into `/run` and waits on a port that the person's host would
+//! open. So `Warm` runs the real start only in the one case where the start refuses, at the
+//! desk. In every other case `Warm` brings the unit up itself.
 
+use super::presence::unix_now;
+use super::sync::yield_to_the_desk;
 use super::*;
 use crate::ipc::{
     ApiError, Command, CommandResult, Device, DeviceKind, ErrorCode, KeyAlg, Needs, Proof,
@@ -14,7 +18,7 @@ use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_ASN1_SIGNING};
 use std::collections::BTreeSet;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-use std::sync::atomic::{AtomicU32, AtomicUsize};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 /// The machine the fake answers for.
 #[derive(Default)]
@@ -144,7 +148,7 @@ fn rig_for(account: &str, uid: u32, getent: Option<Getent>) -> Rig {
     for dir in [&box_dir, &state, &home] {
         std::fs::create_dir_all(dir).unwrap();
     }
-    shared::ensure_layout(&state).unwrap();
+    layout::ensure_layout(&state).unwrap();
     let records: Vec<_> = (1..=9_u8)
         .map(|n| serde_json::json!({ "name": format!("Device {n}"), "fingerprint": device(n).fingerprint, "grants": 7 }))
         .collect();
@@ -166,8 +170,8 @@ fn rig_for(account: &str, uid: u32, getent: Option<Getent>) -> Rig {
     };
     let made = ledger.allocate(made).unwrap();
     for dir in [
-        shared::person_config_dir(&state, &seat.id),
-        shared::trust_dir(&state, &seat.id),
+        layout::person_config_dir(&state, &seat.id),
+        layout::trust_dir(&state, &seat.id),
     ] {
         std::fs::create_dir_all(dir).unwrap();
     }
@@ -255,7 +259,7 @@ fn password(stay: bool, enroll: Option<UnlockKey>) -> Proof {
 /// The code an error leads with, as the door reads it.
 fn code(error: &ApiError) -> &str {
     match error.code {
-        ErrorCode::Backend => error.message.split_once(": ").map_or("", |(c, _)| c),
+        ErrorCode::Backend => error.refusal_code().unwrap_or(""),
         ErrorCode::InvalidRequest => "invalid_request",
         ErrorCode::NotFound => "not_found",
         ErrorCode::Capacity => "capacity",
@@ -319,7 +323,7 @@ impl Rig {
 
     /// The devices the seat's host admits, by number: its trust copy's pairing list.
     fn on_seat(&self) -> Vec<u8> {
-        let path = shared::trust_dir(&self.state(), &self.seat.id).join("punktfunk1-paired.json");
+        let path = layout::trust_dir(&self.state(), &self.seat.id).join("punktfunk1-paired.json");
         let paired: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let clients = paired["clients"].as_array().unwrap();
@@ -534,8 +538,8 @@ fn each_pam_refusal_answers_its_code() {
     assert!(rig.devices().is_empty());
 }
 
-/// A cold start goes through the row's real start, so a person at the machine is refused and no
-/// device is let on.
+/// A cold start goes through the row's real start, so a person at the machine is refused, no
+/// device is let on and the row stays stopped: nothing failed. Once they leave, it starts.
 #[test]
 fn a_person_at_the_machine_is_not_unlocked() {
     let rig = rig();
@@ -544,6 +548,10 @@ fn a_person_at_the_machine_is_not_unlocked() {
     assert_eq!(code(&refused), "account_at_desk");
     assert!(rig.devices().is_empty());
     assert!(!rig.machine.active.load(Ordering::SeqCst));
+    let row = rig.service.ledger().seat(&rig.seat.id).cloned().unwrap();
+    assert_eq!(row.runtime, RuntimeStatus::stopped());
+    rig.machine.at_desk.store(false, Ordering::SeqCst);
+    assert!(rig.unlock(&device(1), password(true, None)).unwrap().1);
 }
 
 /// A name that resolves to another user, before PAM or while it runs, is not the row's: the
@@ -694,7 +702,7 @@ fn the_seat_s_pairing_list_is_the_box_s_filtered() {
     let (state, box_dir, id) = (rig.state(), rig.box_dir(), rig.seat.id.clone());
     std::fs::write(box_dir.join("profiles.json"), "{\"profiles\":[]}").unwrap();
     let me = std::fs::metadata(&state).unwrap();
-    let reader = shared::Reader::person(me.uid(), me.gid());
+    let reader = trust_copy::Reader::person(me.uid(), me.gid());
     let tablet = device(0xab);
     let records = serde_json::json!({ "clients": [
         { "name": "Phone", "fingerprint": device(1).fingerprint, "grants": 7, "extra": [1] },
@@ -708,8 +716,8 @@ fn the_seat_s_pairing_list_is_the_box_s_filtered() {
         tablet.fingerprint,
         device(4).fingerprint,
     ]);
-    shared::refresh_person_trust(&box_dir, &state, &id, reader, &admitted).unwrap();
-    let trust = shared::trust_dir(&state, &id);
+    trust_copy::refresh_person_trust(&box_dir, &state, &id, reader, &admitted).unwrap();
+    let trust = layout::trust_dir(&state, &id);
     let copy: serde_json::Value =
         serde_json::from_slice(&std::fs::read(trust.join("punktfunk1-paired.json")).unwrap())
             .unwrap();
@@ -723,19 +731,19 @@ fn the_seat_s_pairing_list_is_the_box_s_filtered() {
     );
 
     let empty = serde_json::json!({ "clients": [] });
-    let oversized = vec![b' '; shared::MAX_TRUST_BYTES as usize + 1];
+    let oversized = vec![b' '; trust_copy::MAX_TRUST_BYTES as usize + 1];
     for bad in [b"not json".to_vec(), b"[1]".to_vec(), oversized] {
         std::fs::write(box_dir.join("punktfunk1-paired.json"), bad).unwrap();
-        assert!(shared::rewrite_admitted(&box_dir, &state, &id, &admitted).unwrap());
+        assert!(trust_copy::rewrite_admitted(&box_dir, &state, &id, &admitted).unwrap());
         let copy: serde_json::Value =
             serde_json::from_slice(&std::fs::read(trust.join("punktfunk1-paired.json")).unwrap())
                 .unwrap();
         assert_eq!(copy, empty);
         std::fs::write(box_dir.join("punktfunk1-paired.json"), records.to_string()).unwrap();
-        assert!(shared::rewrite_admitted(&box_dir, &state, &id, &admitted).unwrap());
+        assert!(trust_copy::rewrite_admitted(&box_dir, &state, &id, &admitted).unwrap());
     }
     assert!(
-        !shared::rewrite_admitted(&box_dir, &state, &id, &admitted).unwrap(),
+        !trust_copy::rewrite_admitted(&box_dir, &state, &id, &admitted).unwrap(),
         "unchanged"
     );
 }
@@ -1101,9 +1109,10 @@ fn autostart_never_starts_a_person_s_row() {
     assert_eq!(rig.starts(), 0);
 }
 
-/// The audit line of a failed and of a passed unlock names the seat, account, device, proof,
-/// result and the failures counted, and neither it nor the command, the proof or the answer
-/// prints the password. The line is the value the journal gets, built by the same call.
+/// The audit line of a failed unlock and of a passed one names the seat, the account, the
+/// device, the proof, the result and the failures counted. Nothing prints the password: not that
+/// line, the command, the proof or the answer. The line tested is the value the journal gets,
+/// built by the same call.
 #[test]
 fn the_audit_line_never_carries_the_secret() {
     let rig = rig();
@@ -1155,11 +1164,12 @@ fn the_audit_line_never_carries_the_secret() {
     }
 }
 
-/// Against the box's own `login` stack, through the `pam-check` child of the built
-/// `punktfunk-seats`: the right password unlocks, a wrong one is refused, and the account's third
-/// wrong one in the window is refused without a check. Each child appends to a count file before
-/// it runs the real check, so the count is the checks PAM saw. Makes and removes the account
-/// `pfunlock`, so it needs root.
+/// Unlocks against the box's own `login` stack, through the `pam-check` child of the built
+/// `punktfunk-seats`. The right password unlocks. A wrong one is refused. The account's third
+/// wrong password in the window is refused without a check.
+///
+/// Each child appends to a count file before it runs the real check, so the count is the number
+/// of checks PAM saw. The test makes and removes the account `pfunlock`, so it needs root.
 #[test]
 #[ignore = "needs root, libpam, the login service and a built punktfunk-seats; makes the account pfunlock"]
 fn the_login_stack_unlocks_a_person_s_row() {

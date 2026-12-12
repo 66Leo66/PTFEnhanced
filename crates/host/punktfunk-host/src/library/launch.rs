@@ -117,7 +117,7 @@ pub fn held_back(view: &View, id: &str) -> bool {
         return hidden;
     }
     let catalog = catalog();
-    let Some(e) = catalog.entries.iter().find(|e| library_id_for(e) == id) else {
+    let Some(e) = catalog.entries.iter().find(|e| has_library_id(e, id)) else {
         return false;
     };
     hidden || source_id_for(e).is_some_and(|src| disabled_scanners(view).contains(src))
@@ -198,10 +198,6 @@ pub(crate) fn valid_playnite_id(value: &str) -> bool {
 
 /// Epic URI from a `<namespace>:<catalogItemId>:<appName>` triple or a bare
 /// `appName`. Charset-checked so the URI stays one argv token.
-#[cfg_attr(
-    not(any(windows, target_os = "macos")),
-    allow(dead_code, reason = "Windows and macOS launch Epic")
-)]
 pub(crate) fn epic_launch_uri(value: &str) -> Option<String> {
     let ok = |s: &str| {
         !s.is_empty()
@@ -216,6 +212,24 @@ pub(crate) fn epic_launch_uri(value: &str) -> Option<String> {
     Some(format!(
         "com.epicgames.launcher://apps/{inner}?action=launch&silent=true"
     ))
+}
+
+/// `<runner>:<appName>` → `heroic://launch?…`, the link every OS's Heroic launch opens. `None`
+/// for another runner, or an appName that would not stay one URI token (Epic/Amazon alnum, GOG
+/// digits).
+pub(crate) fn heroic_launch_uri(value: &str) -> Option<String> {
+    let (runner, app) = value.split_once(':')?;
+    if !matches!(runner, "legendary" | "gog" | "nile") {
+        return None;
+    }
+    if app.is_empty()
+        || !app
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(format!("heroic://launch?appName={app}&runner={runner}"))
 }
 
 /// Ubisoft Connect game id, interpolated into `uplay://launch/<id>/0`: digits only.
@@ -287,15 +301,8 @@ pub(crate) fn valid_gamebar_exe(value: &str) -> bool {
         && !value.chars().any(|c| c == '"' || c.is_control())
 }
 
-/// A path on a local drive letter: `X:\` or `X:/`. UNC, device, verbatim and relative paths
-/// are not, so the SYSTEM host never opens one: opening a remote path authenticates this
-/// machine's account to whoever serves it.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn on_local_disk(path: &std::path::Path) -> bool {
-    let lossy = path.to_string_lossy();
-    let b = lossy.as_bytes();
-    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
-}
+#[cfg_attr(not(windows), allow(unused_imports))]
+pub(crate) use pf_paths::on_local_disk;
 
 /// `launcher_ui` values this OS can open (design D4). One kind; a value names
 /// a UI (`heroic` vs `heroic-console`; Windows `playnite` is Fullscreen).
@@ -369,6 +376,23 @@ mod tests {
         assert!(epic_launch_uri("").is_none());
     }
     #[test]
+    fn heroic_launch_uri_names_the_runner_and_guards() {
+        assert_eq!(
+            heroic_launch_uri("nile:amzn1.adg.product.abc-123").as_deref(),
+            Some("heroic://launch?appName=amzn1.adg.product.abc-123&runner=nile")
+        );
+        for bad in [
+            "sideload:x",
+            "legendary:bad name",
+            "gog:1&runner=legendary",
+            "gog:1\" & calc",
+            "gog:",
+            "Quail",
+        ] {
+            assert!(heroic_launch_uri(bad).is_none(), "{bad}");
+        }
+    }
+    #[test]
     fn rockstar_uninstall_entries_name_their_title() {
         let t = rockstar_uninstall_title;
         assert_eq!(
@@ -412,29 +436,6 @@ mod tests {
         assert!(!valid_gamebar_exe("C:\\Games\\a\nb.exe"));
         assert!(!valid_gamebar_exe(r"C:\.exe"));
         assert!(!valid_gamebar_exe("game.exe"));
-    }
-
-    #[test]
-    fn only_a_drive_letter_path_is_on_local_disk() {
-        use std::path::Path;
-        for local in [r"C:\Program Files\Playnite", "d:/Games", r"C:\"] {
-            assert!(on_local_disk(Path::new(local)), "{local}");
-        }
-        for elsewhere in [
-            r"\\server\share\Playnite",
-            "//server/share",
-            r"\/server\share",
-            r"\\server@80\x",
-            r"\\?\UNC\server\share",
-            r"\\?\C:\Games",
-            r"\\.\pipe\x",
-            r"\??\UNC\server\share",
-            "C:Games",
-            r"Games\Playnite",
-            "",
-        ] {
-            assert!(!on_local_disk(Path::new(elsewhere)), "{elsewhere}");
-        }
     }
 
     #[test]

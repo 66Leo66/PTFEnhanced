@@ -68,7 +68,8 @@ pub struct ClientHello {
     /// once this device may connect, and starts no session. An older host streams instead.
     pub access_only: bool,
     /// Every screen this client shows, screen 0 first and matching `hello.mode`; empty for
-    /// one. Under [`reg::FEATURE_SCREENS`]. The further screens' views ride as tag 31.
+    /// one. Under [`reg::FEATURE_SCREENS`]. The further screens' views ride as tag 31, their
+    /// areas and panel sizes as tag 36.
     pub screens: Vec<super::msg::Screen>,
     /// The size the client shows the picture at, when smaller than `hello.mode`: the host builds
     /// the display at the mode and scales the picture to this before encoding. `None` encodes
@@ -76,6 +77,27 @@ pub struct ClientHello {
     pub view: Option<(u32, u32)>,
     /// The screen a preset asks for; `None` leaves it to the host card's pick.
     pub screen_wish: Option<ScreenWish>,
+    /// The size the picture has on the client's glass, in millimetres, width then height: the
+    /// panel when it fills the screen, less in a window. The host declares a display that size,
+    /// at every mode. `None` is unknown and rides as no tag; a zero side reads as `None`.
+    pub display_mm: Option<(u16, u16)>,
+    /// The OS the client runs on, as [`platform_id`] reads it ([`PLATFORM`] in core's own
+    /// dials). Shown beside a paired device; never a fact the host acts on.
+    pub platform: Option<String>,
+    /// This client's ML-DSA-87 certificate, offered on a dial with its P-256 one for the host to
+    /// hold as this device's pin. [`ServerHello::rollover`] answers it.
+    pub rollover: Option<RolloverOffer>,
+}
+
+/// A device's offer of its ML-DSA-87 certificate as its pin: tag 37 the fingerprint, tags 38
+/// and 39 the proof. A host holds only an offer whose proof verifies.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RolloverOffer {
+    pub pin: [u8; 32],
+    /// The certificate (DER) and its key's signature over
+    /// [`crate::tls::device_rollover_message`] of the device's name. Empty from an older client.
+    pub cert: Vec<u8>,
+    pub sig: Vec<u8>,
 }
 
 impl ClientHello {
@@ -84,6 +106,18 @@ impl ClientHello {
     /// hello reads `false`.
     pub fn unlock_follows(&self) -> bool {
         self.features.has(reg::FEATURE_UNLOCK_FOLLOWS)
+    }
+
+    /// This hello, with its offer's proof left off when the hello would pass its cap. The host
+    /// then holds nothing, and the dial still lands.
+    pub fn within_cap(mut self) -> Self {
+        if self.fields().into_body().len() > reg::max_body(Self::TYPE) {
+            if let Some(offer) = &mut self.rollover {
+                offer.cert.clear();
+                offer.sig.clear();
+            }
+        }
+        self
     }
 }
 
@@ -142,6 +176,7 @@ impl V2Message for ClientHello {
             .as_deref()
             .filter(|p| p.len() <= PROFILE_ID_MAX);
         let views = super::msg::screen_views(&self.screens);
+        let areas = super::msg::screen_areas(&self.screens);
         // Tag 24 goes before 23; `tests::start_extensions_and_session_fields_ride_along` pins it.
         let f = f
             .when(label.is_some(), |f| f.str(19, label.unwrap_or("")))
@@ -167,7 +202,25 @@ impl V2Message for ClientHello {
                 let wish = self.screen_wish.as_ref().map(ScreenWish::wire);
                 f.bytes(32, &wish.unwrap_or_default())
             });
+        let mm = self.display_mm.filter(|&(w, h)| w > 0 && h > 0);
+        let platform = self.platform.as_deref().and_then(platform_id);
         super::msg::put_exact_rate(f, 33, &h.mode)
+            .when(mm.is_some(), |f| {
+                let (w, h) = mm.unwrap_or_default();
+                f.bytes(34, &[w.to_le_bytes(), h.to_le_bytes()].concat())
+            })
+            .when(platform.is_some(), |f| {
+                f.str(35, platform.as_deref().unwrap_or_default())
+            })
+            .when(areas.is_some(), |f| {
+                f.bytes(36, areas.as_deref().unwrap_or_default())
+            })
+            .when(self.rollover.is_some(), |f| {
+                let offer = self.rollover.clone().unwrap_or_default();
+                f.bytes(37, &offer.pin)
+                    .when(!offer.cert.is_empty(), |f| f.bytes(38, &offer.cert))
+                    .when(!offer.sig.is_empty(), |f| f.bytes(39, &offer.sig))
+            })
     }
 
     fn from_body(body: &[u8]) -> Result<Self> {
@@ -197,8 +250,10 @@ impl V2Message for ClientHello {
         let (mut pyrowave_bpp_x100, mut slices) = (0u16, 0u8);
         let mut features = FeatureSet::default();
         let (mut profile, mut access_only) = (None, false);
-        let (mut screens, mut view, mut views) = (Vec::new(), None, None);
-        let (mut screen_wish, mut exact_mhz) = (None, 0);
+        let (mut screens, mut view, mut views, mut areas) = (Vec::new(), None, None, None);
+        let (mut screen_wish, mut exact_mhz, mut display_mm) = (None, 0, None);
+        let (mut platform, mut rollover) = (None, None);
+        let (mut rollover_cert, mut rollover_sig) = (Vec::new(), Vec::new());
         let mut seen = Vec::new();
         let mut r = FieldReader::new(body);
         while let Some((tag, v)) = r.next_field()? {
@@ -213,7 +268,8 @@ impl V2Message for ClientHello {
                 4 => h.compositor = CompositorPref::from_u8(u8_of(v)?),
                 5 => h.gamepad = GamepadPref::from_u8(u8_of(v)?),
                 6 => h.bitrate_kbps = u32_of(v)?,
-                // A label never fails the handshake: out of bounds or not UTF-8 is no label.
+                // A label never fails the handshake: out of bounds, not UTF-8 or holding a
+                // control character is no label.
                 7 => h.name = label(v, HELLO_NAME_MAX),
                 8 => h.launch = label(v, HELLO_LAUNCH_MAX),
                 9 => {
@@ -259,11 +315,24 @@ impl V2Message for ClientHello {
                 31 => views = Some(v),
                 32 => screen_wish = ScreenWish::of_wire(v),
                 33 => exact_mhz = super::msg::exact_rate_of(v),
+                34 => display_mm = mm_of(v),
+                35 => platform = std::str::from_utf8(v).ok().and_then(platform_id),
+                36 => areas = Some(v),
+                // A fingerprint of another length offers nothing.
+                37 => rollover = <[u8; 32]>::try_from(v).ok(),
+                38 => rollover_cert = v.to_vec(),
+                39 => rollover_sig = v.to_vec(),
                 _ => {}
             }
         }
+        let rollover = rollover.map(|pin| RolloverOffer {
+            pin,
+            cert: rollover_cert,
+            sig: rollover_sig,
+        });
         h.mode = h.mode.stating(exact_mhz);
         super::msg::read_screen_views(&mut screens, views.unwrap_or_default());
+        super::msg::read_screen_areas(&mut screens, areas.unwrap_or_default());
         // Fold what this build cannot honour onto its default.
         h.audio_channels = crate::audio::normalize_channels(h.audio_channels);
         if h.audio_rate_hz == 0 {
@@ -289,18 +358,35 @@ impl V2Message for ClientHello {
             screens,
             view,
             screen_wish,
+            display_mm,
+            platform,
+            rollover,
         })
     }
+}
+
+/// Tag 34: `width u16 ‖ height u16`, millimetres. Another length or a zero side is no value,
+/// never an error.
+fn mm_of(v: &[u8]) -> Option<(u16, u16)> {
+    let b: [u8; 4] = v.try_into().ok()?;
+    let mm = (
+        u16::from_le_bytes([b[0], b[1]]),
+        u16::from_le_bytes([b[2], b[3]]),
+    );
+    (mm.0 > 0 && mm.1 > 0).then_some(mm)
 }
 
 fn bad() -> crate::error::PunktfunkError {
     crate::error::PunktfunkError::InvalidArg("bad handshake field")
 }
 
+/// 1 to `max` bytes of UTF-8 with no control character, else no label.
 fn label(v: &[u8], max: usize) -> Option<String> {
     (!v.is_empty() && v.len() <= max)
-        .then(|| std::str::from_utf8(v).ok().map(String::from))
+        .then(|| std::str::from_utf8(v).ok())
         .flatten()
+        .filter(|s| !s.contains(char::is_control))
+        .map(String::from)
 }
 
 /// Longest connector a [`ScreenEcho::Monitor`] carries; a longer one reads as no echo.
@@ -519,6 +605,9 @@ pub struct ServerHello {
     pub picture: Option<(u32, u32)>,
     /// The role this session got among the host's screens. `None` from a host that does not say.
     pub role: Option<RoleEcho>,
+    /// The fingerprint of the host's ML-DSA-87 certificate, once the host holds the client's
+    /// [`ClientHello::rollover`] as that device's pin. The client holds it as the host's pin.
+    pub rollover: Option<[u8; 32]>,
 }
 
 impl V2Message for ServerHello {
@@ -569,7 +658,9 @@ impl V2Message for ServerHello {
         let f = self.picture.put(f, 29).when(self.role.is_some(), |f| {
             f.bytes(30, &self.role.map_or([0; 2], RoleEcho::wire))
         });
-        super::msg::put_exact_rate(f, 31, &w.mode)
+        super::msg::put_exact_rate(f, 31, &w.mode).when(self.rollover.is_some(), |f| {
+            f.bytes(32, &self.rollover.unwrap_or_default())
+        })
     }
 
     fn from_body(body: &[u8]) -> Result<Self> {
@@ -604,7 +695,7 @@ impl V2Message for ServerHello {
         let (mut session_id, mut clock_origin_ns, mut suite) = (None, 0, None);
         let mut features = FeatureSet::default();
         let (mut profile, mut screen, mut picture, mut role) = (None, None, None, None);
-        let mut exact_mhz = 0;
+        let (mut exact_mhz, mut rollover) = (0, None);
         let mut seen = Vec::new();
         let mut r = FieldReader::new(body);
         while let Some((tag, v)) = r.next_field()? {
@@ -663,6 +754,7 @@ impl V2Message for ServerHello {
                 29 => picture = <Option<(u32, u32)> as FieldValue>::get(v)?,
                 30 => role = RoleEcho::of_wire(v),
                 31 => exact_mhz = super::msg::exact_rate_of(v),
+                32 => rollover = <[u8; 32]>::try_from(v).ok(),
                 _ => {}
             }
         }
@@ -694,6 +786,7 @@ impl V2Message for ServerHello {
             screen,
             picture,
             role,
+            rollover,
         })
     }
 }
@@ -874,12 +967,12 @@ mod tests {
         /// changes nothing.
         #[test]
         fn hellos_settle_after_one_trip(h in hello_strategy(), w in welcome_strategy()) {
-            let ch = ClientHello { hello: h, client_label: None, abr_features: 0, preset: None, link: LinkFacts::default(), probe_only: false, pyrowave_bpp_x100: 0, slices: 0, resume: None, suites: vec![], features: FeatureSet::default(), profile: None, access_only: false, screens: vec![], view: None, screen_wish: None };
+            let ch = ClientHello { hello: h, client_label: None, abr_features: 0, preset: None, link: LinkFacts::default(), probe_only: false, pyrowave_bpp_x100: 0, slices: 0, resume: None, suites: vec![], features: FeatureSet::default(), profile: None, access_only: false, screens: vec![], view: None, screen_wish: None, display_mm: None, platform: None, rollover: None };
             let once = ClientHello::from_body(&ch.fields().into_body()).unwrap();
             let twice = ClientHello::from_body(&once.fields().into_body()).unwrap();
             prop_assert_eq!(twice, once);
 
-            let sh = ServerHello { welcome: w, session_id: [7; 16], clock_origin_ns: 1, suite: None, features: FeatureSet::default(), profile: None, screen: None, picture: None, role: None };
+            let sh = ServerHello { welcome: w, session_id: [7; 16], clock_origin_ns: 1, suite: None, features: FeatureSet::default(), profile: None, screen: None, picture: None, role: None, rollover: None };
             let once = ServerHello::from_body(&sh.fields().into_body()).unwrap();
             let twice = ServerHello::from_body(&once.fields().into_body()).unwrap();
             prop_assert_eq!(twice, once);
@@ -922,6 +1015,89 @@ mod tests {
         assert_eq!(ServerHello::from_body(&old).unwrap().welcome.mode, whole);
     }
 
+    /// The picture's size rides `ClientHello` tag 34 as `width u16 ‖ height u16`, after
+    /// everything else. `None`, a zero side or a torn value is no tag and reads as `None`.
+    #[test]
+    fn a_display_size_rides_client_hello() {
+        let mut ch = ClientHello::from_body(&Fields::new().into_body()).unwrap();
+        assert_eq!(ch.display_mm, None);
+        let plain = ch.fields().into_body();
+        ch.display_mm = Some((600, 340));
+        let body = ch.fields().into_body();
+        assert_eq!(body[..plain.len()], plain[..]);
+        assert_eq!(body[plain.len()..], [0x22, 0x04, 0x58, 0x02, 0x54, 0x01]);
+        assert_eq!(ClientHello::from_body(&body).unwrap(), ch);
+
+        ch.display_mm = Some((600, 0));
+        assert_eq!(ch.fields().into_body(), plain);
+        let read = |v: &[u8]| {
+            ClientHello::from_body(&Fields::new().bytes(34, v).into_body())
+                .unwrap()
+                .display_mm
+        };
+        assert_eq!(read(&[163, 0, 163, 0]), Some((163, 163)));
+        for torn in [
+            &[][..],
+            &[163, 0, 163],
+            &[163, 0, 0, 0],
+            &[163, 0, 163, 0, 0],
+        ] {
+            assert_eq!(read(torn), None, "{torn:02x?}");
+        }
+    }
+
+    /// The client's offer rides `ClientHello` tag 37, the host's answer `ServerHello` tag 32.
+    #[test]
+    fn a_rollover_offer_rides_both_hellos() {
+        let mut ch = ClientHello::from_body(&Fields::new().into_body()).unwrap();
+        assert_eq!(ch.rollover, None);
+        let offer = RolloverOffer {
+            pin: [0xc1; 32],
+            cert: vec![1; 7_500],
+            sig: vec![2; 4_627],
+        };
+        ch.rollover = Some(offer.clone());
+        let back = ClientHello::from_body(&ch.fields().into_body()).unwrap();
+        assert_eq!(back.rollover, Some(offer.clone()));
+        // An older client's offer is the fingerprint alone.
+        ch.rollover = Some(RolloverOffer {
+            pin: [0xc1; 32],
+            ..RolloverOffer::default()
+        });
+        let bare = ClientHello::from_body(&ch.fields().into_body()).unwrap();
+        assert_eq!(bare.rollover, ch.rollover);
+        // A fingerprint of another length offers nothing and fails no handshake.
+        let short = Fields::new()
+            .bytes(37, &[0xc1; 31])
+            .bytes(38, &[1])
+            .into_body();
+        assert_eq!(ClientHello::from_body(&short).unwrap().rollover, None);
+        // A proof fits beside the longest name and launch; past the cap it is left off.
+        ch.hello.name = Some("n".repeat(HELLO_NAME_MAX));
+        ch.hello.launch = Some("l".repeat(HELLO_LAUNCH_MAX));
+        ch.rollover = Some(offer.clone());
+        assert_eq!(ch.clone().within_cap().rollover, Some(offer));
+        ch.hello.launch = Some("l".repeat(reg::max_body(reg::MSG_CLIENT_HELLO)));
+        ch.rollover.as_mut().unwrap().cert = vec![1; reg::max_body(reg::MSG_CLIENT_HELLO)];
+        let fitted = ch.within_cap();
+        assert!(fitted.fields().into_body().len() <= reg::max_body(reg::MSG_CLIENT_HELLO));
+        assert_eq!(
+            fitted.rollover.map(|o| (o.pin, o.cert.len())),
+            Some(([0xc1; 32], 0))
+        );
+
+        let mut sh = ServerHello::from_body(&Fields::new().bytes(1, &[0; 16]).into_body()).unwrap();
+        assert_eq!(sh.rollover, None);
+        sh.rollover = Some([0x4b; 32]);
+        let back = ServerHello::from_body(&sh.fields().into_body()).unwrap();
+        assert_eq!(back.rollover, Some([0x4b; 32]));
+        let long = Fields::new().bytes(1, &[0; 16]).bytes(32, &[0x4b; 33]);
+        assert_eq!(
+            ServerHello::from_body(&long.into_body()).unwrap().rollover,
+            None
+        );
+    }
+
     /// The ask rides `ClientHello` tag 23 with the `PROFILES` bit, the echo `ServerHello` tag 27.
     /// An id over [`PROFILE_ID_MAX`] is never sent, and one that arrives is no ask.
     #[test]
@@ -949,8 +1125,8 @@ mod tests {
     }
 
     /// The screen echo rides `ServerHello` tag 28, after the profile: `0x00` for the session's
-    /// own screen, else the connector. A host that says nothing, or an empty or oversized
-    /// value, reads as no echo.
+    /// own screen, else the connector. A host that says nothing, or an empty, oversized or
+    /// control-character value, reads as no echo.
     #[test]
     fn the_screen_echo_rides_server_hello() {
         let hex = |sh: &ServerHello| -> String {
@@ -986,6 +1162,8 @@ mod tests {
         assert_eq!(read(b"DP-1"), Some(ScreenEcho::Monitor("DP-1".into())));
         assert_eq!(read(&[]), None);
         assert_eq!(read(&[b'x'; CONNECTOR_MAX + 1]), None);
+        assert_eq!(read(b"x\n{\"window\":{\"w\":1,\"h\":1}}"), None);
+        assert_eq!(read(b"DP-1\x7f"), None);
     }
 
     /// A shared screen rides tag 28 as `0xFF`. A build without the variant reads every value but
@@ -1093,7 +1271,7 @@ mod tests {
     /// it.
     #[test]
     fn an_unknown_tag_is_skipped() {
-        let ch = Fields::new().u8(10, 6).bytes(33, &[9, 9]).into_body();
+        let ch = Fields::new().u8(10, 6).bytes(35, &[9, 9]).into_body();
         assert_eq!(ClientHello::from_body(&ch).unwrap().hello.audio_channels, 6);
         let sh = Fields::new().bytes(1, &[0; 16]).bytes(31, &[9]).into_body();
         assert_eq!(ServerHello::from_body(&sh).unwrap().session_id, [0; 16]);
@@ -1168,8 +1346,31 @@ mod tests {
     }
 
     #[test]
+    fn platform_rides_as_tag_35_and_only_as_an_id() {
+        let read = |v: &[u8]| {
+            ClientHello::from_body(&Fields::new().bytes(35, v).into_body())
+                .unwrap()
+                .platform
+        };
+        assert_eq!(read(b"macos").as_deref(), Some("macos"));
+        // Not an id is no platform, never a failed handshake or a cleaned-up guess.
+        for bad in [&b""[..], b"MacOS", b"mac os", b"\xff", b"seventeen-chars-x"] {
+            assert_eq!(read(bad), None, "{bad:?}");
+        }
+        let mut ch = ClientHello::from_body(&Fields::new().into_body()).unwrap();
+        ch.platform = Some(PLATFORM.into());
+        let back = ClientHello::from_body(&ch.fields().into_body()).unwrap();
+        assert_eq!(back.platform.as_deref(), Some(PLATFORM));
+        // A value that is not an id is left off the wire.
+        ch.platform = Some("Not An Id".into());
+        let back = ClientHello::from_body(&ch.fields().into_body()).unwrap();
+        assert_eq!(back.platform, None);
+    }
+
+    #[test]
     fn start_extensions_and_session_fields_ride_along() {
         let ch = ClientHello {
+            rollover: None,
             hello: Hello {
                 mode: Mode {
                     width: 1920,
@@ -1213,6 +1414,8 @@ mod tests {
             screens: vec![],
             view: None,
             screen_wish: None,
+            display_mm: None,
+            platform: None,
         };
         // The bytes on the wire are pinned: a change here is a wire change.
         let frame: String = ch.encode_v2().iter().map(|b| format!("{b:02x}")).collect();
@@ -1295,7 +1498,26 @@ mod tests {
         );
         assert_eq!(ClientHello::from_body(&body).unwrap(), wished);
 
+        // A further screen's area and panel size ride last, as tag 36.
+        let placed = {
+            let mut p = wished.clone();
+            p.screens[1].area = Some(super::super::msg::ScreenArea {
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            });
+            p.screens[1].panel_mm = Some((527, 296));
+            p
+        };
+        let body = placed.fields().into_body();
+        let plain = wished.fields().into_body();
+        assert_eq!(body[..plain.len()], plain[..]);
+        assert_eq!(body[plain.len()..plain.len() + 2], [0x24, 0x18]);
+        assert_eq!(ClientHello::from_body(&body).unwrap(), placed);
+
         let sh = ServerHello {
+            rollover: None,
             welcome: ServerHello::from_body(&Fields::new().bytes(1, &[0; 16]).into_body())
                 .unwrap()
                 .welcome,

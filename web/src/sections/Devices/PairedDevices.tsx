@@ -21,10 +21,12 @@ import {
 } from "@/api/gen/native/native";
 import { useDialogs } from "@/components/dialogs";
 import { PasswordConfirmDialog } from "@/components/password-confirm";
-import { ROW } from "@/components/stagger";
+import { ROW, ROW_EXIT } from "@/components/stagger";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { fmtAgo } from "@/lib/format";
 import { widensAccess } from "@/lib/password-gates";
+import { platformName } from "@/lib/platform";
 import { m } from "@/paraglide/messages";
 import {
 	ClientPolicySheet,
@@ -35,6 +37,7 @@ import { EditAccessSheet, type EditAccessTarget } from "./EditAccessSheet";
 import {
 	deviceName,
 	hasAccess,
+	keyAlgorithmName,
 	type PairedProtocol,
 	type PairedRow,
 	pairedListView,
@@ -42,6 +45,7 @@ import {
 	planesWithRows,
 	renameBody,
 	rowControls,
+	stillOnP256,
 	storedAccess,
 } from "./pairedRows";
 
@@ -305,10 +309,12 @@ export function usePairedDevices() {
 	};
 }
 /**
- * One paired device. Its protocol and fingerprint ride the details line. What can be changed is
+ * One paired device. Its details line says how it pairs, what it runs when the host knows, and
+ * when it last connected, or its fingerprint where the host has no time for it; the full
+ * fingerprint is the line's tooltip. What can be changed is
  * what you click, each with a pencil: the name (a Moonlight device's, whose certificate carries
  * none), the access chip, the display line. Unpair is the row's one button. A Moonlight row
- * carries no access fields and reads "Full (ungoverned)".
+ * carries no access fields and reads "Always full control".
  */
 export const PairedRowView: FC<{
 	row: PairedRow;
@@ -334,18 +340,40 @@ export const PairedRowView: FC<{
 }) => (
 	<motion.li
 		variants={ROW}
+		exit={ROW_EXIT}
 		className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1.5 py-3 md:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1.3fr)_minmax(0,0.6fr)_auto]"
 	>
 		<div className="order-1 min-w-0">
 			<Setting label={m.action_rename()} disabled={busy} onClick={onRename}>
 				<span className="truncate font-medium">{r.name || "—"}</span>
 			</Setting>
-			<div className="truncate text-xs text-muted-foreground">
+			<div
+				className="truncate text-xs text-muted-foreground"
+				title={r.fingerprint}
+			>
 				{r.protocol === "native"
 					? m.pairing_protocol_native()
 					: m.pairing_protocol_moonlight()}{" "}
-				· <span className="font-mono">{r.fingerprint.slice(0, 16)}…</span>
+				· {platformName(r.platform) && <>{platformName(r.platform)} · </>}
+				{keyAlgorithmName(r.keyAlgorithm) && (
+					<>
+						{m.devices_key_algorithm({
+							algorithm: keyAlgorithmName(r.keyAlgorithm) ?? "",
+						})}{" "}
+						·{" "}
+					</>
+				)}
+				{r.lastSeenUnix ? (
+					m.devices_last_seen({ when: fmtAgo(r.lastSeenUnix, nowUnix) })
+				) : (
+					<span className="font-mono">{r.fingerprint.slice(0, 16)}…</span>
+				)}
 			</div>
+			{stillOnP256(r) && (
+				<div className="text-xs text-amber-600 dark:text-amber-500">
+					{m.devices_key_p256_hint()}
+				</div>
+			)}
 		</div>
 		<div className="order-2 justify-self-end md:order-5">
 			<Button

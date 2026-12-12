@@ -5,6 +5,7 @@ import androidx.test.core.app.ApplicationProvider
 import io.unom.punktfunk.kit.discovery.DiscoveredHost
 import io.unom.punktfunk.kit.discovery.WakeLoop
 import io.unom.punktfunk.kit.security.ClientIdentity
+import io.unom.punktfunk.kit.security.HostPins
 import io.unom.punktfunk.kit.security.KnownHostStore
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -55,6 +56,58 @@ class HostServicesTest {
         assertFalse(store.getByFp(OTHER)!!.paired)
     }
 
+    /** The rollover as the shell sees it: a pending pin, then a confirmed one, kept on the paired record. */
+    @Test
+    fun a_dial_keeps_the_mldsa87_pin_it_learned_and_offers_it_next() = runBlocking<Unit> {
+        val kh = store.trust(ADDR, PORT, "Desk", FP, paired = true)
+        val hex = "0b".repeat(32)
+        val pin = ByteArray(32) { 0x0b }
+        native.handles += listOf(7L, 8L, 9L, 0L, 10L, 11L)
+        native.pq = byteArrayOf(1) + pin
+        val first = services.dial(spec(FP), kh, "Desk") as HostServices.Connected
+        assertEquals("", native.specs.last().pqPin)
+        assertEquals(HostPins(FP, hex, false), store.byId(kh.id)!!.pins)
+        assertEquals(HostPins(FP, hex, false), first.record!!.pins)
+        // The next connect dials with the pending pin and ends on it confirmed.
+        native.pq = byteArrayOf(2) + pin
+        services.dial(spec(FP), first.record, "Desk")
+        assertEquals(hex, native.specs.last().pqPin)
+        assertFalse(native.specs.last().pqConfirmed)
+        assertEquals(HostPins(FP, hex, true), store.byId(kh.id)!!.pins)
+        // No answer from the native layer keeps what is saved, and so does a failed connect.
+        native.pq = null
+        services.dial(spec(FP), store.byId(kh.id), "Desk")
+        assertTrue(native.specs.last().pqConfirmed)
+        native.tokens += "io"
+        assertTrue(services.dial(spec(FP), store.byId(kh.id), "Desk") is HostServices.Failed)
+        assertEquals(HostPins(FP, hex, true), store.byId(kh.id)!!.pins)
+        // A pairing that gave no pin starts it over: the next connect offers this device's afresh.
+        services.trustPaired(ADDR, PORT, "Desk", HostServices.Paired.Ok(FP))
+        assertEquals(HostPins(FP), store.byId(kh.id)!!.pins)
+        services.dial(spec(FP), store.byId(kh.id), "Desk")
+        assertEquals("", native.specs.last().pqPin)
+        assertFalse(native.specs.last().pqConfirmed)
+        // A pairing that gave the host's pin saves it, and the next connect dials it.
+        native.pairAnswer = "$FP 2 $hex"
+        val again = services.pair(ADDR, PORT, me, "1234", "Phone") as HostServices.Paired.Ok
+        services.trustPaired(ADDR, PORT, "Desk", again)
+        assertEquals(HostPins(FP, hex, true), store.byId(kh.id)!!.pins)
+        services.dial(spec(FP), store.byId(kh.id), "Desk")
+        assertEquals(hex, native.specs.last().pqPin)
+        assertTrue(native.specs.last().pqConfirmed)
+    }
+
+    /** A host not paired keeps no ML-DSA-87 pin, whatever a connect to it learned. */
+    @Test
+    fun a_host_not_paired_keeps_no_mldsa87_pin() = runBlocking<Unit> {
+        native.handles += 7L
+        native.fingerprint = OTHER
+        native.pq = byteArrayOf(1) + ByteArray(32) { 0x0b }
+        val first = services.dial(spec(), null, "Sofa") as HostServices.Connected
+        assertFalse(first.record!!.paired)
+        assertEquals(HostPins(OTHER), store.getByFp(OTHER)!!.pins)
+    }
+
     @Test
     fun a_host_that_asks_for_a_pin_refuses_the_dial_until_paired() = runBlocking<Unit> {
         native.handles += 0L
@@ -67,7 +120,7 @@ class HostServicesTest {
         assertTrue(store.all().isEmpty())
         native.pairAnswer = FP
         val paired = services.pair(ADDR, PORT, me, "1234", "Phone") as HostServices.Paired.Ok
-        assertTrue(services.trustPaired(ADDR, PORT, "Desk", paired.fp).paired)
+        assertTrue(services.trustPaired(ADDR, PORT, "Desk", paired).paired)
         assertTrue(store.getByFp(FP)!!.paired)
     }
 
@@ -214,6 +267,10 @@ class HostServicesTest {
         var mgmtPort = 0
         var pairAnswer = ""
 
+        /** What each connect was asked for, and the pin reply the next ones end on (`null` keeps what is saved). */
+        val specs = mutableListOf<DialSpec>()
+        var pq: ByteArray? = null
+
         /** The fingerprint the [n]th probe hears, counted from 1. */
         var answers: (Int) -> String? = { null }
         val probed = mutableListOf<String>()
@@ -235,6 +292,7 @@ class HostServicesTest {
 
         override suspend fun connect(spec: DialSpec, unlock: Unlock?): Long {
             connects++
+            specs += spec
             unlocks += unlock?.secret?.copyOf()
             wire?.let { held ->
                 wire = null
@@ -251,6 +309,7 @@ class HostServicesTest {
 
         override fun fingerprint(handle: Long): String = fingerprint
         override fun mgmtPort(handle: Long): Int = mgmtPort
+        override fun pqPin(handle: Long): ByteArray? = pq
         override fun probe(address: String, port: Int, timeoutMs: Int): String? {
             probed += "$address:$port"
             return answers(probed.size)

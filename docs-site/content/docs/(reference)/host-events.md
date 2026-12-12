@@ -23,7 +23,7 @@ run a command or call a webhook on an event, see [Events & hooks](/docs/automati
 | `access.granted` / `access.changed` | you pick a device's access when pairing / edit it later | device, `grants` bits, `expires_unix` (absent: no expiry) |
 | `access.expired` | a streaming device's access runs out | device |
 | `display.created` / `display.released` | a virtual display is created / kept displays are released | backend and mode / count |
-| `library.changed` | the game library changes | `source`: `manual` or the provider id |
+| `library.changed` | the game library changes | `source`: `manual`, the provider id, or `box` when a door's copy of the owner's library changes |
 | `downloads.changed` | a title's download starts, pauses or ends, or its files are removed | `app`, `title`, `state` (`queued`, `paused`, `done`, `failed`, `cancelled`, `removed`, …) |
 | `emulators.changed` | a managed emulator is installed or removed | emulator `id` |
 | `update.available` | a newer release is found, once per version | version, channel, install kind (`apt`, `windows-installer`, …) |
@@ -33,6 +33,7 @@ run a command or call a webhook on an event, see [Events & hooks](/docs/automati
 | `store.changed` | a plugin install or uninstall finished, or a catalog refreshed | nothing: re-read the store |
 | `settings.changed` | host settings changed in the console | the setting ids |
 | `host.started` / `host.stopping` | the host comes up / shuts down | version, whether GameStream is on |
+| `host.sleeping` | the machine is about to sleep, whatever asked for it | nothing; a hook can [hold the sleep](/docs/automation#before-the-host-sleeps) |
 
 Each event is one JSON object with a rising `seq`, a `ts_ms` timestamp and a `schema` version.
 Fields are only ever added, never renamed.

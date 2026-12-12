@@ -2,10 +2,10 @@
 //
 // Two kinds of caller reach the management API and they hold different things. A plugin, the
 // runner or the console holds a bearer token the host wrote to a file — that is `staticBearer`.
-// A browser holds no token and no client certificate; it holds a non-extractable P-256 key it
-// paired with, and proves that the same way it does on the streaming control stream: the host
-// issues a nonce, the key signs it bound to the host's own identity, and the exchange returns a
-// short-lived token. That is `deviceKey`.
+// A browser holds no token and no client certificate; it holds a non-extractable key it paired
+// with (ECDSA P-256 or P-384, or ML-DSA-87), and proves that the same way it does on the
+// streaming control stream: the host issues a nonce, the key signs it bound to the host's own
+// identity, and the exchange returns a short-lived token. That is `deviceKey`.
 //
 // The seam is deliberately small — a header, and "drop it" — so the HTTP paths on both surfaces
 // stay indifferent to which kind they were given. A refresh is the credential's own business.
@@ -14,14 +14,14 @@
 // the key, which in a browser is the wasm glue and nowhere else.
 
 import type { Fetch } from "./connection.js";
-import { hexToBytes, rawToDer, toBase64 } from "./ecdsa.js";
+import { hexToBytes, toBase64, wireSignature } from "./ecdsa.js";
 
 /**
  * Something that can prove a paired device without giving up its key.
  *
  * `spki` is the public half as base64 DER — the bytes the host stored the SHA-256 of at pairing.
- * `sign` returns what WebCrypto returns: raw `r || s`; the credential converts to DER, which is
- * what the host verifies.
+ * `sign` returns what WebCrypto returns: raw `r || s` for ECDSA, which the credential converts
+ * to the DER the host verifies, or an ML-DSA signature, which goes as it is.
  */
 export interface Signer {
 	readonly spki: () => Promise<string>;
@@ -65,6 +65,14 @@ export interface DeviceKeyOptions {
 	 */
 	readonly hostFingerprint: string;
 	readonly signer: Signer;
+	/**
+	 * A P-384 or ML-DSA-87 key to move this device to. Each exchange offers it until the host
+	 * keeps it as the device's next key. Every later exchange signs with it, and its first one
+	 * makes it the device's key: `signer` stops working at this host.
+	 */
+	readonly next?: Signer;
+	/** The host kept `next`. Sign with it anywhere else this device meets the host. */
+	readonly onNextKey?: () => void;
 	/** Defaults to `globalThis.fetch`. A CA-pinning fetch goes here where one exists. */
 	readonly fetch?: Fetch;
 	/** Seconds before expiry at which the token is treated as gone. Default 60. */
@@ -98,25 +106,47 @@ export const signedMessage = (
 	return out;
 };
 
-/** Thrown by `deviceKey` when the host will not exchange: not paired, stale nonce, or a bad
- *  signature — the host deliberately does not say which. */
+/**
+ * Thrown by `deviceKey` when the host will not exchange. For an unknown device, a stale nonce
+ * or a bad signature the host deliberately does not say which, and `code` is undefined. A key
+ * that signed correctly hears why: `device_key_moved` (the device moved to a newer key),
+ * `device_access_expired` (its access ended) or `device_key_retired` (the host no longer accepts
+ * this kind of key). Only the last and an uncoded refusal mean pairing again.
+ */
 export class DeviceRefused extends Error {
-	constructor(readonly status: number) {
+	constructor(
+		readonly status: number,
+		readonly code?: string,
+	) {
 		super(
-			status === 401
-				? "this host no longer accepts this device — pair again"
-				: `the device token exchange failed (${status})`,
+			code === "device_access_expired"
+				? "this device's access to the host ended"
+				: code === "device_key_moved"
+					? "this device moved to a newer key that is not loaded here"
+					: status === 401
+						? "this host no longer accepts this device — pair again"
+						: `the device token exchange failed (${status})`,
 		);
 		this.name = "DeviceRefused";
 	}
 }
+
+/** The `code` of a refused exchange's `ApiError` body, when the host sent one. */
+const refusalCode = async (res: Response): Promise<string | undefined> => {
+	const body = (await res.json().catch(() => undefined)) as
+		| { code?: unknown }
+		| undefined;
+	return typeof body?.code === "string" ? body.code : undefined;
+};
 
 /**
  * A paired device key, exchanged for a short-lived token and renewed when the host stops
  * accepting one.
  *
  * The token is held here and nowhere else: it is authority, and one place to drop it is the
- * point. A burst of calls shares one exchange instead of running one each.
+ * point. A burst of calls shares one exchange instead of running one each. With `next`, both
+ * keys sign the same message in one exchange, so the host learns the next key from a device it
+ * already trusts.
  */
 export const deviceKey = (opts: DeviceKeyOptions): Credential => {
 	const doFetch: Fetch = opts.fetch ?? ((i, init) => globalThis.fetch(i, init));
@@ -124,8 +154,11 @@ export const deviceKey = (opts: DeviceKeyOptions): Credential => {
 	let token: string | null = null;
 	let expiresAt = 0;
 	let pending: Promise<string> | null = null;
+	let signer = opts.signer;
+	let offered = opts.next;
 
-	const exchange = async (): Promise<string> => {
+	/** One exchange: `by` signs a fresh nonce, and `next` rides along as the next key. */
+	const attempt = async (by: Signer, next: Signer | undefined) => {
 		const challenge = await doFetch(`${opts.url}/api/v1/auth/device/challenge`, {
 			method: "POST",
 			cache: "no-store",
@@ -133,22 +166,52 @@ export const deviceKey = (opts: DeviceKeyOptions): Credential => {
 		if (!challenge.ok) throw new DeviceRefused(challenge.status);
 		const { nonce } = (await challenge.json()) as { nonce: string };
 
-		const raw = await opts.signer.sign(signedMessage(opts.hostFingerprint, nonce));
+		const message = signedMessage(opts.hostFingerprint, nonce);
+		const proof = async (signer: Signer) => ({
+			device_key: await signer.spki(),
+			signature: toBase64(wireSignature(await signer.sign(message))),
+		});
 		const res = await doFetch(`${opts.url}/api/v1/auth/device/token`, {
 			method: "POST",
 			cache: "no-store",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify({
-				device_key: await opts.signer.spki(),
+				...(await proof(by)),
 				nonce,
-				// The host verifies ASN.1 DER; WebCrypto signs raw.
-				signature: toBase64(rawToDer(raw)),
+				next_key: next ? await proof(next) : undefined,
 			}),
 		});
-		if (!res.ok) throw new DeviceRefused(res.status);
-		const grant = (await res.json()) as { token: string; expires_at: number };
+		if (!res.ok) throw new DeviceRefused(res.status, await refusalCode(res));
+		return (await res.json()) as {
+			token: string;
+			expires_at: number;
+			next_key?: boolean;
+		};
+	};
+
+	const exchange = async (): Promise<string> => {
+		const next = offered;
+		let moved = false;
+		const grant = await attempt(signer, next).catch((e: unknown) => {
+			if (!(e instanceof DeviceRefused) || e.status !== 401) throw e;
+			// Another tab already moved this device to the offered key: sign with it. A
+			// refusal with no code may be a nonce the host lost in a restart: ask once more.
+			moved = e.code === "device_key_moved" && next !== undefined;
+			if (e.code !== undefined && !moved) throw e;
+			if (!moved || !next) return attempt(signer, next);
+			// An uncoded refusal of the next key says less than the host's first answer did.
+			return attempt(next, undefined).catch((again: unknown) => {
+				const uncoded = again instanceof DeviceRefused && again.status === 401 && !again.code;
+				throw uncoded ? e : again;
+			});
+		});
 		token = grant.token;
 		expiresAt = grant.expires_at;
+		if (next && (moved || grant.next_key)) {
+			signer = next;
+			offered = undefined;
+			opts.onNextKey?.();
+		}
 		return grant.token;
 	};
 

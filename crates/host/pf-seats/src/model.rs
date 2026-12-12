@@ -1,17 +1,20 @@
-//! Persisted seat model and deterministic resource allocation.
+//! The ledger: the supervisor's saved list of seats, and how each seat gets its ports and slot.
 //!
-//! A ledger has one schema version and at most four seats. IDs remain stable
-//! while names, accounts, ports, and display slots are unique. Display slots
-//! are fixed at 12 through 15; the native, management and browser ports each
-//! come from a fixed pool of four.
-//! Every value is validated again after deserialization. Runtime state is an
-//! observation, not a substitute for the backend's own process identity.
+//! A ledger has one schema version and at most [`MAX_SEATS`] rows, one per seat. A row's id
+//! never changes. Names, accounts, ports and display slots are unique across rows. The display
+//! slot and the native, management and browser ports each come from a fixed pool of that size.
+//! The box's seat limit says how many rows a new seat may join ([`Ledger::room`]); a row past a
+//! lowered limit stays valid. Every value is checked again when the ledger is loaded.
 //!
-//! Whose account a row runs on is its [`RowKind`]: one the supervisor made, the box owner's
-//! (Linux), or a person's own, recorded by uid on Linux and by SID on Windows, where its name
-//! follows the SAM rule. The ledger and every IPC frame spell the kind as six flat fields;
-//! `SeatRecord` is the one place they are read and written, and every rule about a kind is a
-//! method of [`RowKind`]. An adopted account takes a slot and ports like any seat.
+//! A row's runtime state is what the backend last observed. It does not replace the backend's
+//! own knowledge of which process is the seat.
+//!
+//! A row's [`RowKind`] says whose account the seat runs on: an account the supervisor made, the
+//! box owner's (Linux), or a person's own. A person's account is recorded by uid on Linux and by
+//! SID on Windows, where its name follows the SAM naming rule. On disk and in every IPC frame
+//! the kind is spelled as six flat fields. `SeatRecord` is the one place that reads and writes
+//! them, and every rule about a kind is a method of [`RowKind`]. A seat on an existing account
+//! takes a slot and ports like any other.
 
 use crate::backend::Adopted;
 use rand::Rng;
@@ -21,19 +24,23 @@ use std::fmt;
 use std::str::FromStr;
 
 pub const LEDGER_SCHEMA_VERSION: u32 = 1;
-pub const MAX_SEATS: usize = 4;
-pub const DISPLAY_SLOTS: [u8; MAX_SEATS] = [12, 13, 14, 15];
+/// The most rows a ledger holds, and the size of every pool. The box's seat limit is at most this.
+pub const MAX_SEATS: usize = pf_paths::seat::SEAT_SLOTS.len();
+pub const DISPLAY_SLOTS: [u8; MAX_SEATS] = pf_paths::seat::SEAT_SLOTS;
 /// The console host's own defaults, which a test here holds equal to
 /// `pf_host_config::listen`. A seat on either could never run beside the console host.
 pub const RESERVED_PORTS: [u16; 2] = [CONSOLE_NATIVE_PORT, CONSOLE_MGMT_PORT];
 pub const CONSOLE_NATIVE_PORT: u16 = 9777;
 pub const CONSOLE_MGMT_PORT: u16 = 47990;
-/// After the browser plane's 9778.
-pub const DEFAULT_NATIVE_PORTS: [u16; MAX_SEATS] = [9779, 9780, 9781, 9782];
-pub const DEFAULT_MGMT_PORTS: [u16; MAX_SEATS] = [47995, 47996, 47997, 47998];
+/// After the browser plane's 9778. The fifth seat's follows the first four's browser ports.
+pub const DEFAULT_NATIVE_PORTS: [u16; MAX_SEATS] = [9779, 9780, 9781, 9782, 9787, 9788, 9789, 9790];
+/// Loopback TCP, one per seat host.
+pub const DEFAULT_MGMT_PORTS: [u16; MAX_SEATS] =
+    [47995, 47996, 47997, 47998, 47999, 48000, 48001, 48002];
 /// Each seat's browser plane, beside its native port: the seat whose native port is the n-th of
 /// [`DEFAULT_NATIVE_PORTS`] streams to browsers on the n-th of these.
-pub const DEFAULT_BROWSER_PORTS: [u16; MAX_SEATS] = [9783, 9784, 9785, 9786];
+pub const DEFAULT_BROWSER_PORTS: [u16; MAX_SEATS] =
+    [9783, 9784, 9785, 9786, 9791, 9792, 9793, 9794];
 /// `LM20_UNLEN` (lmcons.h, SDK 10.0.26100): NetUserAdd rejects longer SAM account names.
 pub const MAX_ACCOUNT_LEN: usize = 20;
 /// Bytes of backend error text a seat's runtime status keeps.
@@ -263,6 +270,9 @@ pub struct Seat {
     /// with, carried by the box's `Redirect`. Learned while the seat runs; `None` before its
     /// host has minted an identity.
     pub fingerprint: Option<String>,
+    /// SHA-256 of the seat host's ML-DSA-87 certificate DER, lowercase hex: the pin for a client
+    /// that dialed the box with its own ML-DSA-87 identity. Learned as `fingerprint` is.
+    pub pq_fingerprint: Option<String>,
     /// The desk pads lent to this seat, at most [`MAX_LENT_PADS`]. A key is on one row only.
     pub lent: Vec<LentPad>,
 }
@@ -406,9 +416,12 @@ impl RowKind {
         }
     }
 
-    /// Whether `account` can be this kind's: a made row's by [`validate_account`], the Linux
-    /// owner's and a Linux person's by [`valid_owner_account`], the latter on an ordinary uid, a
-    /// Windows person's by the SAM rule with a local user's SID.
+    /// Whether `account` is a valid account name for a row of this kind:
+    ///
+    /// - a made row: by [`validate_account`]
+    /// - the Linux owner's row and a Linux person's row: by [`valid_owner_account`]. A person's row
+    ///   also needs an ordinary uid.
+    /// - a Windows person's row: by the SAM naming rule, with the SID of a local user
     fn check(&self, account: &str) -> Result<(), ValidationError> {
         let linux = || {
             valid_owner_account(account)
@@ -448,6 +461,8 @@ struct SeatRecord {
     owner_uid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pq_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     adopted_sid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -498,6 +513,7 @@ impl TryFrom<SeatRecord> for Seat {
             runtime: record.runtime,
             kind,
             fingerprint: record.fingerprint,
+            pq_fingerprint: record.pq_fingerprint,
             lent: record.lent,
         })
     }
@@ -524,6 +540,7 @@ impl From<Seat> for SeatRecord {
             owner,
             owner_uid,
             fingerprint: seat.fingerprint,
+            pq_fingerprint: seat.pq_fingerprint,
             adopted_sid,
             adopted_uid,
             rdp_granted: adopted.rdp_granted,
@@ -647,6 +664,17 @@ impl Ledger {
         Ok(())
     }
 
+    /// Refuses a new seat on a box whose seat limit is `limit` and whose ledger holds that many
+    /// rows or more.
+    pub fn room(&self, limit: usize) -> Result<(), ValidationError> {
+        let limit = limit.clamp(1, MAX_SEATS);
+        if self.seats.len() < limit {
+            Ok(())
+        } else {
+            Err(ValidationError::SeatLimit(limit))
+        }
+    }
+
     /// The seat `key` is lent to.
     pub fn holder_of(&self, key: &str) -> Option<&Seat> {
         self.seats
@@ -749,6 +777,7 @@ impl Ledger {
         ports_with_native.insert(native_port);
         let mgmt_port = first_free(&DEFAULT_MGMT_PORTS, &ports_with_native, "mgmt port")?;
         let seat = Seat {
+            pq_fingerprint: None,
             id,
             name: request.name,
             account: request.account,
@@ -809,8 +838,10 @@ impl CreateSeat {
 pub enum ValidationError {
     #[error("ledger schema {0} is unsupported")]
     UnsupportedSchema(u32),
-    #[error("a ledger may contain at most four seats, got {0}")]
+    #[error("a ledger may contain at most {max} seats, got {0}", max = MAX_SEATS)]
     TooManySeats(usize),
+    #[error("the box holds its seat limit of {0} already")]
+    SeatLimit(usize),
     #[error("seat id must be 32 lowercase hexadecimal characters")]
     InvalidId,
     #[error("seat name must be 1..=64 characters without surrounding whitespace or controls")]
@@ -827,7 +858,7 @@ pub enum ValidationError {
     InvalidUid,
     #[error("the owner's row adopts no Windows account")]
     OwnerWithSid,
-    #[error("display slot {0} is outside the reserved 12..=15 range")]
+    #[error("display slot {0} is outside the reserved 8..=15 range")]
     InvalidDisplaySlot(u8),
     #[error("{0} port {1} is zero or reserved for the console host")]
     InvalidPort(&'static str, u16),
@@ -1083,20 +1114,54 @@ mod tests {
         }
     }
 
+    /// Row n takes entry n of every pool, and a ledger with every entry taken refuses the next.
     #[test]
-    fn allocation_stops_at_four_seats() {
+    fn allocation_stops_when_the_pools_are_used_up() {
         let mut ledger = Ledger::new();
         for n in 0..MAX_SEATS {
-            ledger.allocate(request(n)).unwrap();
+            let seat = ledger.allocate(request(n)).unwrap();
+            assert_eq!(
+                (seat.display_slot, seat.native_port, seat.mgmt_port),
+                (
+                    DISPLAY_SLOTS[n],
+                    DEFAULT_NATIVE_PORTS[n],
+                    DEFAULT_MGMT_PORTS[n]
+                )
+            );
+            assert_eq!(seat.browser_port(), Some(DEFAULT_BROWSER_PORTS[n]));
         }
         assert!(matches!(
             ledger.allocate(request(MAX_SEATS)),
-            Err(ValidationError::TooManySeats(5))
+            Err(ValidationError::TooManySeats(n)) if n == MAX_SEATS + 1
         ));
     }
 
-    /// The owner's row takes a slot and ports from the pools a seat uses, counts toward the four,
-    /// and is the only one. A row written before the field existed reads as not the owner.
+    /// A box takes a new seat only below its seat limit, and a limit outside 1 to
+    /// [`MAX_SEATS`] reads as the nearest. Rows past a lowered limit stay valid. A new row takes
+    /// the first free slot, which is one the limit covers.
+    #[test]
+    fn the_seat_limit_refuses_a_new_seat_and_keeps_the_rows_there() {
+        let mut ledger = Ledger::new();
+        assert_eq!(ledger.room(0), Ok(()));
+        for n in 0..6 {
+            ledger.room(6).unwrap();
+            ledger.allocate(request(n)).unwrap();
+        }
+        assert_eq!(ledger.room(6), Err(ValidationError::SeatLimit(6)));
+        assert_eq!(ledger.room(4), Err(ValidationError::SeatLimit(4)));
+        assert!(ledger.validate().is_ok(), "six rows under a limit of four");
+        assert_eq!(ledger.room(usize::MAX), Ok(()));
+
+        let fifth = ledger.seats[4].clone();
+        ledger.remove(&fifth.id).unwrap();
+        ledger.room(6).unwrap();
+        let next = ledger.allocate(request(9)).unwrap();
+        assert_eq!(next.display_slot, fifth.display_slot);
+        assert!(pf_paths::seat::seat_slots(6).contains(&next.display_slot));
+    }
+
+    /// The owner's row takes a slot and ports from the pools a seat uses, counts as a row, and
+    /// is the only one. A row written before the field existed reads as not the owner.
     #[test]
     fn the_owner_row_shares_the_allocator_and_is_unique() {
         let mut ledger = Ledger::new();
@@ -1399,14 +1464,15 @@ mod tests {
         ));
         ledger.schema_version = LEDGER_SCHEMA_VERSION;
         ledger.allocate(request(0)).unwrap();
-        ledger.seats[0].display_slot = 11;
+        ledger.seats[0].display_slot = 7;
         assert!(matches!(
             ledger.validate(),
-            Err(ValidationError::InvalidDisplaySlot(11))
+            Err(ValidationError::InvalidDisplaySlot(7))
         ));
         ledger.seats.clear();
         ledger.seats = (0..=MAX_SEATS)
             .map(|n| Seat {
+                pq_fingerprint: None,
                 id: SeatId::random(),
                 name: format!("seat {n}"),
                 account: format!("seat-{n}"),
@@ -1422,7 +1488,7 @@ mod tests {
             .collect();
         assert!(matches!(
             ledger.validate(),
-            Err(ValidationError::TooManySeats(5))
+            Err(ValidationError::TooManySeats(n)) if n == MAX_SEATS + 1
         ));
     }
 

@@ -32,7 +32,7 @@ mod store;
 
 pub use approval::{classify_source, KnockSource, PairingDecision, PendingRequest, Relay, Via};
 pub use arming::PinAttempt;
-pub use store::{stored_grants, Access, PairedClient, GRANTS_REV};
+pub use store::{stored_grants, Access, Device, PairedClient, GRANTS_REV};
 
 /// Counts one live session while held. Last-out for a "this session" record
 /// starts [`RECONNECT_GRACE`]; a later last-out invalidates that waiter so the
@@ -65,7 +65,7 @@ impl Drop for SessionCountGuard {
 /// knock, not a failure of the call.
 pub enum ApproveOutcome {
     /// Paired. Carries the stored record as it now stands, which a re-pair may have kept.
-    Paired(PairedClient),
+    Paired(Box<PairedClient>),
     /// No pending request with that id — expired, denied, or already admitted.
     NotFound,
     /// The knock came from the internet, through a page server (`relayed`) or from a public page
@@ -82,7 +82,7 @@ impl ApproveOutcome {
     #[cfg(test)]
     pub fn paired(self) -> Option<PairedClient> {
         match self {
-            ApproveOutcome::Paired(c) => Some(c),
+            ApproveOutcome::Paired(c) => Some(*c),
             ApproveOutcome::NotFound | ApproveOutcome::WanNeedsBoundPin { .. } => None,
         }
     }
@@ -128,13 +128,26 @@ pub struct NativePairing {
     /// Fingerprint (lowercased) → live-session channel. Senders stay after unpair so a
     /// late subscriber cannot race a close; a re-pair publishes on the same channel.
     access_watch: Mutex<HashMap<String, watch::Sender<AccessState>>>,
+    /// Woken by each [`Self::subscribe`], so a seat host's box watch republishes at once.
+    subscribe_wake: tokio::sync::Notify,
     /// Live session counts plus last-out generation, keyed by lowercased fingerprint.
     /// Every admitted session counts; only a "this session" record reads the total.
     live: Mutex<Live>,
     /// "This session" guests the startup sweep kept because they may play on a seat, and whether
     /// a seat was seen to list them. [`Self::take_kept_at_start`] hands them out once.
     kept_at_start: Mutex<Vec<(String, bool)>>,
+    /// [`REFUSE_P256`], which a test may turn on.
+    refuse_p256: std::sync::atomic::AtomicBool,
 }
+
+/// Whether this host refuses every P-256 device credential: a client certificate, a browser's
+/// device key. Off until 1.0.0 (#2664). An old app is refused with a sentence that says to
+/// update, and a browser with one that says to pair again. With this on a device pairs by PIN
+/// and knocks with its ML-DSA-87 certificate, which then names its record. An app pairs so
+/// once this host turns its P-256 certificate away. It knocks so only once it shows the
+/// device code of its ML-DSA-87 certificate, and an unlock key proof still signs the P-256
+/// fingerprint: both change in the apps before this is turned on.
+const REFUSE_P256: bool = false;
 
 /// Session counts and last-out generations behind one lock so a reconnect cannot
 /// land between "still live?" and "remove the record".
@@ -174,10 +187,13 @@ impl NativePairing {
             fixed_pin,
             arm_at_start,
         );
-        // A host with no seats answers `Some(false)`, and a seat host's read-only store never
-        // sweeps. The door, and a Windows host with seats on, ask the seat hosts for 10 s at most.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        np.drop_session_only_records(|fp| crate::seats::plays_on_a_seat_by(fp, deadline));
+        // A seat host's read-only store never sweeps, and a host with no seats has no guest on
+        // one. The door, and a Windows host with seats on, ask each guest's seat for 10 s at most.
+        if !np.store.read_only() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            np.drop_session_only_records(crate::seats::sent::on_seat_at_start(deadline));
+            crate::seats::sent::save();
+        }
         Ok(np)
     }
 
@@ -215,11 +231,13 @@ impl NativePairing {
             master,
             approval: approval::ApprovalQueue::new(),
             access_watch: Mutex::new(HashMap::new()),
+            subscribe_wake: tokio::sync::Notify::new(),
             live: Mutex::new(Live {
                 counts: HashMap::new(),
                 last_out: HashMap::new(),
             }),
             kept_at_start: Mutex::new(Vec::new()),
+            refuse_p256: std::sync::atomic::AtomicBool::new(REFUSE_P256),
         }
     }
 
@@ -233,6 +251,28 @@ impl NativePairing {
         self.store
             .get(fp_hex)
             .is_some_and(|c| c.expires_unix.is_some_and(|t| now_unix >= t))
+    }
+
+    /// Whether this host refuses a device credential of `alg` ([`REFUSE_P256`]). `None`, no
+    /// credential or one of no known type, is not refused here.
+    pub fn refuses(&self, alg: Option<crate::https::KeyAlgorithm>) -> bool {
+        alg == Some(crate::https::KeyAlgorithm::P256)
+            && self.refuse_p256.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether this host refuses a device's client certificate whose key is `alg`: with
+    /// [`REFUSE_P256`] on, every key but ML-DSA-87, `None` (a type of no device key) included.
+    /// The caller asks only when a certificate was presented.
+    pub fn refuses_cert(&self, alg: Option<crate::https::KeyAlgorithm>) -> bool {
+        alg != Some(crate::https::KeyAlgorithm::MlDsa87)
+            && self.refuse_p256.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Refuse P-256 as 1.0.0 will.
+    #[cfg(test)]
+    pub fn refuse_p256(&self) {
+        self.refuse_p256
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// A host that is starting has no live sessions of its own, so a "this session" grant has
@@ -310,14 +350,22 @@ impl NativePairing {
         self.arm.armed_access()
     }
 
-    /// PIN for an attempt from `client_fp_hex` knocking from `source`. `BoundToOther` and
-    /// `UnboundForWan` both mean reject without consuming the window; `Disarmed` means none
-    /// is armed.
+    /// PIN for an attempt from `client_fp_hex` knocking from `source`. A window bound to a
+    /// record's name also answers that record's pin. `BoundToOther` and `UnboundForWan` both
+    /// mean reject without consuming the window; `Disarmed` means none is armed.
     pub fn pin_for_attempt(&self, client_fp_hex: &str, source: KnockSource) -> PinAttempt {
         if self.pairing_refused() {
             return PinAttempt::Disarmed;
         }
-        self.arm.pin_for_attempt(client_fp_hex, source)
+        // A window is bound to the name a knock was filed under, and a device that moved
+        // off that name shows its pin.
+        match self.arm.pin_for_attempt(client_fp_hex, source) {
+            PinAttempt::BoundToOther => match self.paired_as(client_fp_hex) {
+                Some(name) => self.arm.pin_for_attempt(&name, source),
+                None => PinAttempt::BoundToOther,
+            },
+            attempt => attempt,
+        }
     }
 
     /// A seat host: devices pair with the box, so no PIN window opens and no knock parks.
@@ -381,6 +429,34 @@ impl NativePairing {
         }
     }
 
+    /// [`Self::device_name`] on a seat host for an ML-DSA-87 certificate: the name of the
+    /// record it names or pins, within `wait`. The box confirms a pin a moment before it sends
+    /// the device here, and the pin arrives with the next copy, so a certificate no record
+    /// knows yet is asked again until then.
+    pub async fn pinned_name_within(
+        &self,
+        presented: &[u8; 32],
+        wait: Duration,
+    ) -> Option<[u8; 32]> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let hex = hex::encode(presented);
+        loop {
+            let unknown = self.store.device(&hex, None) == Device::Unknown;
+            if !unknown || tokio::time::Instant::now() >= deadline {
+                return self.device_name(presented, None);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Note on the record named `fp_hex` that its device proved an ML-DSA-87 certificate, when
+    /// `conn` was dialed on one. A record named by that certificate holds no pin to tell.
+    pub(crate) fn note_mldsa87(&self, conn: &crate::native::link::SessionLink, fp_hex: &str) {
+        if conn.on_mldsa87() {
+            self.device_hex(fp_hex, Some(crate::https::KeyAlgorithm::MlDsa87));
+        }
+    }
+
     /// GameStream grant for this fingerprint. No row means ungoverned full control — that plane's
     /// pairing authority is its cert list, not this store. A row that exists governs as native
     /// (`effective`): mask, reserved bits cleared, expiry → `None`. One snapshot: `is_paired`
@@ -413,7 +489,21 @@ impl NativePairing {
     /// the knock and wakes waiters — [`Self::wait_for_decision`] requires a woken waiter to
     /// observe paired and no longer pending — then publishes to live watchers.
     pub fn add_with_access(&self, name: &str, fp_hex: &str, access: Option<Access>) -> Result<()> {
-        self.store.add_with_access(name, fp_hex, access)?;
+        // A device that moved pairs with its pin: its knock is filed under the record's name.
+        let record = self.store.add_with_access(name, fp_hex, access)?;
+        self.paired(name, &record, access.is_some());
+        Ok(())
+    }
+
+    /// The name of the record a pairing with the credential `hex` pairs again
+    /// ([`store::TrustStore::add_with_access`]), if any.
+    pub fn paired_as(&self, hex: &str) -> Option<String> {
+        self.store.paired_as(hex)
+    }
+
+    /// What follows a record's write, for a PIN pairing and an approval alike: the knock
+    /// cleared and its waiters woken, the events, and the publish to live watchers.
+    fn paired(&self, name: &str, fp_hex: &str, chose_access: bool) {
         self.approval.admit_and_clear(fp_hex);
         // Every successful pairing (PIN and delegated approval) passes here, so
         // `pairing.completed` fires once.
@@ -428,7 +518,7 @@ impl NativePairing {
         // `access.granted` only for an explicit operator choice (approve dialog, arm
         // window). Read the stored record: reserved bits are already masked and grant
         // time stamped. A choice-less pairing emits only `pairing.completed` above.
-        if access.is_some() {
+        if chose_access {
             if let Some(stored) = self.store.get(fp_hex) {
                 crate::events::emit(crate::events::EventKind::AccessGranted {
                     device,
@@ -438,7 +528,6 @@ impl NativePairing {
             }
         }
         self.publish_current(fp_hex);
-        Ok(())
     }
 
     /// Overwrite a paired device's access, persist, then publish to live sessions in one
@@ -465,12 +554,25 @@ impl NativePairing {
     }
 
     /// Subscribe to this fingerprint's access. Current value is the state now (unpaired ⇒
-    /// already `revoked`); later pair/edit/unpair arrive as change notifications.
+    /// already `revoked`), read from the store first: a seat host's box watch skips its
+    /// republish while nobody listens. Later pair/edit/unpair arrive as change notifications,
+    /// and the wake moves the box watch to its 1 s cadence ([`Self::subscribed`]).
     pub fn subscribe(&self, fp_hex: &str) -> watch::Receiver<AccessState> {
-        let mut map = self.access_watch.lock().unwrap();
-        map.entry(fp_hex.to_ascii_lowercase())
-            .or_insert_with(|| watch::channel(self.current_state(fp_hex)).0)
-            .subscribe()
+        self.publish_current(fp_hex);
+        let rx = self.access_watch.lock().unwrap()[&fp_hex.to_ascii_lowercase()].subscribe();
+        self.subscribe_wake.notify_one();
+        rx
+    }
+
+    /// Resolves after the next [`Self::subscribe`], or at once if one came since the last wait.
+    pub async fn subscribed(&self) {
+        self.subscribe_wake.notified().await;
+    }
+
+    /// Whether a session or a stream still listens to any fingerprint's access.
+    pub fn watched(&self) -> bool {
+        let map = self.access_watch.lock().unwrap();
+        map.values().any(|tx| tx.receiver_count() > 0)
     }
 
     fn current_state(&self, fp_hex: &str) -> AccessState {
@@ -513,9 +615,10 @@ impl NativePairing {
 
     /// Publishes every watched fingerprint from the store as it is now. A seat host's store is
     /// the box's file, so its edits arrive here and not through a mutator. A file that is missing
-    /// or garbled says nothing, so a glitch in the copy doesn't end every session.
+    /// or garbled says nothing, so a glitch in the copy doesn't end every session. With nobody
+    /// listening the file is not read.
     pub fn republish_watched(&self) {
-        if !self.store.readable() {
+        if !self.watched() || !self.store.readable() {
             return;
         }
         let watched: Vec<String> = self.access_watch.lock().unwrap().keys().cloned().collect();
@@ -538,6 +641,21 @@ impl NativePairing {
     /// `false` (no write) for an unknown fingerprint.
     pub fn set_pad_slot(&self, fp_hex: &str, slot: Option<u8>) -> Result<bool> {
         self.store.set_pad_slot(fp_hex, slot)
+    }
+
+    /// Record that `fp_hex` opened a session now, on `platform` when known: what the Devices
+    /// list shows. A seat host reads the box's store, and the box records it. A failed save is
+    /// logged; the session goes on.
+    pub fn note_session(&self, fp_hex: &str, platform: Option<&str>) {
+        if self.store.read_only() {
+            return;
+        }
+        if let Err(e) = self
+            .store
+            .note_session(fp_hex, crate::clock::unix_secs(), platform)
+        {
+            tracing::warn!(error = %format!("{e:#}"), "paired device's last session not saved");
+        }
     }
 
     /// Hold a live-session count for `fp_hex` until the guard drops. Every admitted
@@ -701,7 +819,8 @@ impl NativePairing {
     /// Approve a pending knock: pair under `name_override` (else the knock's name) and drop
     /// the queue entry. `access` is the dialog choice; `None` keeps existing access or the
     /// full/permanent default. `NotFound` = unknown or expired id. Reads the entry (does not
-    /// pre-remove), then [`Self::add_with_access`] pins and clears — waiters rely on that order.
+    /// pre-remove), then writes the record and clears the knock — waiters rely on that order.
+    /// A record that moved to a pin keeps it.
     pub fn approve_pending(
         &self,
         id: u32,
@@ -727,14 +846,16 @@ impl NativePairing {
             None => return Ok(ApproveOutcome::NotFound),
         };
         let name = name_override.unwrap_or(&knock_name).to_string();
-        self.add_with_access(&name, &fp_hex, access)?;
+        // The knock names a record, not the credential shown: a moved device keeps its pin.
+        self.store.approve(&name, &fp_hex, access)?;
+        self.paired(&name, &fp_hex, access.is_some());
         if let Some(origin) = &via.origin {
             self.remember_origin(&fp_hex, origin);
         }
 
         // Read the stored record: `access == None` on a re-pair kept prior grants/expiry.
         Ok(match self.store.get(&fp_hex) {
-            Some(c) => ApproveOutcome::Paired(c),
+            Some(c) => ApproveOutcome::Paired(Box::new(c)),
             None => ApproveOutcome::NotFound,
         })
     }
@@ -750,6 +871,56 @@ impl NativePairing {
         if let Err(e) = self.store.remember_origin(fp_hex, origin) {
             tracing::warn!(error = %format!("{e:#}"), "paired device's page not saved");
         }
+    }
+
+    /// The key a device that proved `presented_hex` goes by: its record's name, whether it
+    /// showed that credential or the record's pin. The presented one for an unknown device.
+    /// `None` for a credential a record moved off. `alg` notes a browser key's algorithm.
+    pub fn device_hex(
+        &self,
+        presented_hex: &str,
+        alg: Option<crate::https::KeyAlgorithm>,
+    ) -> Option<String> {
+        match self.store.device(presented_hex, alg.map(|a| a.id())) {
+            Device::Known(name) => Some(name),
+            Device::Retired => None,
+            Device::Unknown => Some(presented_hex.to_string()),
+        }
+    }
+
+    /// [`Self::device_hex`] for a certificate's fingerprint.
+    pub fn device_name(
+        &self,
+        presented: &[u8; 32],
+        alg: Option<crate::https::KeyAlgorithm>,
+    ) -> Option<[u8; 32]> {
+        let name = self.device_hex(&hex::encode(presented), alg)?;
+        punktfunk_core::fp::parse_hex32(&name).or(Some(*presented))
+    }
+
+    /// Hold `pin` as the next pin of the device that just proved `proven`
+    /// ([`store::TrustStore::hold_pin`]). The caller holds proof that the device owns `pin`'s
+    /// key. A failed save is logged and reads `false`: the device offers again on its next dial.
+    pub fn hold_pin(&self, proven: &[u8; 32], pin: &[u8; 32]) -> bool {
+        self.store
+            .hold_pin(&hex::encode(proven), &hex::encode(pin))
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %format!("{e:#}"), "device pin not held");
+                false
+            })
+    }
+
+    /// Whether the record named `name` already moved to `pin`: its certificate proves nothing
+    /// now, and a device that offers `pin` holds the credential that does.
+    pub fn pinned_to(&self, name: &[u8; 32], pin: &[u8; 32]) -> bool {
+        let pin = hex::encode(pin);
+        let moved = |c: PairedClient| c.pin.is_some_and(|p| p.eq_ignore_ascii_case(&pin));
+        self.store.get(&hex::encode(name)).is_some_and(moved)
+    }
+
+    /// Whether a record is named `fp_hex`, expired or not.
+    pub fn listed(&self, fp_hex: &str) -> bool {
+        self.store.get(fp_hex).is_some()
     }
 
     /// A paired device came from this page, so its knocks are not strict for the page alone.
@@ -825,6 +996,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("paired.json");
         (dir, path)
+    }
+
+    /// With P-256 refused, a device certificate passes only on ML-DSA-87; before, all pass.
+    /// The browser floor ([`NativePairing::refuses`]) still lets P-384 through.
+    #[test]
+    fn a_device_certificate_passes_only_on_ml_dsa_87_once_p256_is_refused() {
+        use crate::https::KeyAlgorithm::{MlDsa87, P256, P384};
+        let (_temp, p) = temp();
+        let np = NativePairing::load_with(Some(p), None, false).unwrap();
+        let keys = [Some(P256), Some(P384), Some(MlDsa87), None];
+        assert!(keys.iter().all(|&k| !np.refuses_cert(k)));
+        np.refuse_p256();
+        let refused: Vec<bool> = keys.iter().map(|&k| np.refuses_cert(k)).collect();
+        assert_eq!(refused, [true, true, false, true]);
+        assert!(!np.refuses(Some(P384)));
     }
 
     #[test]
@@ -925,6 +1111,27 @@ mod tests {
         np.add("Second", "ab12").unwrap();
         assert_eq!(np.list().len(), 1, "re-add must replace, not duplicate");
         assert_eq!(np.list()[0].name, "Second");
+    }
+
+    #[test]
+    fn a_session_stamps_the_record_it_opened_on() {
+        let (_temp, p) = temp();
+        let np = NativePairing::load_with(Some(p.clone()), None, false).unwrap();
+        np.add("Deck", "AB12").unwrap();
+        assert_eq!(np.list()[0].last_seen_unix, None);
+        let before = crate::clock::unix_secs();
+        np.note_session("ab12", Some("linux"));
+        np.note_session("ffff", Some("linux"));
+        let seen = np.list()[0].last_seen_unix.expect("stamped");
+        assert!(seen >= before, "{seen} < {before}");
+        assert_eq!(np.list().len(), 1, "an unknown device gets no record");
+        // A client that does not say keeps the platform an earlier session stated.
+        np.note_session("ab12", None);
+        assert_eq!(np.list()[0].platform.as_deref(), Some("linux"));
+        // It is persisted, not only held in memory.
+        let reread = NativePairing::load_with(Some(p), None, false).unwrap();
+        assert!(reread.list()[0].last_seen_unix >= Some(seen));
+        assert_eq!(reread.list()[0].platform.as_deref(), Some("linux"));
     }
 
     #[test]
@@ -1532,6 +1739,20 @@ mod tests {
             np.pin_for_attempt("bb22", KnockSource::Lan),
             PinAttempt::BoundToOther
         ));
+        // A device that moved off the bound name shows its pin, and the window is its own.
+        np.add("Browser", "aa11").unwrap();
+        let moved = |hex: &str| <[u8; 32] as hex::FromHex>::from_hex(hex.repeat(16)).unwrap();
+        np.add("Browser", &hex::encode(moved("cc33"))).unwrap();
+        assert!(np.hold_pin(&moved("cc33"), &moved("dd44")));
+        let pin = np.arm_for(Duration::from_secs(60), Some("CC33".repeat(16)), None);
+        let shown = hex::encode(moved("dd44"));
+        assert!(
+            matches!(np.pin_for_attempt(&shown, KnockSource::Wan), PinAttempt::Pin(x) if x == pin)
+        );
+        assert!(matches!(
+            np.pin_for_attempt("aa11", KnockSource::Wan),
+            PinAttempt::BoundToOther
+        ));
         np.disarm();
         assert!(matches!(
             np.pin_for_attempt("aa11", KnockSource::Lan),
@@ -1737,6 +1958,22 @@ mod tests {
         assert_eq!(np.list().len(), 1, "the row survives for the console");
     }
 
+    /// The box watch idles while nobody listens, and a subscriber wakes it at once.
+    #[tokio::test]
+    async fn a_subscriber_wakes_the_box_watch() {
+        let (_temp, p) = temp();
+        let np = NativePairing::load_with(Some(p), None, false).unwrap();
+        np.add("Watched Device", "ab12").unwrap();
+        assert!(!np.watched(), "a mutation alone leaves nobody listening");
+        let rx = np.subscribe("ab12");
+        assert!(np.watched());
+        tokio::time::timeout(std::time::Duration::from_secs(1), np.subscribed())
+            .await
+            .expect("the subscribe is remembered for the next wait");
+        drop(rx);
+        assert!(!np.watched());
+    }
+
     /// A store that smuggles reserved bits cannot feed them into enforcement:
     /// `effective()` and the watch mask with GRANT_ALL on read.
     #[test]
@@ -1844,6 +2081,30 @@ mod tests {
         assert!(!seat.admits_within("ff69", Duration::from_millis(300)).await);
     }
 
+    /// A device the box moved to its ML-DSA-87 certificate while it is already at the seat is
+    /// known by its record's name once the copy shows the pin; an unknown certificate is not.
+    #[tokio::test]
+    async fn a_seat_names_a_device_once_the_boxes_pin_reaches_it() {
+        let (_temp, p) = temp();
+        let box_np = NativePairing::load_with(Some(p.clone()), None, false).unwrap();
+        let seat = NativePairing::with_store(store::TrustStore::at(p.clone(), true), None, false);
+        let (name, pin, other) = ([0xa1; 32], [0xb2; 32], [0xc3; 32]);
+        let confirm = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            box_np.add("Deck", &hex::encode(name)).unwrap();
+            assert!(box_np.hold_pin(&name, &pin));
+            assert_eq!(box_np.device_name(&pin, None), Some(name));
+            later_mtime(&p, 5);
+        };
+        let wait = Duration::from_secs(3);
+        let (named, ()) = tokio::join!(seat.pinned_name_within(&pin, wait), confirm);
+        assert_eq!(named, Some(name));
+        let unknown = seat
+            .pinned_name_within(&other, Duration::from_millis(300))
+            .await;
+        assert_eq!(unknown, Some(other));
+    }
+
     /// A box file that is missing or garbled says nothing: the seat's sessions stay until the
     /// box's list reads again, and an empty list is an answer.
     #[test]
@@ -1897,6 +2158,33 @@ mod tests {
         stamp(10);
         seat.republish_watched();
         assert!(rx.borrow().revoked);
+    }
+
+    /// A device that reconnects after the box extended its grant while nobody listened gets the
+    /// new deadline, not the one its last session ended on.
+    #[test]
+    fn a_seat_subscriber_reads_the_boxes_edit_made_while_nobody_listened() {
+        let (_temp, p) = temp();
+        let box_np = NativePairing::load_with(Some(p.clone()), None, false).unwrap();
+        box_np.add("Living Room", "ee77").unwrap();
+        let seat = NativePairing::with_store(store::TrustStore::at(p.clone(), true), None, false);
+        let access = |expires_unix| Access {
+            grants: GRANT_ALL,
+            expires_unix: Some(expires_unix),
+            until_disconnect: false,
+        };
+        let (ended, extended) = (wall_now() + 60, wall_now() + 7200);
+        box_np.set_access("ee77", access(ended)).unwrap();
+        later_mtime(&p, 5);
+        drop(seat.subscribe("ee77"));
+
+        box_np.set_access("ee77", access(extended)).unwrap();
+        later_mtime(&p, 10);
+        seat.republish_watched();
+        assert_eq!(
+            seat.subscribe("ee77").borrow().deadline_unix,
+            Some(extended)
+        );
     }
 
     /// Absent Moonlight record = ungoverned full control (the GameStream cert list is

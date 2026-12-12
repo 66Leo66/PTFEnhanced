@@ -121,7 +121,8 @@ impl ChunkMsg {
 }
 
 /// Open at `first`, seal+pace completed FEC blocks, close at `last`. `None` mid-AU. One
-/// frame on the pacer from the first chunk to the last.
+/// frame on the pacer from the first chunk to the last. A sealed chunk's buffer goes back to
+/// `au_pool`.
 fn handle_chunk(
     session: &mut Session,
     open: &mut Option<punktfunk_core::packet::StreamedAu>,
@@ -162,6 +163,8 @@ fn handle_chunk(
     let wires = session
         .seal_streamed_chunk(au, &c.data, true)
         .map_err(|e| anyhow!("seal_streamed_chunk: {e:?}"))?;
+    // Sealed: the bytes are in the wires, so the buffer goes back for the encoder's next AU.
+    pf_encode::au_pool::give(c.data);
     session.drain_plaintext(|p| ring.note(p));
     if !wires.is_empty() {
         pace_sealed(session, wires, pacer)?;
@@ -263,11 +266,13 @@ impl PerfWindow {
 
 /// 0xCF, stamped against the same capture anchor the wire pts carries. On the driver, queue
 /// is its pool wait and encode its encode; the client's residual is hand-off, copy and seal.
+/// `ready_us` is Sunshine's span, `0` on a repeat.
 fn send_host_timing(
     tc: &crate::native::link::SessionLink,
     m: &AuMeta,
     stat: &PaceStat,
     host_us: u32,
+    ready_us: u32,
 ) {
     let t = punktfunk_core::quic::HostTiming {
         pts_ns: m.capture_ns,
@@ -277,6 +282,7 @@ fn send_host_timing(
             encode_us: m.encode_us,
             pace_us: stat.spread_us,
         }),
+        ready_us: Some(ready_us),
     };
     let _ = tc.send_datagram(punktfunk_core::quic::encode_host_timing_datagram(&t));
 }
@@ -579,10 +585,10 @@ impl SendLoop {
         // report window. A counter published on a 2 s clock gives that window
         // nothing twice and then 2 s of bytes, which reads as a path refusing
         // everything it was offered ([`crate::session_status::share_for`]).
-        self.stats
-            .counters
-            .link
-            .publish_egress_bytes(self.session.stats().bytes_sent);
+        let sent = self.session.stats();
+        let link = &self.stats.counters.link;
+        link.publish_egress_bytes(sent.bytes_sent);
+        link.publish_send_dropped(sent.packets_send_dropped);
         apply_fec_target(&mut self.session, &self.fec_target);
         if self.streamed.is_none() {
             let mut want_shard = None;
@@ -658,8 +664,9 @@ impl SendLoop {
         );
     }
 
-    /// One message off the encode loop, after the NACKs waiting: pace it out and account for
-    /// it. `false` when a send failed and the stream ends.
+    /// One message off the encode loop, after the NACKs waiting: pace it out, account for it and
+    /// hand its AU buffer back to `au_pool`. `false` when a send failed and the stream ends.
+    /// Taking it up is where Sunshine stamps its host latency: before seal, FEC and pacing.
     fn step(&mut self, send_msg: SendMsg) -> bool {
         while let Some((frame, shards)) = self.asks.take() {
             self.resend(frame, &shards);
@@ -677,6 +684,7 @@ impl SendLoop {
             }
             other => other,
         };
+        let taken_ns = now_ns();
         self.pace_next();
         // A new epoch and stream take effect at the AU that carries them, never mid-AU.
         let opens = match &send_msg {
@@ -693,23 +701,27 @@ impl SendLoop {
             }
         }
         let outcome = match send_msg {
-            SendMsg::Frame(FrameMsg { data, meta: m }) => paced_submit(
-                &mut self.session,
-                &data,
-                m.capture_ns,
-                // HOST_CAP2_REPEAT_MARK makes the bit's absence mean "new content".
-                m.flags
-                    | if m.repeat {
-                        punktfunk_core::packet::USER_FLAG_REPEAT
-                    } else {
-                        0
-                    },
-                m.frame_index,
-                &mut self.pacer,
-                // A further screen's frames are not NACKed: its lane asks for a keyframe.
-                (m.stream == 0).then_some(&mut self.ring),
-            )
-            .map(|stat| Some((m, stat))),
+            SendMsg::Frame(FrameMsg { data, meta: m }) => {
+                let sent = paced_submit(
+                    &mut self.session,
+                    &data,
+                    m.capture_ns,
+                    // HOST_CAP2_REPEAT_MARK makes the bit's absence mean "new content".
+                    m.flags
+                        | if m.repeat {
+                            punktfunk_core::packet::USER_FLAG_REPEAT
+                        } else {
+                            0
+                        },
+                    m.frame_index,
+                    &mut self.pacer,
+                    // A further screen's frames are not NACKed: its lane asks for a keyframe.
+                    (m.stream == 0).then_some(&mut self.ring),
+                );
+                // Sent: the buffer goes back for the encoder's next AU.
+                pf_encode::au_pool::give(data);
+                sent.map(|stat| Some((m, stat)))
+            }
             SendMsg::Chunk(c) => handle_chunk(
                 &mut self.session,
                 &mut self.streamed,
@@ -722,7 +734,7 @@ impl SendLoop {
         };
         match outcome {
             Ok(None) => {}
-            Ok(Some((m, stat))) => self.sent(&m, &stat),
+            Ok(Some((m, stat))) => self.sent(&m, &stat, taken_ns),
             Err(e) => {
                 tracing::error!(error = %format!("{e:#}"), "send failed — stopping stream");
                 return false;
@@ -753,8 +765,9 @@ impl SendLoop {
     }
 
     /// An AU is on the wire: the bring-up mark, host timing, the spread EWMA, the windows and a
-    /// keyframe's departure, each the first screen's alone.
-    fn sent(&mut self, m: &AuMeta, stat: &PaceStat) {
+    /// keyframe's departure, each the first screen's alone. `taken_ns`: when the send thread took
+    /// up its last message.
+    fn sent(&mut self, m: &AuMeta, stat: &PaceStat, taken_ns: u64) {
         if m.stream != 0 {
             return;
         }
@@ -771,7 +784,12 @@ impl SendLoop {
         }
         let host_us = (now_ns().saturating_sub(m.capture_ns) / 1000).min(u32::MAX as u64) as u32;
         if let Some(tc) = self.timing_conn.as_ref().filter(|_| !probe) {
-            send_host_timing(tc, m, stat, host_us);
+            let ready_us = if m.repeat {
+                0
+            } else {
+                (taken_ns.saturating_sub(m.capture_ns) / 1000).clamp(1, u64::from(u32::MAX)) as u32
+            };
+            send_host_timing(tc, m, stat, host_us, ready_us);
         }
         // EWMA (3:1): a single AU's spread must not flip the split-arbiter verdict.
         let prev = self.send_spread_us.load(Ordering::Relaxed);

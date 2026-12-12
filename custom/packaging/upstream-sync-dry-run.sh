@@ -17,26 +17,23 @@ echo "==> Checking upstream isolation against $TARGET_REF..."
 git -C "$ROOT" worktree add --detach "$WORKTREE" HEAD >/dev/null
 
 set +e
-git -C "$WORKTREE" merge --no-commit --no-ff "$TARGET_REF" >/tmp/pf-sync-merge.log 2>&1
+git -C "$WORKTREE" merge --no-commit --no-ff "$TARGET_REF"
 MERGE_RC=$?
 set -e
 
 CONFLICTS="$(git -C "$WORKTREE" diff --name-only --diff-filter=U || true)"
 CUSTOM_CONFLICTS="$(echo "$CONFLICTS" | grep '^custom/' || true)"
-DRIVER_TOUCHED="$(git -C "$ROOT" diff --name-only v0.48.0..HEAD -- crates/host/pf-vdisplay crates/host/pf-driver-proto || true)"
 
 echo "Merge exit code: $MERGE_RC"
 echo "All conflicts: ${CONFLICTS:-<none>}"
 echo "custom/ conflicts: ${CUSTOM_CONFLICTS:-<none>}"
-echo "Driver files touched vs v0.48.0: ${DRIVER_TOUCHED:-<none>}"
 
 if [ -n "$CUSTOM_CONFLICTS" ]; then
   echo "FAIL: conflicts detected inside custom/!"
   exit 1
 fi
-if [ -n "$DRIVER_TOUCHED" ]; then
-  echo "FAIL: pf-vdisplay or pf-driver-proto was modified!"
-  exit 1
+if [ "$MERGE_RC" -ne 0 ] && [ -z "$CONFLICTS" ]; then
+  exit "$MERGE_RC"
 fi
-
-echo "PASS: zero conflicts in custom/ and pf-vdisplay/pf-driver-proto remain byte-for-byte untouched."
+bash "$ROOT/custom/packaging/verify-drivers.sh"
+echo "PASS: no conflicts in custom/."
