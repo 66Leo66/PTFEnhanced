@@ -42,6 +42,8 @@ Delete removes the selected local recording after confirmation.
 - A scale drop is at least three percentage points. Automatic bitrate cuts carry the
   controller's reason when the target falls.
 - A retry or unexpected disconnect marks the last measurement before the interruption.
+- Video stalls when two consecutive windows receive frames but the display or
+  decoder reports no output. A quiet desktop alone does not count.
 
 The client keeps the five latest recordings locally. Each sample uses 25 bytes,
 about 88 KiB per hour at one sample per second. After 86,400 samples, older windows

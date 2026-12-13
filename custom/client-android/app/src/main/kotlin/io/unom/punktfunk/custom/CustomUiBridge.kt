@@ -52,6 +52,7 @@ object CustomUiBridge {
         drsScalePct: Int,
         targetKbps: Int,
         rateCut: Int,
+        noOutput: Boolean,
         codec: String
     )
     external fun nativeRenderGlFrame(

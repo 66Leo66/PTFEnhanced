@@ -104,17 +104,17 @@ fn compact_storage_roundtrips_with_bounded_retention_and_export_lifetime() {
     let mut lines = csv.lines();
     let header = lines.next().unwrap();
     assert!(header.contains("rate_cut_loss"));
-    assert!(header.ends_with(",stream_interrupted"));
+    assert!(header.ends_with(",stream_interrupted,video_stalled"));
     for forbidden in ["host", "address", "credential", "route", "device", "token"] {
         assert!(!header.contains(forbidden));
     }
     assert_eq!(
         lines.next().unwrap(),
-        "5,1000,32500,40000,20.500,60,0.00,2.4,100,0,0,0,0,0,0,0,0,0"
+        "5,1000,32500,40000,20.500,60,0.00,2.4,100,0,0,0,0,0,0,0,0,0,0"
     );
     assert_eq!(
         lines.next().unwrap(),
-        "5,2000,32500,15000,20.500,60,4.25,2.4,100,0,1,0,1,0,0,0,0,0"
+        "5,2000,32500,15000,20.500,60,4.25,2.4,100,0,1,0,1,0,0,0,0,0,0"
     );
     assert_eq!(lines.next(), None);
     drop(export);
@@ -127,6 +127,59 @@ fn compact_storage_roundtrips_with_bounded_retention_and_export_lifetime() {
     );
     archive.delete(5).unwrap();
     assert!(archive.load(5).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_stall_requires_repeated_arrivals_and_a_measured_zero_output() {
+    let mut stream = Recorder::start();
+    let mut snap = StatsSnapshot {
+        window_ms: 1_000,
+        received: 30,
+        ..Default::default()
+    };
+    let read = |s: &StatsSnapshot| Reading::from_hud(s, None).unwrap();
+    assert!(!read(&snap).no_output);
+    snap.decoded = Some(30);
+    snap.presented = Some(0);
+    let stalled = read(&snap);
+    assert!(stalled.no_output);
+    snap.received = 0;
+    let quiet = read(&snap);
+    assert!(!quiet.no_output);
+    snap.received = 30;
+    snap.presented = Some(1);
+    snap.window_ms = 3_000;
+    let sparse = read(&snap);
+    assert_eq!(sparse.fps, 0);
+    assert!(!sparse.no_output);
+    snap.presented = None;
+    snap.decoded = Some(0);
+    let undecoded = read(&snap);
+    assert!(undecoded.no_output);
+
+    for (i, reading) in [
+        stalled, quiet, quiet, stalled, sparse, stalled, stalled, stalled, sparse, undecoded,
+        undecoded,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        stream.record(Duration::from_secs(i as u64), reading);
+    }
+    let report = stream.finish().unwrap();
+    assert_eq!(report.event_rows(), [6, 10]);
+    for &index in report.event_rows() {
+        assert!(report.samples()[index].events().eq([Event::Stall]));
+    }
+    let dir = std::env::temp_dir().join(crate::model::new_id("recap-stall"));
+    let archive = Archive::new(&dir);
+    archive.save(&report).unwrap();
+    let saved = archive.load(report.started_ms()).unwrap();
+    let csv = archive.export(&saved).unwrap();
+    let text = std::fs::read_to_string(csv.path()).unwrap();
+    assert_eq!(text.lines().filter(|line| line.ends_with(",1")).count(), 2);
+    drop(csv);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -175,7 +228,7 @@ fn retries_mark_one_window_and_reset_the_baseline_for_recovery() {
     let flags: Vec<_> = data
         .lines()
         .skip(1)
-        .map(|s| s.rsplit(',').next().unwrap())
+        .map(|s| s.rsplit(',').nth(1).unwrap())
         .collect();
     assert_eq!(flags, ["1", "0", "1"]);
     drop(csv);
@@ -253,7 +306,7 @@ fn invalid_archives_are_rejected_without_hiding_valid_sessions() {
         (5, 2),
         (25, 255),
         (28, 101),
-        (30, 2),
+        (30, 4),
         (32, 0),
     ] {
         let mut bytes = good.clone();

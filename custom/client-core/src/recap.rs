@@ -24,10 +24,11 @@ pub enum Event {
     EncodeCut = 64,
     DelayCut = 128,
     Interrupted = 256,
+    Stall = 512,
 }
 
 impl Event {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Latency,
         Self::Loss,
         Self::Scale,
@@ -37,6 +38,7 @@ impl Event {
         Self::EncodeCut,
         Self::DelayCut,
         Self::Interrupted,
+        Self::Stall,
     ];
 
     fn cut(reason: RateCut) -> Self {
@@ -60,6 +62,7 @@ impl Event {
             Self::EncodeCut => "rate_cut_encoder",
             Self::DelayCut => "rate_cut_delay",
             Self::Interrupted => "stream_interrupted",
+            Self::Stall => "video_stalled",
         }
     }
 }
@@ -74,10 +77,11 @@ pub struct Reading {
     pub decode_ms: f32,
     pub scale_pct: u8,
     pub cut: Option<RateCut>,
+    pub no_output: bool,
 }
 
 impl Reading {
-    /// Use the measured picture width. No reported width means unknown scale.
+    /// A missing output counter leaves stalls unknown. A missing picture width leaves scale unknown.
     pub fn from_hud(snap: &StatsSnapshot, decoded_width: Option<u32>) -> Option<Self> {
         if snap.window_ms == 0 {
             return None;
@@ -101,6 +105,7 @@ impl Reading {
             scale_pct: scale,
             target_kbps: snap.target_kbps,
             cut: snap.rate_cut,
+            no_output: snap.received > 0 && snap.presented.or(snap.decoded) == Some(0),
         })
     }
 }
@@ -162,17 +167,28 @@ struct Detector {
     normal_rtt_us: u32,
     lagging: bool,
     losing: bool,
+    stalled_windows: u8,
     last: Option<Sample>,
     last_cut: Option<(RateCut, u32)>,
 }
 
 impl Detector {
-    fn check(&mut self, row: &mut Sample, reason: Option<RateCut>) {
+    fn check(&mut self, row: &mut Sample, reading: Reading) {
         if self
             .last
             .is_some_and(|last| row.elapsed_ms.saturating_sub(last.elapsed_ms) > 5_000)
         {
             *self = Self::default();
+        }
+        // One delayed frame can cross a window boundary. Two windows with arrivals
+        // and no output mark a stall once, even when the link keeps delivering.
+        if reading.no_output {
+            self.stalled_windows = self.stalled_windows.saturating_add(1);
+            if self.stalled_windows == 2 {
+                row.flags |= Event::Stall as u16;
+            }
+        } else {
+            self.stalled_windows = 0;
         }
         let rtt = row.rtt_us;
         if rtt != 0 {
@@ -202,7 +218,7 @@ impl Detector {
             if row.scale_pct > 0 && last.scale_pct.saturating_sub(row.scale_pct) >= 3 {
                 row.flags |= Event::Scale as u16;
             }
-            if let Some(cut) = reason {
+            if let Some(cut) = reading.cut {
                 if row.target_kbps > 0
                     && row.target_kbps < last.target_kbps
                     && self.last_cut.is_none_or(|(prev, ms)| {
@@ -303,7 +319,7 @@ impl Recorder {
 
     fn record(&mut self, elapsed: Duration, reading: Reading) {
         let mut row = Sample::new(elapsed, reading);
-        self.detector.check(&mut row, reading.cut);
+        self.detector.check(&mut row, reading);
         self.report.push(row);
     }
 

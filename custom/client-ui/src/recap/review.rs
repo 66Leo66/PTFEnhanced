@@ -413,6 +413,7 @@ fn event_text(lang: Lang, event: Event) -> &'static str {
         Event::EncodeCut => m::enhanced_recap_encoder_cut,
         Event::DelayCut => m::enhanced_recap_delay_cut,
         Event::Interrupted => m::enhanced_recap_interrupted,
+        Event::Stall => m::enhanced_recap_stall,
     })
 }
 

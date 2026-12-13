@@ -225,6 +225,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                     drsScalePct,
                     (sample[NativeBridge.STAT_TARGET_MBPS] * 1000).roundToInt(),
                     sample.getOrNull(NativeBridge.STAT_RATE_CUT)?.toInt() ?: 0,
+                    receivedFrames > 0f && rawFps == 0f,
                     codec
                 )
                 overlayView.requestRedraw()

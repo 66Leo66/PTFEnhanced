@@ -1505,6 +1505,7 @@
 	"enhanced_recap_encoder_cut": "Bitrate cut for slow encoding",
 	"enhanced_recap_delay_cut": "Bitrate cut for network delay",
 	"enhanced_recap_interrupted": "Stream interrupted",
+	"enhanced_recap_stall": "Video stalled",
 	"enhanced_recap_live": "Latest",
 	"enhanced_recap_target": "Target",
 	"enhanced_recap_decoder": "Decode",

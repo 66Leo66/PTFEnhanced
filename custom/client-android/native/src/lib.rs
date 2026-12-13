@@ -1355,6 +1355,7 @@ mod jni_exports {
         drs_scale_pct: jint,
         target_kbps: jint,
         rate_cut: jint,
+        no_output: jboolean,
         codec: JString<'local>,
     ) {
         let _ = env.with_env(|env| -> jni::errors::Result<()> {
@@ -1369,6 +1370,7 @@ mod jni_exports {
                     scale_pct: drs_scale_pct.clamp(0, 100) as u8,
                     target_kbps: target_kbps.max(0) as u32,
                     cut: punktfunk_core::hud::RateCut::from_code(rate_cut as u8),
+                    no_output,
                 };
                 rt.ui_state.observe_window(reading, fec_pct.clamp(0, 100) as u8, &codec_str);
             });
