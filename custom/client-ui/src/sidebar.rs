@@ -2,7 +2,7 @@
 
 use crate::launcher::{render_live_video, render_mouse_mode_controls, render_touch_mode_controls};
 use crate::widgets::{
-    icon_text_button, icon_toggle_row, sidebar_action_button, status_badge, ButtonTone,
+    cancel_touch, icon_text_button, icon_toggle_row, sidebar_action_button, status_badge, ButtonTone,
 };
 use crate::{theme, AppUiState, DockEdge, Lang, PlatformKind, UiAction};
 use egui::{
@@ -462,24 +462,6 @@ fn stats(ui: &mut Ui, state: &mut AppUiState, actions: &mut Vec<UiAction>) {
     state.recaps.sidebar(ui, lang, actions);
     ui.separator();
     crate::network::sidebar(ui, state);
-}
-
-// Mobile bridges release the pointer even on cancellation. Ignore that release for all controls.
-pub(crate) fn cancel_touch(ui: &mut Ui) {
-    if ui.input(|i| {
-        i.events.iter().any(|e| {
-            matches!(
-                e,
-                egui::Event::Touch {
-                    phase: egui::TouchPhase::Cancel,
-                    ..
-                }
-            )
-        })
-    }) {
-        ui.disable();
-        ui.ctx().request_repaint();
-    }
 }
 
 pub(crate) fn render(ctx: &egui::Context, state: &mut AppUiState, actions: &mut Vec<UiAction>) {

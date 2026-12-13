@@ -301,6 +301,7 @@ impl Recaps {
     }
 
     pub(crate) fn launcher(&mut self, ui: &mut Ui, lang: Lang, actions: &mut Vec<UiAction>) {
+        crate::widgets::cancel_touch(ui);
         ui.horizontal_wrapped(|ui| {
             if icon_text_button(
                 ui,

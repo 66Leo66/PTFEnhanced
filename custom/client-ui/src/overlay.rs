@@ -346,6 +346,7 @@ fn render_connecting_stage_card(
         .order(Order::Foreground)
         .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, top_bar_h * 0.5))
         .show(ctx, |ui| {
+            crate::widgets::cancel_touch(ui);
             let max_w = (ctx.screen_rect().width() - 48.0).clamp(240.0, 380.0);
             Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(0x13, 0x16, 0x1C, 0xEC))
