@@ -252,6 +252,7 @@ impl Review {
                 };
                 if icon_text_button(ui, icon, metric.label(lang), tone).clicked() {
                     self.metric = metric;
+                    ui.ctx().request_repaint();
                 }
             }
         });
@@ -399,6 +400,7 @@ impl Review {
                 .clicked()
             {
                 self.offset -= PAGE;
+                ui.ctx().request_repaint();
             }
             if self.offset + PAGE < indices.len()
                 && icon_text_button(
@@ -410,6 +412,7 @@ impl Review {
                 .clicked()
             {
                 self.offset += PAGE;
+                ui.ctx().request_repaint();
             }
         });
     }

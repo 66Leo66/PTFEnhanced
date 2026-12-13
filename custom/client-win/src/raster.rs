@@ -74,8 +74,8 @@ impl EguiRasterizer {
         }
     }
 
-    /// Rasterize `primitives` into a premultiplied RGBA8 buffer of `width × height` physical pixels.
-    /// Returns the pixel slice and bounding dirty `vk::Rect2D`s (empty if nothing was drawn).
+    /// Draw clipped meshes into premultiplied RGBA8 pixels and bound the ink for Vulkan.
+    /// Only opaque solid fills can replace a pixel without sampling or blending.
     pub fn rasterize(
         &mut self,
         width: u32,
@@ -160,6 +160,11 @@ impl EguiRasterizer {
                 let c0 = v0.color.to_array();
                 let c1 = v1.color.to_array();
                 let c2 = v2.color.to_array();
+                let solid = mesh.texture_id == TextureId::default()
+                    && v0.color.is_opaque()
+                    && c0 == c1
+                    && c0 == c2
+                    && [v0.uv, v1.uv, v2.uv] == [egui::epaint::WHITE_UV; 3];
 
                 for py in by0..by1 {
                     let sy = py as f32 + 0.5;
@@ -170,6 +175,12 @@ impl EguiRasterizer {
                         let w1 = edge(x2, y2, x0, y0, sx, sy) * inv_area;
                         let w2 = 1.0 - w0 - w1;
                         if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                            continue;
+                        }
+
+                        let off = row_off + (px as usize) * 4;
+                        if solid {
+                            self.pixels[off..off + 4].copy_from_slice(&c0);
                             continue;
                         }
 
@@ -193,7 +204,6 @@ impl EguiRasterizer {
                         if a == 0 {
                             continue;
                         }
-                        let off = row_off + (px as usize) * 4;
                         let inv_a = 255 - a;
                         let dr = self.pixels[off] as u32;
                         let dg = self.pixels[off + 1] as u32;
@@ -321,6 +331,38 @@ fn merge_dirty_rects(rects: Vec<vk::Rect2D>) -> Vec<vk::Rect2D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solid_fills_respect_clipping_textures_and_translucent_pixels() {
+        use egui::{epaint::Mesh, pos2, Color32, Rect};
+
+        let mut r = EguiRasterizer::new();
+        r.textures.insert(
+            TextureId::default(),
+            Texture {
+                width: 2,
+                height: 1,
+                pixels: vec![255, 255, 255, 255, 0, 255, 0, 255],
+            },
+        );
+        let band = |x| Rect::from_min_max(pos2(x, 0.0), pos2(x + 4.0, 4.0));
+        let surface = Rect::from_min_max(pos2(0.0, 0.0), pos2(12.0, 4.0));
+        let mut mesh = Mesh::default();
+        mesh.add_colored_rect(surface, Color32::from_rgb(32, 64, 96));
+        mesh.add_colored_rect(band(4.0), Color32::from_rgba_premultiplied(128, 0, 0, 128));
+        mesh.add_rect_with_uv(band(8.0), [pos2(1.0, 0.0); 2].into(), Color32::WHITE);
+        let prim = ClippedPrimitive {
+            clip_rect: surface.shrink(1.0),
+            primitive: egui::epaint::Primitive::Mesh(mesh),
+        };
+        let (pixels, _) = r.rasterize(12, 4, 1.0, &[prim]);
+        let pixel = |x: usize| &pixels[(12 + x) * 4..(13 + x) * 4];
+        assert_eq!(pixel(0), [0; 4]);
+        assert_eq!(pixel(1), [32, 64, 96, 255]);
+        assert_eq!(pixel(5), [143, 31, 47, 255]);
+        assert_eq!(pixel(9), [0, 255, 0, 255]);
+        assert_eq!(pixel(11), [0; 4]);
+    }
 
     #[test]
     fn rasterizer_renders_egui_output_with_valid_dirty_rects() {
