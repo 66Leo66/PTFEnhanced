@@ -349,10 +349,8 @@ fn input(ui: &mut Ui, state: &mut AppUiState, actions: &mut Vec<UiAction>) {
         });
     });
     ui.separator();
-    if state.platform.is_mobile() {
-        if render_touch_mode_controls(ui, lang, prefs) {
-            actions.push(UiAction::SetTouchMode(prefs.touch_mode));
-        }
+    if state.platform.is_mobile() && render_touch_mode_controls(ui, lang, prefs) {
+        actions.push(UiAction::SetTouchMode(prefs.touch_mode));
     }
     if render_mouse_mode_controls(ui, lang, prefs) {
         actions.push(UiAction::SetMouseMode(prefs.mouse_mode));
@@ -464,6 +462,24 @@ fn stats(ui: &mut Ui, state: &mut AppUiState, actions: &mut Vec<UiAction>) {
     crate::network::sidebar(ui, state);
 }
 
+// Mobile bridges release the pointer even on cancellation. Ignore that release for all controls.
+pub(crate) fn cancel_touch(ui: &mut Ui) {
+    if ui.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Touch {
+                    phase: egui::TouchPhase::Cancel,
+                    ..
+                }
+            )
+        })
+    }) {
+        ui.disable();
+        ui.ctx().request_repaint();
+    }
+}
+
 pub(crate) fn render(ctx: &egui::Context, state: &mut AppUiState, actions: &mut Vec<UiAction>) {
     let screen = ctx.screen_rect();
     let insets = state.safe_insets;
@@ -486,6 +502,7 @@ pub(crate) fn render(ctx: &egui::Context, state: &mut AppUiState, actions: &mut 
         .resizable(false)
         .frame(Frame::new().fill(theme::SIDEBAR_BG).inner_margin(margin))
         .show(ctx, |ui| {
+            cancel_touch(ui);
             ui.spacing_mut().item_spacing.y = 6.0;
             if state.platform.is_mobile() {
                 ui.spacing_mut().interact_size.y = 36.0;
@@ -523,6 +540,7 @@ pub(crate) fn backdrop(ctx: &egui::Context, state: &mut AppUiState, actions: &mu
     egui::CentralPanel::default()
         .frame(Frame::NONE)
         .show(ctx, |ui| {
+            cancel_touch(ui);
             let resp = ui.interact(ui.max_rect(), ui.id().with("dismiss"), Sense::click());
             if resp.clicked() && state.overlay.sidebar_open {
                 actions.push(UiAction::SidebarToggled(state.overlay.toggle_sidebar()));

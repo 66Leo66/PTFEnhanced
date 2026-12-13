@@ -58,6 +58,35 @@ impl Menu {
             .1
     }
 
+    fn cancel(&mut self, label: &str) {
+        self.frame(vec![]);
+        let pos = self.label(label).center();
+        let touch = |phase| Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase,
+            pos,
+            force: None,
+        };
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame(vec![
+            touch(egui::TouchPhase::Start),
+            Event::PointerMoved(pos),
+            button(true),
+        ]);
+        let actions = self.frame(vec![
+            touch(egui::TouchPhase::Cancel),
+            button(false),
+            Event::PointerGone,
+        ]);
+        assert!(actions.is_empty());
+    }
+
     fn click(&mut self, label: &str) -> Vec<UiAction> {
         self.frame(vec![]);
         let pos = self.label(label).center();
@@ -280,4 +309,19 @@ fn scrolling_a_narrow_keyboard_cannot_send_the_key_under_the_drag() {
         [UiAction::SidebarToggled(false)]
     ));
     assert!(!menu.state.overlay.keyboard.visible());
+}
+
+#[test]
+fn cancelling_a_touch_over_send_keeps_the_chord_local() {
+    for platform in [PlatformKind::Android, PlatformKind::Ios] {
+        let mut menu = Menu::new(platform, vec2(840.0, 390.0));
+        menu.cancel("Disconnect");
+        menu.click("PC keyboard");
+        menu.click("Ctrl");
+        menu.cancel("Send");
+        menu.cancel("A");
+        assert!(
+            matches!(menu.click("A").as_slice(), [UiAction::SendChord(keys)] if keys == &[0xA2, b'A'])
+        );
+    }
 }

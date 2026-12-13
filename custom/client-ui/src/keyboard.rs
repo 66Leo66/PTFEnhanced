@@ -194,24 +194,13 @@ impl Keyboard {
         let shift = self.modifiers.iter().any(|vk| matches!(*vk, 0xA0 | 0xA1));
         let (rect, _) =
             ui.allocate_exact_size(vec2(UNITS * pitch.x, 6.2 * pitch.y), Sense::hover());
-        let canceled = ui.input(|i| {
-            i.events.iter().any(|e| {
-                matches!(
-                    e,
-                    egui::Event::Touch {
-                        phase: egui::TouchPhase::Cancel,
-                        ..
-                    }
-                )
-            })
-        });
         for (row, keys) in ROWS.iter().enumerate() {
             let y = rect.top() + (row as f32 + if row == 0 { 0.0 } else { 0.2 }) * pitch.y;
             let mut x = rect.left();
             for &key in *keys {
                 let area = Rect::from_min_size(Pos2::new(x, y), vec2(key.width * pitch.x, pitch.y));
                 x = area.right();
-                if key.vk != 0 && self.key(ui, key, area.shrink(1.5), shift) && !canceled {
+                if key.vk != 0 && self.key(ui, key, area.shrink(1.5), shift) {
                     self.tap(key.vk, actions);
                     ui.ctx().request_repaint();
                 }
@@ -242,6 +231,7 @@ pub(crate) fn render(
         .exact_height(panel_h)
         .frame(Frame::new().fill(theme::SIDEBAR_BG))
         .show(ctx, |ui| {
+            crate::sidebar::cancel_touch(ui);
             let origin = Pos2::new(left, ui.max_rect().top() + 5.0);
             let bounds = Rect::from_min_size(
                 origin,
