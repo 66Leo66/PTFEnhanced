@@ -167,6 +167,26 @@ fn quarantine(part: &Path) {
 }
 
 fn download(url: &str, part: &Path, progress: &dyn Fn(u64, Option<u64>)) -> Result<(), String> {
+    let candidates = super::github::download_candidates(url);
+    let mut last_err = String::new();
+    for (idx, candidate) in candidates.iter().enumerate() {
+        if idx > 0 {
+            let _ = std::fs::remove_file(part);
+            tracing::warn!(url = %candidate, prev_error = %last_err, "update: retrying download via mirror");
+        }
+        match download_once(candidate, part, progress) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+fn download_once(
+    url: &str,
+    part: &Path,
+    progress: &dyn Fn(u64, Option<u64>),
+) -> Result<(), String> {
     if !url.starts_with("https://") {
         return Err("installer url must be https".into());
     }

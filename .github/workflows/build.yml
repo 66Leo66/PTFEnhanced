@@ -185,7 +185,8 @@ jobs:
             --host target\release\punktfunk-host.exe `
             --worker target\release\punktfunk-capture-worker.exe `
             --web web\.output `
-            --pack-version "$Ver"
+            --pack-version "$Ver" `
+            --fetch-upstream
           if ($LASTEXITCODE -ne 0) { throw "pack host overlay updater failed ($LASTEXITCODE)" }
           # Drop MSVC PDB symbols before rust-cache saves target/ to keep cache compact.
           Get-ChildItem -Path target -Filter *.pdb -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
@@ -403,6 +404,15 @@ jobs:
             rm -f release-artifacts/ios-release-meta.json
             cat release-artifacts/altstore-source.json
           fi
+      - name: Generate static release manifest (non-API update feed)
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          python3 scripts/ci/gen-release-manifest.py \
+            --dir release-artifacts \
+            --tag "$TAG" \
+            --output release-artifacts/ptfenhanced-release.json
+          cat release-artifacts/ptfenhanced-release.json
       - name: Compute SHA-256 checksums
         run: |
           cd release-artifacts
@@ -425,13 +435,14 @@ jobs:
             "\`https://github.com/66Leo66/PTFEnhanced/releases/latest/download/altstore-source.json\`" \
             "" \
             "### Included Assets" \
-            "- **\`ptfenhanced-host-updater-win-x64-${VER}.exe\`** — Lightweight one-click Windows Host & Web Console overlay updater. Automatically detects your existing official Punktfunk install, gracefully stops \`PunktfunkHost\` service and \`punktfunk-tray.exe\`, replaces \`punktfunk-host.exe\`, \`punktfunk-capture-worker.exe\`, and \`web\\.output\` (with automatic rollback on error), and restarts service & tray while keeping signed drivers and \`%ProgramData%\\punktfunk\` intact." \
+            "- **\`ptfenhanced-host-updater-win-x64-${VER}.exe\`** — Streamlined one-click Windows Host installer & overlay updater. On fresh machines or older upstream baselines, downloads and verifies the official signed Punktfunk installer (Ed25519 + SHA-256) to install/update signed drivers and tray first, then gracefully stops \`PunktfunkHost\` and \`punktfunk-tray.exe\`, atomically replaces \`punktfunk-host.exe\`, \`punktfunk-capture-worker.exe\`, and \`web\\.output\` (with rollback on error), restarts both, and closes cleanly." \
             "- **\`ptfenhanced-host-win-x64-${VER}.zip\`** — Raw Windows 11 22H2+ Host binaries (\`punktfunk-host.exe\` with NVENC/QSV/AMF/MF + \`punktfunk-capture-worker.exe\`) for manual drop-in replacement." \
             "- **\`ptfenhanced-web-console-${VER}.zip\`** — Raw updated Web Console bundle (\`.output\`, EN + Simplified Chinese) for manual replacement." \
             "- **\`ptfenhanced-win-portable-${VER}-x64.zip\`** — Single portable Windows 10/11 client (\`ptfenhanced-client.exe\` + \`SDL3.dll\` + the VC++ runtime, SDL3 + Vulkan + \`egui\` + strict \`no-tun\` EasyTier, zero WinUI 3 / MSIX / WebView2)." \
-            "- **\`ptfenhanced-android-arm64-v8a-${VER}.apk\`** — Sideloadable Android 10+ (\`arm64-v8a\`) client with zero-copy decode, transparent \`egui\` AssistiveTouch sidebar, strict \`no-tun\` EasyTier, in-app updates, and foreground \`KeyCaptureService\`." \
+            "- **\`ptfenhanced-android-arm64-v8a-${VER}.apk\`** — Sideloadable Android 10+ (\`arm64-v8a\`) client with zero-copy decode, transparent \`egui\` AssistiveTouch sidebar, strict \`no-tun\` EasyTier, mirror-resilient in-app updates, and foreground \`KeyCaptureService\`." \
             "- **\`ptfenhanced-ios-arm64-${VER}.ipa\`** — Unsigned sideloadable iOS/iPadOS 17+ (\`arm64\`) client (AltStore/SideStore/Sideloadly/TrollStore) combining shared \`egui\` on Metal, VideoToolbox/Metal streaming, physical mouse/keyboard/gamepad support, bundled Simplified Chinese font, and strict \`no-tun\` EasyTier (zero VPN entitlements)." \
             "- **\`altstore-source.json\`** — AltStore / SideStore v2 source manifest for automatic iOS updates." \
+            "- **\`ptfenhanced-release.json\`** — Static non-API release manifest with SHA-256 digests for rate-limit-free host and Android update checks." \
             "- **\`SHA256SUMS.txt\`** — SHA-256 checksums for all release artifacts." \
             > release-notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then

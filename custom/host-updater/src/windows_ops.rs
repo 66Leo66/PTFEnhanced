@@ -14,8 +14,17 @@ use std::time::{Duration, Instant};
 
 const SERVICE_NAME: &str = "PunktfunkHost";
 const DEFAULT_INSTALL_DIR: &str = r"C:\Program Files\Punktfunk";
+const HOST_ARP_SUBKEY: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{7C9E6A52-1F4B-4E8D-A3C7-2B5D8F1E0A93}_is1";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SERVICE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const TRAY_START_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Default)]
+pub struct InstalledUpstream {
+    pub version: Option<String>,
+    pub install_dir: Option<PathBuf>,
+}
 
 pub struct StopState {
     pub service_exists: bool,
@@ -117,23 +126,92 @@ fn quote_win_arg(arg: &str) -> String {
     out
 }
 
-/// Locate the existing Punktfunk install directory from SCM's `ImagePath`, else Program Files.
+/// Locate the existing Punktfunk install directory from SCM's `ImagePath`, ARP, or Program Files.
 pub fn detect_install_dir() -> PathBuf {
     if let Some(dir) = read_service_image_dir() {
+        return dir;
+    }
+    if let Some(dir) = read_installed_upstream().install_dir {
         return dir;
     }
     PathBuf::from(DEFAULT_INSTALL_DIR)
 }
 
+/// Read upstream Punktfunk's Add/Remove Programs version and install directory, if registered.
+pub fn read_installed_upstream() -> InstalledUpstream {
+    let version = read_hklm_string(HOST_ARP_SUBKEY, "DisplayVersion")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let install_dir = read_hklm_string(HOST_ARP_SUBKEY, "InstallLocation")
+        .map(|s| s.trim().trim_end_matches(['\\', '/']).to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    InstalledUpstream {
+        version,
+        install_dir,
+    }
+}
+
+/// Run the official upstream `punktfunk-host-setup-<ver>.exe` silently and wait for completion.
+pub fn run_upstream_installer(
+    installer_exe: &Path,
+    install_dir_override: Option<&Path>,
+    log_path: Option<&Path>,
+    log: &mut Logger,
+) -> Result<()> {
+    let upstream_log = log_path
+        .map(|p| p.with_extension("upstream.log"))
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!(
+                "ptfenhanced-upstream-setup-{}.log",
+                std::process::id()
+            ))
+        });
+
+    log.info(&format!(
+        "Running official Punktfunk installer silently (log: {})...",
+        upstream_log.display()
+    ));
+
+    let mut cmd = Command::new(installer_exe);
+    cmd.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"])
+        .arg(format!("/LOG={}", upstream_log.display()))
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(dir) = install_dir_override {
+        cmd.arg(format!("/DIR={}", dir.display()));
+    }
+
+    let status = cmd
+        .status()
+        .with_context(|| format!("launch official installer {}", installer_exe.display()))?;
+    if !status.success() {
+        bail!(
+            "official Punktfunk installer exited with {status} (see {})",
+            upstream_log.display()
+        );
+    }
+    log.info("Official Punktfunk installer completed.");
+    Ok(())
+}
+
 fn read_service_image_dir() -> Option<PathBuf> {
+    let raw = read_hklm_string(
+        r"SYSTEM\CurrentControlSet\Services\PunktfunkHost",
+        "ImagePath",
+    )?;
+    parse_service_image_path(&raw)
+}
+
+fn read_hklm_string(subkey_str: &str, value_str: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
     };
 
-    let subkey = to_wide_nul(OsStr::new(
-        r"SYSTEM\CurrentControlSet\Services\PunktfunkHost",
-    ));
-    let value_name = to_wide_nul(OsStr::new("ImagePath"));
+    let subkey = to_wide_nul(OsStr::new(subkey_str));
+    let value_name = to_wide_nul(OsStr::new(value_str));
     let mut hkey: HKEY = std::ptr::null_mut();
     // SAFETY: `subkey` is NUL-terminated UTF-16 and `hkey` is a valid out-pointer.
     let status = unsafe {
@@ -188,8 +266,7 @@ fn read_service_image_dir() -> Option<PathBuf> {
     }
 
     let end = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
-    let raw = String::from_utf16_lossy(&buf[..end]);
-    parse_service_image_path(&raw)
+    Some(String::from_utf16_lossy(&buf[..end]))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,20 +440,42 @@ pub fn restart_host_and_tray(
         let host_exe = install_dir.join("punktfunk-host.exe");
         if host_exe.is_file() {
             log.info("Starting punktfunk-tray.exe...");
-            let out = Command::new(&host_exe)
+            // Never capture stdio here: punktfunk-tray.exe inherits handles from `tray start`
+            // and would keep a stdout/stderr pipe open forever, hanging `.output()`.
+            match Command::new(&host_exe)
                 .args(["tray", "start"])
                 .creation_flags(CREATE_NO_WINDOW)
-                .output();
-            match out {
-                Ok(o) if o.status.success() => {
-                    log.info("Status tray started.");
-                }
-                Ok(o) => {
-                    log.info(&format!(
-                        "Tray start returned {} (service supervisor will retry): {}",
-                        o.status,
-                        String::from_utf8_lossy(&o.stderr).trim()
-                    ));
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    let deadline = Instant::now() + TRAY_START_WAIT_TIMEOUT;
+                    let mut exited = None;
+                    while Instant::now() < deadline {
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                exited = Some(status);
+                                break;
+                            }
+                            Ok(None) => thread::sleep(Duration::from_millis(100)),
+                            Err(_) => break,
+                        }
+                    }
+                    match exited {
+                        Some(status) if status.success() => {
+                            log.info("Status tray started.");
+                        }
+                        Some(status) => {
+                            log.info(&format!(
+                                "Tray start returned {status} (service supervisor will retry)."
+                            ));
+                        }
+                        None => {
+                            log.info("Status tray launch requested.");
+                        }
+                    }
                 }
                 Err(e) => {
                     log.info(&format!(

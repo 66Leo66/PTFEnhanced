@@ -5645,11 +5645,14 @@ version = "0.49.0"
 dependencies = [
  "anyhow",
  "flate2",
+ "pf-update-check",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tar",
  "tempfile",
+ "ureq",
  "windows-sys 0.61.2",
  "winresource",
 ]

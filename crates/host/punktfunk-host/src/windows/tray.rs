@@ -162,8 +162,11 @@ pub fn start() -> Result<(Option<u32>, &'static str)> {
         return Err(declined).context("no signed-in user in this session yet");
     }
     tracing::debug!(error = %format!("{declined:#}"), "status tray: user-token spawn declined — falling back to this token");
-    // WTSQueryUserToken is privileged; an interactive caller's plain spawn preserves its seat.
+    // Detach stdio so a parent capturing `punktfunk-host tray start` output does not wait on the tray.
     let child = std::process::Command::new(&exe)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .with_context(|| format!("spawn {}", exe.display()))?;
     Ok((Some(child.id()), "in this session"))

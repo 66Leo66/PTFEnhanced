@@ -21,9 +21,18 @@ pub const WORKER_EXE_NAME: &str = "punktfunk-capture-worker.exe";
 pub const MANIFEST_NAME: &str = "manifest.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpstreamInstallerMeta {
+    pub version: String,
+    pub url: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PayloadManifest {
     pub version: String,
     pub has_web: bool,
+    #[serde(default)]
+    pub upstream: Option<UpstreamInstallerMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +73,7 @@ pub fn pack_self_extracting(
     worker_exe: &Path,
     web_output_dir: Option<&Path>,
     version: &str,
+    upstream: Option<UpstreamInstallerMeta>,
     out_path: &Path,
 ) -> Result<Footer> {
     if version.trim().is_empty() {
@@ -101,6 +111,7 @@ pub fn pack_self_extracting(
         let manifest = PayloadManifest {
             version: version.trim().to_string(),
             has_web: web_output_dir.is_some(),
+            upstream,
         };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest).context("encode manifest")?;
         let mut hdr = tar::Header::new_gnu();
@@ -310,6 +321,7 @@ mod tests {
             &worker,
             Some(&web_out),
             "0.48.0-ptfenhanced.5",
+            None,
             &packed,
         )
         .unwrap();

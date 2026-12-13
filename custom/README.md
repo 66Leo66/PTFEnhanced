@@ -15,7 +15,7 @@ Use small hooks in shared crates where the presenter or decoder owns the data.
 - `custom/client-win`: Single portable Windows/Desktop executable (`ptfenhanced-client.exe`, zero WinUI 3 / MSIX / WebView2 / JRE) built on SDL3 + Vulkan (`pf-presenter`) + hardware decode + WASAPI + double-buffered Vulkan `egui` overlay pass.
 - `custom/client-android`: Thin Kotlin Android app (minSdk 29 / `arm64-v8a`) hosting zero-copy `SurfaceView` / `AMediaCodec` + `AAudio`, transparent on-demand `egui` overlay (`pf-custom-android-ui`), `ACTION_OPEN_DOCUMENT` `.toml` picker, `InputMethodManager` bridge, foreground-only `KeyCaptureService` (`AccessibilityService`), and Android 13+ restricted-settings onboarding.
 - `custom/client-ios`: Thin UIKit + Metal iOS/iPadOS 17+ app (`arm64`, unsigned sideloadable `.ipa`) combining unified Rust staticlib (`pf-custom-ios-native`: `punktfunk-ffi` + Skia-free console stubs + `custom/client-ui` `PFG1` + strict `no-tun` EasyTier) with upstream `PunktfunkKit` (VideoToolbox/Metal, `AVAudioEngine`, `GCMouse` + `prefersPointerLocked`, `GCKeyboard`, `GamepadCapture`, `ClipboardSync`), CoreText system CJK font loading, and `UIDocumentPickerViewController` `.toml` import.
-- `custom/host-updater`: Lightweight self-extracting Windows overlay updater (`ptfenhanced-host-updater-win-x64-<ver>.exe`) that auto-detects an existing Punktfunk install, gracefully stops `PunktfunkHost` service and `punktfunk-tray.exe`, atomically replaces `punktfunk-host.exe`, `punktfunk-capture-worker.exe`, and `web\.output` (with rollback on error), and restarts service and tray.
+- `custom/host-updater`: Streamlined self-extracting Windows installer & overlay updater (`ptfenhanced-host-updater-win-x64-<ver>.exe`). On fresh machines or older upstream baselines, downloads and verifies the official signed Punktfunk installer (Ed25519 + SHA-256) first so signed drivers and tray stay current, then gracefully stops `PunktfunkHost` and `punktfunk-tray.exe`, atomically replaces `punktfunk-host.exe`, `punktfunk-capture-worker.exe`, and `web\.output` (with rollback on error), restarts both, and closes automatically.
 - `custom/packaging`: Windows Host Inno Setup installer (`host-installer.iss`), portable Windows Client zip script (`package-win-client.ps1`), Android APK script (`build-android-apk.sh`), unsigned i(Pad)OS IPA script (`build-ios-ipa.sh`), and upstream sync dry-run verification (`upstream-sync-dry-run.sh`).
 
 ## Stream sidebar
@@ -83,11 +83,13 @@ Only a focused, interactive stream filters keys. The service does not read scree
 
 Because `pf-vdisplay` and `pf-driver-proto` are byte-for-byte untouched and all persistent state (`%ProgramData%\punktfunk\`) uses the exact same schema, migrating from an existing official Punktfunk Windows host is a non-destructive in-place binary swap. Your installed signed virtual display driver (with Secure Boot ON), host TLS fingerprint, `host.env`, settings, and already-paired clients (`native-clients.json`) are all preserved.
 
-### Recommended: One-Click Overlay Updater
+### Recommended: One-Click All-in-One Installer & Updater
 
-1. Install official Punktfunk first (so the signed `pf-vdisplay` driver and `PunktfunkHost` Windows service exist).
-2. Download and run **`ptfenhanced-host-updater-win-x64-<ver>.exe`** from GitHub Releases (it prompts for UAC, stops `PunktfunkHost` and `punktfunk-tray.exe` cleanly, replaces `punktfunk-host.exe`, `punktfunk-capture-worker.exe`, and `web\.output`, and restarts both).
-3. For future upgrades, open the Host Web Panel → **Host** → **Check for update** to download, SHA-256 verify, and apply newer PTFEnhanced releases in one click.
+1. Download and run **`ptfenhanced-host-updater-win-x64-<ver>.exe`** from GitHub Releases.
+   - On a **fresh machine** or when an **older upstream baseline** (e.g. `0.48.0` → `0.49.0`) is installed, it automatically downloads and verifies the official signed Punktfunk installer (Ed25519 + SHA-256) and runs it silently first so signed `pf-vdisplay`/gamepad drivers and `punktfunk-tray.exe` stay current with Secure Boot ON.
+   - When the matching upstream baseline is already installed, it skips straight to the fast PTFEnhanced overlay swap (`punktfunk-host.exe`, `punktfunk-capture-worker.exe`, and `web\.output`).
+   - Pass `--skip-upstream` for overlay-only mode, `--force-upstream` to reinstall official drivers/tray, or `--upstream-installer <path>` to use a local official setup EXE.
+2. For future upgrades, open the Host Web Panel → **Host** → **Check for update** to download, SHA-256 verify, and apply newer PTFEnhanced releases in one click.
 
 ### Manual PowerShell Replacement
 
@@ -123,7 +125,7 @@ Copy-Item ".\punktfunk-capture-worker.exe" "$InstallDir\punktfunk-capture-worker
 
 Notes:
 - **Existing clients stay paired:** Your host TLS certificate (`native-cert.pem`/`native-key.pem`) and `native-clients.json` under `%ProgramData%\punktfunk\` remain unchanged.
-- **In-app updates:** PTFEnhanced host update checks target `66Leo66/PTFEnhanced` GitHub Releases (never upstream `git.unom.io`), verify `SHA256SUMS.txt`, and invoke `ptfenhanced-host-updater-win-x64-<ver>.exe` silently. Android checks the same GitHub Releases from **Settings → App Updates**.
+- **In-app updates:** PTFEnhanced host and Android update checks read the static non-API `ptfenhanced-release.json` release asset first, fall back to `github.com/66Leo66/PTFEnhanced/releases/latest` + `SHA256SUMS.txt`, then the GitHub API, and finally public GitHub download mirrors (override with `PTF_ENHANCED_GITHUB_MIRRORS` or `none` on the host) to avoid `api.github.com` HTTP 403 rate limits. Downloads always verify SHA-256 before applying.
 - **Rollback:** Stop `PunktfunkHost`, copy `punktfunk-host.exe` and `punktfunk-capture-worker.exe` back from `$BackupDir`, and start `PunktfunkHost` again.
 
 ## Host CLI & Master Password Pairing
