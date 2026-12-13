@@ -201,8 +201,8 @@ fn wall_now() -> i64 {
         .as_secs() as i64
 }
 
-/// Omitted PATCH halves keep their current value; `clear_expiry` makes access permanent.
-/// The live-session watch must fire on the same edit.
+/// The session sees the stored mask and deadline after each edit. Only an
+/// explicit zero lifetime asks it to stop.
 #[tokio::test]
 async fn patch_native_access_reflects_in_list_and_fires_watch() {
     use punktfunk_core::quic::{GRANT_GAMEPAD, GRANT_POINTER};
@@ -251,6 +251,7 @@ async fn patch_native_access_reflects_in_list_and_fires_watch() {
         let state = rx.borrow_and_update();
         assert_eq!(state.grants, GRANT_GAMEPAD);
         assert_eq!(state.deadline_unix, Some(deadline));
+        assert!(!state.expire_now);
         assert!(!state.revoked);
     }
 
@@ -309,6 +310,20 @@ async fn patch_native_access_reflects_in_list_and_fires_watch() {
     )
     .await;
     assert_eq!(b["access_level"], "custom");
+
+    let (s, _) = send(
+        &app,
+        json_req(
+            Method::PATCH,
+            "/api/v1/native/clients/aa11",
+            serde_json::json!({"expires_in_secs": 0}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(rx.borrow().expire_now);
+    assert!(np.is_paired("aa11"));
+    assert_eq!(np.effective("aa11", wall_now()), None);
 }
 
 /// Reserved bits and expiry-field conflict 400 without writing. Unknown fingerprint is 404

@@ -2047,10 +2047,10 @@ fn a_pkf1_client_pairs_and_is_told_to_update() {
     host.join().unwrap().unwrap();
 }
 
-/// Short expiry: Welcome advertises grants + remaining; deadline closes typed
-/// (`ACCESS_EXPIRED_CLOSE_CODE`).
+/// A timed credential expires for new dials. The operator can still end the
+/// current session even if the stored deadline already matches the edit.
 #[test]
-fn access_expiry_advertises_and_closes_typed() {
+fn access_expiry_blocks_new_dials_before_expire_now() {
     let _registry = crate::session_status::tests::registry_lock();
     let _serial = SESSION_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     use punktfunk_core::quic::endpoint;
@@ -2071,26 +2071,50 @@ fn access_expiry_advertises_and_closes_typed() {
         // is left to cross before the pairing gate reads the grant. A hello that reaches the
         // gate after expiry is parked as an unpaired knock.
         let dial = raw_dial(19782, (cert.as_str(), key.as_str())).await;
-        np.add_with_access(
-            "Evening Guest",
-            &fp_hex,
-            Some(crate::native_pairing::Access {
-                grants: GRANT_ALL,
-                expires_unix: Some(crate::clock::unix_secs() + 4),
-                until_disconnect: false,
-            }),
-        )
-        .unwrap();
-        let (conn, _send, _recv, welcome, _media) = raw_hello(dial).await;
+        let access = crate::native_pairing::Access {
+            grants: GRANT_ALL,
+            expires_unix: Some(crate::clock::unix_secs() + 4),
+            until_disconnect: false,
+        };
+        np.add_with_access("Evening Guest", &fp_hex, Some(access))
+            .unwrap();
+        let (conn, _send, mut recv, welcome, _media) = raw_hello(dial).await;
         assert_eq!(welcome.grants, GRANT_ALL, "the Welcome advertises the mask");
         assert!(
             (1..=4).contains(&welcome.expires_in_secs),
             "a 4 s grant must advertise 1–4 remaining secs, got {}",
             welcome.expires_in_secs
         );
+        use punktfunk_core::quic::v2::msg::{decode, StreamConfig};
+        let (ty, body) = tokio::time::timeout(HANG, recv.read_frame())
+            .await
+            .expect("receive stream config")
+            .expect("read stream config");
+        decode::<StreamConfig>(ty, &body).expect("decode stream config");
+        let (ty, body) = tokio::time::timeout(HANG, recv.read_frame())
+            .await
+            .expect("receive expiry update")
+            .expect("read expiry update");
+        let update = decode::<AccessUpdate>(ty, &body).expect("decode expiry update");
+        assert_eq!(update.remaining_secs, 1);
+        assert_eq!(np.effective(&fp_hex, crate::clock::unix_secs()), None);
+        assert!(conn.close_reason().is_none());
+        let restricted = crate::native_pairing::Access {
+            grants: punktfunk_core::quic::GRANT_PRESET_CONTROLLER_ONLY,
+            ..access
+        };
+        assert!(np.set_access(&fp_hex, restricted).unwrap());
+        let (ty, body) = tokio::time::timeout(HANG, recv.read_frame())
+            .await
+            .expect("receive grant change")
+            .expect("read grant change");
+        let update = decode::<AccessUpdate>(ty, &body).expect("decode grant change");
+        assert_eq!(update.grants, restricted.grants);
+        assert_eq!(update.remaining_secs, 1);
+        assert!(np.expire_now(&fp_hex, restricted).unwrap());
         let code = tokio::time::timeout(HANG, closed_app_code(&conn))
             .await
-            .expect("the deadline task must close the session");
+            .expect("close on explicit expiry");
         assert_eq!(
             code,
             punktfunk_core::reject::ACCESS_EXPIRED_CLOSE_CODE,

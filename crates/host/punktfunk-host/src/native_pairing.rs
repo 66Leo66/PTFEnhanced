@@ -88,15 +88,15 @@ impl ApproveOutcome {
     }
 }
 
-/// What a live session observes about its device's access. Carries the record's raw deadline
-/// rather than a pre-evaluated verdict — expiry is checked against the wall clock each time,
-/// so "expire now" is a deadline in the past and the session's own deadline task fires on it.
+/// Live grants and the deadline for new connections. An explicit expiry also
+/// ends active streams, even when the deadline matches a scheduled expiry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AccessState {
     /// Masked grant bits. `0` when revoked.
     pub grants: u32,
     /// Unix seconds, host wall clock. `None` = permanent.
     pub deadline_unix: Option<i64>,
+    pub expire_now: bool,
     /// Fingerprint is gone from the store. End sessions; do not mute them. Distinct from
     /// view-only (`grants == 0`, `revoked == false`), where the session stays as a spectator.
     pub revoked: bool,
@@ -530,10 +530,18 @@ impl NativePairing {
         self.publish_current(fp_hex);
     }
 
-    /// Overwrite a paired device's access, persist, then publish to live sessions in one
-    /// watch event. Returns `false` (no write, no publish) for an unknown fingerprint —
-    /// editing access is not a way to pair.
+    /// Replace the access of an existing device. A partial edit may retain a
+    /// deadline that has already passed.
     pub fn set_access(&self, fp_hex: &str, access: Access) -> Result<bool> {
+        self.write_access(fp_hex, access, false)
+    }
+
+    /// End live sessions even if the scheduled deadline falls in this second.
+    pub fn expire_now(&self, fp_hex: &str, access: Access) -> Result<bool> {
+        self.write_access(fp_hex, access, true)
+    }
+
+    fn write_access(&self, fp_hex: &str, access: Access, expire_now: bool) -> Result<bool> {
         if !self.store.set_access(fp_hex, access)? {
             return Ok(false);
         }
@@ -549,7 +557,7 @@ impl NativePairing {
                 expires_unix: stored.expires_unix,
             });
         }
-        self.publish_current(fp_hex);
+        self.publish_access(fp_hex, expire_now);
         Ok(true)
     }
 
@@ -580,25 +588,38 @@ impl NativePairing {
             Some(c) => AccessState {
                 grants: stored_grants(&c),
                 deadline_unix: c.expires_unix,
+                expire_now: c
+                    .expires_unix
+                    .zip(c.granted_unix)
+                    .is_some_and(|(d, at)| d <= at),
                 revoked: false,
             },
             None => AccessState {
                 grants: 0,
                 deadline_unix: None,
+                expire_now: false,
                 revoked: true,
             },
         }
     }
 
-    /// Publish `fp_hex` to its watchers. No-op if nobody subscribed and nothing mutated it:
-    /// the channel is minted lazily. Same-value mutations wake nobody.
+    /// A passive refresh wakes watchers only when the record changes.
     fn publish_current(&self, fp_hex: &str) {
-        let state = self.current_state(fp_hex);
+        self.publish_access(fp_hex, false);
+    }
+
+    fn publish_access(&self, fp_hex: &str, expire_now: bool) {
+        let mut state = self.current_state(fp_hex);
         let mut map = self.access_watch.lock().unwrap();
         let tx = map
             .entry(fp_hex.to_ascii_lowercase())
             .or_insert_with(|| watch::channel(state).0);
         tx.send_if_modified(|cur| {
+            // An edit to grants alone also stamps the grant time. It must not
+            // turn a scheduled expiry into an instruction to disconnect.
+            if state.deadline_unix == cur.deadline_unix {
+                state.expire_now = cur.expire_now || (expire_now && state.expire_now);
+            }
             if *cur == state {
                 false
             } else {
@@ -2012,6 +2033,7 @@ mod tests {
             AccessState {
                 grants: GRANT_ALL,
                 deadline_unix: None,
+                expire_now: false,
                 revoked: false
             },
             "initial value is the state now"
@@ -2033,6 +2055,7 @@ mod tests {
             AccessState {
                 grants: GRANT_GAMEPAD,
                 deadline_unix: Some(now + 60),
+                expire_now: false,
                 revoked: false
             }
         );
@@ -2044,6 +2067,7 @@ mod tests {
             AccessState {
                 grants: 0,
                 deadline_unix: None,
+                expire_now: false,
                 revoked: true
             }
         );
