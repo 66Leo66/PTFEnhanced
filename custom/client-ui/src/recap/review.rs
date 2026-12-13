@@ -66,9 +66,17 @@ fn elapsed(ms: u32) -> String {
 
 #[derive(Default, Clone, Copy)]
 struct Bin {
+    start_ms: u32,
+    end_ms: u32,
     peak: u32,
     peak_ms: Option<u32>,
     event_ms: Option<u32>,
+}
+
+impl Bin {
+    fn center(&self) -> f32 {
+        (self.start_ms as f32 + self.end_ms as f32) / 2.0
+    }
 }
 
 struct Chart {
@@ -83,11 +91,31 @@ struct Chart {
 impl Chart {
     fn build(samples: &[Sample], metric: Metric, width: usize) -> Self {
         let last_ms = samples.last().unwrap().elapsed_ms;
+        // Use the actual window boundaries when every measurement fits. Equal
+        // time buckets would hide a short window behind its longer neighbour.
         let mut bins = vec![Bin::default(); width];
+        let mut start = 0;
+        for (i, bin) in bins.iter_mut().enumerate() {
+            if width == samples.len() {
+                bin.end_ms = samples[i].elapsed_ms;
+                if i > 0 && samples[i - 1].events().any(|e| e == Event::Interrupted) {
+                    // The first post-retry window covers only the new connection.
+                    start = start.max(bin.end_ms.saturating_sub(1_000));
+                }
+            } else {
+                bin.end_ms = (u64::from(last_ms) * (i + 1) as u64 / width as u64) as u32;
+            }
+            bin.start_ms = start;
+            start = bin.end_ms;
+        }
         let mut peak_rtt = 0;
         let mut peak_loss = 0;
+        let mut index = 0;
         for row in samples {
-            let bin = &mut bins[column(row.elapsed_ms, last_ms, width)];
+            while bins[index].end_ms < row.elapsed_ms {
+                index += 1;
+            }
+            let bin = &mut bins[index];
             let value = metric.value(row);
             if bin.peak_ms.is_none() || value > bin.peak {
                 bin.peak = value;
@@ -109,18 +137,24 @@ impl Chart {
         }
     }
 
-    // A dense chart can put many readings in one column. Pick its visible peak.
+    fn bin_at(&self, ms: u32) -> &Bin {
+        let index = self.bins.partition_point(|bin| bin.end_ms < ms);
+        &self.bins[index.min(self.bins.len() - 1)]
+    }
+
+    // Sparse charts show each window. Dense charts keep its column's peak and marker.
     fn inspect(&self, fraction: f32, marker: bool) -> u32 {
-        let fraction = fraction.clamp(0.0, 1.0);
-        let index = (fraction * self.bins.len() as f32) as usize;
-        let bin = self.bins[index.min(self.bins.len() - 1)];
+        let ms = (fraction.clamp(0.0, 1.0) * self.last_ms as f32).round() as u32;
+        let bin = self.bin_at(ms);
+        if ms < bin.start_ms {
+            return ms;
+        }
         if marker {
             if let Some(ms) = bin.event_ms {
                 return ms;
             }
         }
-        bin.peak_ms
-            .unwrap_or_else(|| (fraction * self.last_ms as f32).round() as u32)
+        bin.peak_ms.unwrap_or(ms)
     }
 
     fn paint(&self, ui: &Ui, rect: Rect, selected: u32) {
@@ -158,9 +192,11 @@ impl Chart {
                 Stroke::new(1.0, theme::OUTLINE),
             );
         }
-        let width = rect.width() / self.bins.len() as f32;
-        for (i, bin) in self.bins.iter().enumerate() {
-            let x = rect.left() + (i as f32 + 0.5) * width;
+        let pixels_per_ms = rect.width() / self.last_ms.max(1) as f32;
+        let center = |bin: &Bin| rect.left() + bin.center() * pixels_per_ms;
+        for bin in &self.bins {
+            let x = center(bin);
+            let width = (bin.end_ms - bin.start_ms) as f32 * pixels_per_ms;
             if bin.peak > 0 {
                 let h = (end - start) * (bin.peak as f32 / high as f32);
                 let size = vec2((width * 0.8).max(1.0), h.max(1.5));
@@ -174,8 +210,7 @@ impl Chart {
                 painter.circle_filled(pos2(x, start - 4.0), 2.25, theme::AMBER);
             }
         }
-        let x =
-            rect.left() + (column(selected, self.last_ms, self.bins.len()) as f32 + 0.5) * width;
+        let x = center(self.bin_at(selected));
         painter.vline(x, start..=end, Stroke::new(1.5, theme::TEXT_PRIMARY));
         painter.circle_filled(pos2(x, end), 3.0, theme::TEXT_PRIMARY);
     }
@@ -371,10 +406,6 @@ impl Review {
     }
 }
 
-fn column(elapsed_ms: u32, last_ms: u32, width: usize) -> usize {
-    (u64::from(elapsed_ms) * width as u64 / (u64::from(last_ms) + 1)) as usize
-}
-
 fn nearest(rows: &[Sample], time: u32) -> &Sample {
     let index = rows.partition_point(|row| row.elapsed_ms < time);
     let before = &rows[index.saturating_sub(1)];
@@ -423,6 +454,37 @@ mod tests {
     use pf_custom_client_core::recap::{Reading, Recorder};
 
     #[test]
+    fn a_short_chart_keeps_every_window_despite_cadence_variation() {
+        let mut rows = [Sample::default(); 6];
+        for (row, ms) in rows.iter_mut().zip([1055, 2098, 3106, 4110, 5178, 6191]) {
+            row.elapsed_ms = ms;
+            row.kbps = if ms == 3106 { 220 } else { 1150 };
+        }
+        let chart = Chart::build(&rows, Metric::Rate, rows.len());
+        for (row, bin) in rows.iter().zip(&chart.bins) {
+            assert_eq!(bin.peak_ms, Some(row.elapsed_ms));
+            assert_eq!(bin.peak, row.kbps);
+        }
+        assert_eq!(chart.inspect(0.42, false), 3106);
+    }
+
+    #[test]
+    fn the_first_window_after_a_retry_leaves_the_outage_blank() {
+        let mut recorder = Recorder::start();
+        recorder.observe(Reading::default());
+        recorder.interrupted();
+        let mut first = recorder.report().samples()[0];
+        first.elapsed_ms = 1_000;
+        let mut resumed = Sample::default();
+        resumed.elapsed_ms = 10_000;
+        let chart = Chart::build(&[first, resumed], Metric::Rate, 2);
+        assert_eq!(chart.bins[0].center(), 500.0);
+        assert_eq!(chart.bins[1].center(), 9_500.0);
+        assert_eq!(chart.inspect(0.2, false), 2_000);
+        assert_eq!(chart.inspect(0.96, false), 10_000);
+    }
+
+    #[test]
     fn a_compressed_column_opens_its_peak_or_the_highlighted_event() {
         let mut recorder = Recorder::start();
         recorder.observe(Reading {
@@ -437,7 +499,11 @@ mod tests {
         let mut end = Sample::default();
         end.elapsed_ms = 5_000;
         end.kbps = 65_000;
-        let rows = [loss, delay, end];
+        let mut tail = end;
+        tail.elapsed_ms = 4_950;
+        tail.rtt_us = 1;
+        end.rtt_us = 2;
+        let rows = [loss, delay, tail, end];
         let chart = Chart::build(&rows, Metric::Latency, 3);
         assert_eq!(chart.inspect(0.1, false), 980);
         assert_eq!(chart.inspect(0.1, true), 700);
