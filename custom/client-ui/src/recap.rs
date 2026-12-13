@@ -312,10 +312,14 @@ impl Recaps {
             .clicked()
             {
                 self.close();
+                ui.ctx().request_repaint();
             }
             ui.heading(lang.message(m::enhanced_recap_title));
         });
-        self.toggle(ui, lang, actions);
+        ui.scope(|ui| {
+            ui.set_max_width(ui.available_width().min(320.0));
+            self.toggle(ui, lang, actions);
+        });
         hint(ui, lang.message(m::enhanced_recap_contents));
         ui.separator();
         if self.ids.is_empty() {
@@ -349,6 +353,7 @@ impl Recaps {
                     .clicked()
                     {
                         self.confirm_delete = false;
+                        ui.ctx().request_repaint();
                     }
                     if icon_text_button(
                         ui,
@@ -359,6 +364,7 @@ impl Recaps {
                     .clicked()
                     {
                         self.delete(id);
+                        ui.ctx().request_repaint();
                     }
                 });
             } else {
@@ -373,6 +379,7 @@ impl Recaps {
                         .clicked()
                     {
                         self.prepare();
+                        ui.ctx().request_repaint();
                     }
                     if icon_text_button(
                         ui,
@@ -383,6 +390,7 @@ impl Recaps {
                     .clicked()
                     {
                         self.confirm_delete = true;
+                        ui.ctx().request_repaint();
                     }
                 });
             }
