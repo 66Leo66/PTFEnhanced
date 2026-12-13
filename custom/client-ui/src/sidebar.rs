@@ -459,6 +459,8 @@ fn stats(ui: &mut Ui, state: &mut AppUiState, actions: &mut Vec<UiAction>) {
         }
     });
     ui.separator();
+    state.recaps.sidebar(ui, lang, actions);
+    ui.separator();
     crate::network::sidebar(ui, state);
 }
 

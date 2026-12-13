@@ -17,11 +17,9 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
     private var sessionAudio: StreamAudio?
     private var sessionInputs: SessionInputs?
 
+    private var exportPicker: UIDocumentPickerViewController?
     private var statsTimer: Timer?
     private var connectGeneration: UInt64 = 0
-    private var currentHostName = ""
-    private var currentRouteLabel = ""
-    private var currentDrsScalePct: UInt8 = 100
     private var currentStreamWidth: UInt32 = 0
     private var currentStreamHeight: UInt32 = 0
     private var currentStreamHz: UInt32 = 60
@@ -51,6 +49,8 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
             switch type {
             case "launch_stream":
                 launchStream(obj)
+            case "export_recap":
+                presentExport(obj["source"] as? String)
             case "pick_toml_file":
                 presentTomlPicker()
             case "toggle_soft_keyboard":
@@ -74,7 +74,6 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
                 let scalePct = UInt8(obj["scale_pct"] as? Int ?? 0)
                 let bwMode = UInt8(obj["bandwidth_mode"] as? Int ?? 0)
                 let targetKbps = UInt32(obj["target_kbps"] as? Int ?? 0)
-                currentDrsScalePct = scalePct == 0 ? 100 : scalePct
                 let panelMaxFps = UInt32(hostVC?.view.window?.screen.maximumFramesPerSecond ?? 60)
                 let desiredHz = maxFps > 0 ? min(maxFps, max(panelMaxFps, 60)) : max(panelMaxFps, 60)
                 if desiredHz > currentStreamHz && currentStreamWidth > 0 && currentStreamHeight > 0 {
@@ -162,9 +161,6 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         let statsHud = obj["stats_hud"] as? String ?? "off"
         let wireMtuCap = UInt16(obj["wire_mtu_cap"] as? Int ?? 0)
 
-        currentHostName = hostName
-        currentRouteLabel = routeLabel
-        currentDrsScalePct = scalePct == 0 ? 100 : scalePct
         currentStatsTier = statsHud
         currentViewOnly = viewOnly
         currentMicEnabled = micEnabled
@@ -300,6 +296,12 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
                     guard let self, self.connectGeneration == gen else { return }
                     self.teardownStream(deliberate: false, errorMsg: "Session ended by remote host")
                 }
+            },
+            onDecodedSize: { [weak self] width, _ in
+                DispatchQueue.main.async {
+                    guard let self, self.connectGeneration == gen else { return }
+                    pf_custom_ios_decoded_width(UInt32(clamping: width))
+                }
             }
         )
 
@@ -425,42 +427,35 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         guard let conn = connection else { return }
         // Grants can change while streaming, even when the sidebar stays closed.
         refreshInputs()
+        // The linked Rust overlay receives the same window as the HUD, including rate cuts.
         conn.hudDrain()
-        guard let s = conn.hudSample(), s.windowMs > 0 else { return }
-
-        let fps = UInt32(max(0, (s.presentedFps > 0 ? s.presentedFps : s.receivedFps).rounded()))
-        let rttMs = UInt32(max(0, s.rttMs.rounded()))
-        let codecName: String = switch conn.videoCodec {
-        case .h264: "H.264"
-        case .hevc: "HEVC"
-        case .av1: "AV1"
-        case .pyrowave: "PyroWave"
-        }
-
-        currentHostName.withCString { hostC in
-            currentRouteLabel.withCString { routeC in
-                codecName.withCString { codecC in
-                    pf_custom_ios_update_telemetry(
-                        hostC,
-                        routeC,
-                        rttMs,
-                        s.mbps,
-                        fps,
-                        currentDrsScalePct,
-                        s.lossPct,
-                        UInt8(min(s.fecPct, 100)),
-                        s.decodeMs,
-                        codecC
-                    )
-                }
-            }
-        }
-        if currentStatsTier != "off" || !firstFrameSeen {
+        if currentStatsTier != "off" || !firstFrameSeen || eguiView?.sidebarOpen == true {
             eguiView?.requestRedraw()
         }
     }
 
-    // MARK: - EasyTier TOML Document Picker
+    // MARK: - Document pickers
+
+    private func presentExport(_ path: String?) {
+        guard let hostVC, hostVC.presentedViewController == nil, let path else {
+            finishExport(2)
+            return
+        }
+        let picker = UIDocumentPickerViewController(forExporting: [URL(fileURLWithPath: path)], asCopy: true)
+        exportPicker = picker
+        picker.delegate = self
+        hostVC.present(picker, animated: true)
+    }
+
+    private func finishExport(_ result: Int32) {
+        exportPicker = nil
+        pf_custom_ios_recap_exported(result)
+        eguiView?.requestRedraw()
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        if controller === exportPicker { finishExport(0) }
+    }
 
     private func presentTomlPicker() {
         guard let hostVC else { return }
@@ -472,6 +467,10 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        if controller === exportPicker {
+            finishExport(urls.isEmpty ? 0 : 1)
+            return
+        }
         guard let url = urls.first else { return }
         let accessed = url.startAccessingSecurityScopedResource()
         defer {

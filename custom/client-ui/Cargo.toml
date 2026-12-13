@@ -11,6 +11,7 @@ authors.workspace = true
 name = "pf_custom_client_ui"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 pf-custom-playback = { path = "../playback" }
 pf-l10n = { path = "../../l10n", features = ["client"] }
 pf-custom-client-core = { path = "../client-core" }

@@ -83,17 +83,10 @@ void pf_custom_ios_set_stream_stage(uint8_t stage_code);
 void pf_custom_ios_set_host_supports_stream_policy(bool supported);
 void pf_custom_ios_on_stream_ended(const char *error_msg);
 
-// Push 1 Hz live streaming telemetry into the egui Stats HUD.
-void pf_custom_ios_update_telemetry(const char *host_name,
-                                    const char *route_label,
-                                    uint32_t rtt_ms,
-                                    float bitrate_mbps,
-                                    uint32_t fps,
-                                    uint8_t drs_scale_pct,
-                                    float loss_pct,
-                                    uint8_t fec_pct,
-                                    float decode_ms,
-                                    const char *codec);
+// A decoded picture supplies the measured scale for each HUD window.
+void pf_custom_ios_decoded_width(uint32_t width);
+// Export result is zero on cancellation, one on success and two on error.
+void pf_custom_ios_recap_exported(int32_t result);
 
 // Toggle the in-stream slide-over sidebar; returns its new open state.
 bool pf_custom_ios_toggle_sidebar(void);

@@ -15,7 +15,7 @@ use pf_custom_client_core::{
 use pf_custom_client_ui::{
     apply_mobile_metrics, apply_ptfenhanced_theme, fonts, render_ui, AppUiState, AppUpdatePhase,
     PairingCompletion, PairingMethod, PairingModalState,
-    PlatformKind, SafeInsets, StreamConnectStage, StreamHudTelemetry, UiAction,
+    PlatformKind, SafeInsets, StreamConnectStage, UiAction,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -63,6 +63,7 @@ pub enum AndroidUiBridgeAction {
         wire_mtu_cap: u16,
     },
     PickTomlFile,
+    ExportRecap { source: PathBuf },
     CheckAppUpdate,
     InstallAppUpdate,
     OpenUrl {
@@ -160,6 +161,7 @@ impl AndroidCustomRuntime {
         fonts::install_fonts(&egui_ctx, None);
         let (bg_tx, bg_rx) = mpsc::channel();
         let mut ui_state = AppUiState::new(PlatformKind::Android);
+        ui_state.load_recaps(&store);
         ui_state.system_locale = system_locale
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -375,10 +377,6 @@ impl AndroidCustomRuntime {
             self.ui_state.banner_error = Some(self.ui_state.stream_failure(error_msg.trim()));
         }
         self.set_in_stream(false, "", "");
-    }
-
-    pub fn update_telemetry(&mut self, t: StreamHudTelemetry) {
-        self.ui_state.overlay.telemetry = t;
     }
 
     pub fn toggle_sidebar(&mut self) -> bool {
@@ -649,6 +647,12 @@ impl AndroidCustomRuntime {
                             ));
                         })
                         .ok();
+                }
+                UiAction::RecordSessions(enabled) => {
+                    self.ui_state.record_sessions(&mut self.store, enabled);
+                }
+                UiAction::ExportRecap(source) => {
+                    bridge_actions.push(AndroidUiBridgeAction::ExportRecap { source });
                 }
                 UiAction::SaveSettings(s) => {
                     self.easytier
@@ -1327,35 +1331,46 @@ mod jni_exports {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeRecapExported(
+        _env: EnvUnowned,
+        _this: JObject,
+        result: jint,
+    ) {
+        with_runtime(|rt| rt.ui_state.finish_recap_export((result != 0).then_some(result == 1)));
+    }
+
+    #[unsafe(no_mangle)]
     #[allow(clippy::too_many_arguments)]
     pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeUpdateTelemetry<
         'local,
     >(
         mut env: EnvUnowned<'local>,
         _this: JObject<'local>,
-        rtt_ms: jint,
+        rtt_ms: jfloat,
         bitrate_mbps: jfloat,
         fps: jint,
         decode_ms: jfloat,
         loss_pct: jfloat,
         fec_pct: jint,
         drs_scale_pct: jint,
+        target_kbps: jint,
+        rate_cut: jint,
         codec: JString<'local>,
     ) {
         let _ = env.with_env(|env| -> jni::errors::Result<()> {
             let codec_str = codec.try_to_string(env).unwrap_or_default();
             with_runtime(|rt| {
-                let t = &mut rt.ui_state.overlay.telemetry;
-                t.rtt_ms = rtt_ms.max(0) as u32;
-                t.bitrate_mbps = bitrate_mbps.max(0.0);
-                t.fps = fps.max(0) as u32;
-                t.decode_ms = decode_ms.max(0.0);
-                t.loss_pct = loss_pct.max(0.0);
-                t.fec_pct = fec_pct.clamp(0, 100) as u8;
-                t.drs_scale_pct = drs_scale_pct.clamp(50, 100) as u8;
-                if !codec_str.is_empty() {
-                    t.codec = codec_str;
-                }
+                let reading = pf_custom_client_core::recap::Reading {
+                    mbps: bitrate_mbps.max(0.0),
+                    rtt_ms: rtt_ms.max(0.0),
+                    fps: fps.max(0) as u32,
+                    loss_pct: loss_pct.clamp(0.0, 100.0),
+                    decode_ms: decode_ms.max(0.0),
+                    scale_pct: drs_scale_pct.clamp(0, 100) as u8,
+                    target_kbps: target_kbps.max(0) as u32,
+                    cut: punktfunk_core::hud::RateCut::from_code(rate_cut as u8),
+                };
+                rt.ui_state.observe_window(reading, fec_pct.clamp(0, 100) as u8, &codec_str);
             });
             Ok(())
         });
@@ -1474,10 +1489,11 @@ mod tests {
             serde_json::json!([{"type": "hide_soft_keyboard"}, {"type": "send_chord", "vks": [162, 160, 36]}])
         );
         rt.set_stream_stage(4);
-        rt.update_telemetry(StreamHudTelemetry {
-            fps: 60,
-            ..Default::default()
-        });
+        rt.ui_state.observe_window(
+            pf_custom_client_core::recap::Reading { fps: 60, ..Default::default() },
+            0,
+            "HEVC",
+        );
         assert_eq!(
             rt.ui_state.overlay.connecting_stage,
             Some(StreamConnectStage::WaitingFirstFrame)

@@ -41,14 +41,17 @@ object CustomUiBridge {
     external fun nativeSetInStream(inStream: Boolean, hostName: String, routeLabel: String)
     external fun nativeStreamEnded(errorMsg: String)
     external fun nativeSetHostCapabilities(supportsStreamPolicy: Boolean)
+    external fun nativeRecapExported(result: Int)
     external fun nativeUpdateTelemetry(
-        rttMs: Int,
+        rttMs: Float,
         bitrateMbps: Float,
         fps: Int,
         decodeMs: Float,
         lossPct: Float,
         fecPct: Int,
         drsScalePct: Int,
+        targetKbps: Int,
+        rateCut: Int,
         codec: String
     )
     external fun nativeRenderGlFrame(

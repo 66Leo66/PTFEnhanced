@@ -12,6 +12,7 @@ mod network;
 pub mod overlay;
 pub mod pfg1;
 mod playback;
+mod recap;
 mod sidebar;
 pub mod state;
 pub mod theme;
@@ -53,6 +54,9 @@ pub fn render_ui(
         modals::render_modals(ctx, state, data, &mut actions);
     }
     state.overlay.playback.finish_frame();
+    if !ctx.will_discard() {
+        state.recaps.poll_export(ctx, &mut actions);
+    }
     actions
 }
 

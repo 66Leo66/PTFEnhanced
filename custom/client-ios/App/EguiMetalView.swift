@@ -25,6 +25,7 @@ final class EguiMetalView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     private var needsDraw = true
     private var lastWantsKeyboard = false
     private var lastInStream = false
+    private(set) var sidebarOpen = false
     private var primaryTouchId: ObjectIdentifier?
 
     override class var layerClass: AnyClass { CAMetalLayer.self }
@@ -400,6 +401,7 @@ final class EguiMetalView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         else { return }
 
         lastInStream = (flags & UInt32(PF_CUSTOM_IOS_FLAG_IN_STREAM)) != 0
+        sidebarOpen = (flags & UInt32(PF_CUSTOM_IOS_FLAG_SIDEBAR_OPEN)) != 0
         let wantsKeyboard = (flags & UInt32(PF_CUSTOM_IOS_FLAG_WANTS_KEYBOARD)) != 0
 
         // 1. Apply texture uploads.

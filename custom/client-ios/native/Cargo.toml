@@ -16,7 +16,7 @@ default = []
 easytier-embed = ["pf-custom-client-core/easytier-embed"]
 
 [dependencies]
-punktfunk-ffi = { path = "../../../crates/client/punktfunk-ffi", features = ["quic"] }
+punktfunk-ffi = { path = "../../../crates/client/punktfunk-ffi", features = ["enhanced-hud"] }
 pf-custom-client-core = { path = "../../client-core" }
 pf-custom-client-ui = { path = "../../client-ui" }
 punktfunk-core = { path = "../../../crates/core/punktfunk-core", features = ["quic", "serde", "enhanced-playback"] }

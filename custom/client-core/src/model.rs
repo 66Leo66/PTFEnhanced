@@ -481,6 +481,8 @@ pub struct AppSettings {
     pub device_name: String,
     #[serde(default)]
     pub language: UiLanguage,
+    #[serde(default)]
+    pub record_sessions: bool,
 }
 
 fn default_direct_timeout_ms() -> u64 {
@@ -532,6 +534,7 @@ impl Default for AppSettings {
             sidebar_hotkey: default_sidebar_hotkey(),
             device_name: default_device_name(),
             language: UiLanguage::Auto,
+            record_sessions: false,
         }
     }
 }

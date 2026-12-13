@@ -177,12 +177,14 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 }
             }
 
-            // Always sample telemetry so both the sidebar header and optional HUD stay live.
+            // A stopped decoder retains its last sample. Only record freshly drained windows.
             val panelHz = activePanelModeRefreshHz()
             val queryTier = statsHudTier.coerceAtLeast(1)
-            NativeBridge.nativeVideoStatsLines(h, queryTier, false, panelHz, panelHz, "")
-            val sample = NativeBridge.nativeVideoStatsSample(h)
-            if (sample != null && sample.size > NativeBridge.STAT_RTT_MS) {
+            val sample = NativeBridge.nativeVideoStatsLines(h, queryTier, false, panelHz, panelHz, "")
+                ?.let { NativeBridge.nativeVideoStatsSample(h) }
+            if (sample != null && sample.size > NativeBridge.STAT_RTT_MS &&
+                sample[NativeBridge.STAT_WINDOW_MS] > 0f
+            ) {
                 val rawFps = when {
                     sample[NativeBridge.STAT_PRESENTED_FPS] >= 0f -> sample[NativeBridge.STAT_PRESENTED_FPS]
                     sample[NativeBridge.STAT_DECODED_FPS] >= 0f -> sample[NativeBridge.STAT_DECODED_FPS]
@@ -206,13 +208,11 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 } else {
                     0
                 }
-                val rtt = sample[NativeBridge.STAT_RTT_MS].coerceAtLeast(0f).roundToInt()
-                val drsScalePct = if (hostSupportsStreamPolicy &&
-                    hasDecodedSize && streamModeWidth > 0
-                ) {
-                    ((decoded!![0] * 100L) / streamModeWidth.toLong()).toInt().coerceIn(50, 100)
+                val rtt = sample[NativeBridge.STAT_RTT_MS].coerceAtLeast(0f)
+                val drsScalePct = if (hasDecodedSize && streamModeWidth > 0) {
+                    ((decoded!![0] * 100L + streamModeWidth / 2) / streamModeWidth).toInt().coerceIn(50, 100)
                 } else {
-                    100
+                    0
                 }
                 val codec = NativeBridge.nativeVideoCodecLabel(h)
                 CustomUiBridge.nativeUpdateTelemetry(
@@ -223,6 +223,8 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                     lossPct,
                     fecPct,
                     drsScalePct,
+                    (sample[NativeBridge.STAT_TARGET_MBPS] * 1000).roundToInt(),
+                    sample.getOrNull(NativeBridge.STAT_RATE_CUT)?.toInt() ?: 0,
                     codec
                 )
                 overlayView.requestRedraw()
@@ -236,6 +238,31 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             }
             mainHandler.postDelayed(this, if (awaitingFirstFrame) 150L else 1000L)
         }
+    }
+
+    private var exportSource: File? = null
+    private val exportPicker = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/csv")
+    ) { uri ->
+        val source = exportSource
+        if (uri == null || source == null) {
+            finishExport(if (uri == null) 0 else 2)
+        } else {
+            Thread({
+                val result = runCatching {
+                    source.inputStream().use { input ->
+                        checkNotNull(contentResolver.openOutputStream(uri, "wt")).use { input.copyTo(it) }
+                    }
+                }
+                mainHandler.post { if (!isDestroyed) finishExport(if (result.isSuccess) 1 else 2) }
+            }, "recap-export").start()
+        }
+    }
+
+    private fun finishExport(result: Int) {
+        exportSource = null
+        CustomUiBridge.nativeRecapExported(result)
+        overlayView.requestRedraw()
     }
 
     private val tomlPicker = registerForActivityResult(
@@ -1281,6 +1308,11 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             when (obj.optString("type")) {
                 "launch_stream" -> launchNativeStream(obj)
                 "pick_toml_file" -> tomlPicker.launch(arrayOf("*/*"))
+                "export_recap" -> {
+                    val source = File(obj.optString("source"))
+                    exportSource = source
+                    runCatching { exportPicker.launch("PTFEnhanced.csv") }.onFailure { finishExport(2) }
+                }
                 "check_app_update" -> appUpdater.checkForUpdate()
                 "install_app_update" -> startAppUpdateDownloadAndInstall()
                 "open_url" -> {

@@ -25,6 +25,29 @@ Input holds shortcuts, touch and mouse modes. Video holds display selection and 
 Stats shows the active route, connection details and performance overlay controls.
 Each tab scrolls separately. Hide and Disconnect stay visible.
 
+## Network recap
+
+Turn on **Record sessions** in Hosts → Network recap or in the Stats tab.
+Recording starts with the next stream or from that point in a live stream.
+Turning it off saves the partial session. Disconnecting or switching displays ends a recording.
+The statistics overlay can stay hidden.
+
+Open Hosts → Network recap to choose a recording by its UTC start time.
+Select a chart position or event to inspect the rate, round-trip time, frame loss,
+frame rate, decode time, scale and target bitrate. Use Export CSV to save a copy.
+Delete removes the selected local recording after confirmation.
+
+- A latency spike rises at least 30 ms and 50% above the moving baseline.
+- A loss spike starts at 2% frame loss and clears below 1%.
+- A scale drop is at least three percentage points. Automatic bitrate cuts carry the
+  controller's reason when the target falls.
+
+The client keeps the five latest recordings locally. Each sample uses 24 bytes,
+about 85 KiB per hour at one sample per second. After 86,400 samples, older windows
+merge in pairs and retain event types and peak latency and loss. Reports contain
+times and measurements only. The CSV leaves unavailable target, latency and scale
+fields blank. Exported copies stay where you saved them.
+
 ## Stream audio
 
 In Quick, switch Stream audio off or adjust the slider from 0 to 100%.
