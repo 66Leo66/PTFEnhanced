@@ -231,7 +231,7 @@ pub(crate) fn render(
         .exact_height(panel_h)
         .frame(Frame::new().fill(theme::SIDEBAR_BG))
         .show(ctx, |ui| {
-            crate::sidebar::cancel_touch(ui);
+            crate::widgets::cancel_touch(ui);
             let origin = Pos2::new(left, ui.max_rect().top() + 5.0);
             let bounds = Rect::from_min_size(
                 origin,

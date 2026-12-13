@@ -340,6 +340,7 @@ impl AppUiState {
         self.in_stream = true;
         self.overlay.sidebar_open = false;
         self.overlay.begin_stream(launch.prefs.clone());
+        self.recaps.begin();
         self.overlay.telemetry.host_name = launch.host_name.clone();
         self.overlay.telemetry.route_label = launch.route_label.clone();
         self.overlay
@@ -355,9 +356,9 @@ impl AppUiState {
         self.connection.switch = true;
     }
 
-    /// Release the old forward only when the shell reports the end. The
-    /// next session keeps this route and live controls, including Peek.
+    /// Close the recording and release the old forward before a display switch reconnects.
     pub fn route_ended(&mut self, store: &ClientStore, orch: &Arc<FailoverOrchestrator>) {
+        self.recaps.finish();
         if let Some(attempt) = self.finish_route() {
             self.probe(store, orch, attempt);
         }
@@ -489,6 +490,33 @@ pub(crate) mod tests {
                 "only"
             );
         }
+    }
+
+    #[test]
+    fn a_saved_recording_choice_applies_to_future_streams_until_window_close() {
+        use pf_custom_client_core::recap::{Archive, Reading};
+        let dir = std::env::temp_dir().join(pf_custom_client_core::model::new_id("recap-launch"));
+        let mut store = ClientStore::open(dir.clone()).unwrap();
+        store.data_mut().settings.record_sessions = true;
+        let archive = Archive::new(&dir);
+
+        for presented in [false, true] {
+            let mut app = waiting(&StreamPrefs::default());
+            app.load_recaps(&store);
+            app.launch_choice(monitor("DP-1")).unwrap();
+            if presented {
+                app.overlay.set_connecting_stage(None);
+            }
+            app.observe_window(Reading { mbps: 22.0, ..Default::default() }, "HEVC");
+            drop(app);
+            let ids = archive.list().unwrap();
+            assert_eq!(ids.len(), usize::from(presented));
+            if presented {
+                let report = archive.load(ids[0]).unwrap();
+                assert_eq!(report.samples()[0].kbps, 22_000);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

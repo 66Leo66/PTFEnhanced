@@ -36,7 +36,7 @@ pub struct StreamHudTelemetry {
     pub fps: u32,
     pub drs_scale_pct: u8,
     pub loss_pct: f32,
-    pub fec_pct: u8,
+    pub fec_repaired: u32,
     pub decode_ms: f32,
     pub codec: String,
 }
@@ -346,6 +346,7 @@ fn render_connecting_stage_card(
         .order(Order::Foreground)
         .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, top_bar_h * 0.5))
         .show(ctx, |ui| {
+            crate::widgets::cancel_touch(ui);
             let max_w = (ctx.screen_rect().width() - 48.0).clamp(240.0, 380.0);
             Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(0x13, 0x16, 0x1C, 0xEC))
@@ -503,7 +504,7 @@ fn render_stats_hud(ctx: &egui::Context, state: &AppUiState, top_bar_h: f32) {
                                     tr(lang, "Loss", "丢包"),
                                     &format!("{:.2}%", t.loss_pct),
                                 );
-                                hud_metric_cell(ui, "FEC", &format!("{}%", t.fec_pct));
+                                hud_metric_cell(ui, "FEC", &t.fec_repaired.to_string());
                             });
                         }
                     }

@@ -106,6 +106,8 @@ pub(crate) struct ClientShared {
     pub(crate) audio_anchor: Mutex<super::pump::anchor::AudioAnchor>,
     /// The audio format of the newest packet handed to the embedder; `None` = the Welcome's.
     pub(crate) audio_out: Mutex<Option<crate::audio::plane::PlaneFormat>>,
+    /// Requested fixed rate, or zero for Automatic. The host may grant a different target.
+    pub(crate) fixed_kbps: AtomicU32,
     /// Live encoder target (kbps): the Welcome seed, then every `BitrateChanged` ack.
     pub(crate) live_bitrate_kbps: AtomicU32,
     /// [`crate::hud::RateCut`] code the pump publishes each window; `0` = no standing cut.
@@ -195,6 +197,7 @@ impl ClientShared {
             mode_refusals: AtomicU32::new(0),
             audio_anchor: Mutex::default(),
             audio_out: Mutex::default(),
+            fixed_kbps: AtomicU32::new(0),
             live_bitrate_kbps: AtomicU32::new(0),
             rate_cut: AtomicU8::new(0),
             quality_floor_kbps: AtomicU32::new(0),

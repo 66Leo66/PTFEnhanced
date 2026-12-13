@@ -17,6 +17,7 @@ crate-type = ["lib", "cdylib", "staticlib"]
 
 [features]
 default = []
+enhanced-hud = ["quic"]
 # The connection API, pairing, the management API over both ports and the demo host: everything
 # behind core's control plane. The stats overlay it formats takes its words from core's `l10n`,
 # the PyroWave warning from pf-l10n.

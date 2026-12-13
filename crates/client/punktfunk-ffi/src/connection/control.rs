@@ -569,8 +569,12 @@ pub unsafe extern "C" fn punktfunk_connection_hud_os_floor(
     })
 }
 
-/// Close the stats overlay's window, about once a second. [`punktfunk_connection_hud_text`]
-/// formats what this kept as often as the tier changes.
+/// A linked Rust overlay can observe rate changes without extending the C sample buffer.
+#[cfg(feature = "enhanced-hud")]
+pub static HUD_WINDOW: std::sync::OnceLock<fn(&punktfunk_core::hud::StatsSnapshot)> =
+    std::sync::OnceLock::new();
+
+/// Close one overlay window for all consumers, about once a second.
 ///
 /// # Safety
 /// `c` is a valid connection handle.
@@ -580,7 +584,12 @@ pub unsafe extern "C" fn punktfunk_connection_hud_drain(
     c: *const PunktfunkConnection,
 ) -> PunktfunkStatus {
     with_conn!(c => {
-        *lock_recover(&c.hud_snap) = c.inner.hud_snapshot();
+        let snapshot = c.inner.hud_snapshot();
+        #[cfg(feature = "enhanced-hud")]
+        if let Some(receive) = HUD_WINDOW.get() {
+            receive(&snapshot);
+        }
+        *lock_recover(&c.hud_snap) = snapshot;
         PunktfunkStatus::Ok
     })
 }
@@ -641,9 +650,9 @@ pub unsafe extern "C" fn punktfunk_connection_report_decode_us(
     })
 }
 
-/// Whether [`punktfunk_connection_report_decode_us`] is worth calling: writes true
-/// only when Automatic bitrate is armed (non-PyroWave). Skip the per-frame
-/// measurement otherwise. Constant for the session. Writes false on a NULL connection.
+/// Whether to call [`punktfunk_connection_report_decode_us`] for this session.
+/// Decoders need timing when Automatic is active or can be selected mid-stream.
+/// Writes false on a NULL connection.
 ///
 /// # Safety
 /// `c` is a valid connection handle; `out` is writable (NULL is skipped).

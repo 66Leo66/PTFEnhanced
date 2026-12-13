@@ -131,8 +131,11 @@ object NativeBridge {
     const val STAT_DECODED_FPS = 2
     const val STAT_PRESENTED_FPS = 3
     const val STAT_MBPS = 4
+    const val STAT_TARGET_MBPS = 5
     const val STAT_DECODE_MS = 11
     const val STAT_LOST = 13
     const val STAT_FEC = 15
     const val STAT_RTT_MS = 16
+    const val STAT_WIDTH = 21
+    const val STAT_RATE_CUT = 25
 }

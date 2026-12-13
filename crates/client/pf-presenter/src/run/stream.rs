@@ -1096,7 +1096,7 @@ impl Shell {
         use crate::overlay::CustomStreamCommand as C;
         match cmd {
             C::SetStreamPolicy(policy) => {
-                if let Some(st) = stream.as_ref() {
+                if let Some(st) = stream.as_mut() {
                     if let Some(c) = st.connector.as_ref() {
                         let cur = c.mode();
                         let desired_hz = if policy.max_fps > 0 {
@@ -1104,9 +1104,7 @@ impl Shell {
                         } else {
                             self.native.refresh_hz.max(60)
                         };
-                        // Only request a display mode switch if raising above the display's
-                        // current refresh rate; same-or-lower FPS changes apply in the encoder
-                        // via StreamPolicy without flashing the display.
+                        // The encoder handles any cap within the current display refresh.
                         if cur.width > 0
                             && cur.height > 0
                             && desired_hz > cur.refresh_hz
@@ -1119,7 +1117,11 @@ impl Shell {
                             };
                             let _ = c.request_mode(next);
                         }
-                        let _ = c.set_stream_policy(policy);
+                        if c.set_stream_policy(policy).is_ok() {
+                            // A redial sends the rate in Hello, then replays the full policy.
+                            st.params.bitrate_kbps = policy.fixed_kbps().unwrap_or(0);
+                            st.params.initial_stream_policy = Some(policy);
+                        }
                     }
                 }
             }

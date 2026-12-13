@@ -318,9 +318,6 @@ pub struct NativeClient {
     audio_buffer_ms: Arc<AtomicU32>,
     /// The stats overlay window. Receipt and 0xCF timings land in it as they are pulled.
     hud: Arc<crate::hud::Stats>,
-    /// ABR armed (Automatic). Skip per-frame decode measurement when false
-    /// ([`wants_decode_latency`](Self::wants_decode_latency)).
-    wants_decode: bool,
     /// Hello asked for 4:4:4, so the overlay can name a refusal.
     asked_444: bool,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -795,14 +792,13 @@ impl ConnectParams {
 }
 
 impl NativeClient {
-    /// Dial a `punktfunk/2` host and block until the handshake lands, `timeout` passes or
-    /// `cancel` is set. A host that turns the dial away is [`PunktfunkError::Rejected`]; an
-    /// unlock outside the wire's bounds or without a `pin` is `InvalidArg` before any dial.
+    /// Block until the `punktfunk/2` handshake completes, times out or is cancelled.
+    /// An invalid or unpinned unlock returns `InvalidArg` before the dial. A host refusal
+    /// returns [`PunktfunkError::Rejected`].
     ///
-    /// The host may answer below the ask: open the audio device from
-    /// [`audio_codec`](Self::audio_codec) / [`audio_sample_rate_hz`](Self::audio_sample_rate_hz) /
-    /// [`audio_bits`](Self::audio_bits) and build the decoder from [`codec`](Self::codec), never
-    /// from `params`.
+    /// The host may grant less than requested. Open audio with [`Self::audio_codec`],
+    /// [`Self::audio_sample_rate_hz`] and [`Self::audio_bits`]. Use [`Self::codec`]
+    /// for the decoder and [`Self::wants_decode_latency`] for its timing samples.
     pub fn connect(mut params: ConnectParams) -> Result<NativeClient> {
         if params.unlock.as_ref().is_some_and(|u| !u.is_valid()) {
             return Err(PunktfunkError::InvalidArg("bad ProfileUnlock"));
@@ -826,9 +822,7 @@ impl NativeClient {
 
         let cancel = params.cancel.take();
         let on_pending = params.on_pending.take();
-        let (timeout, bitrate_kbps, requested_gamepad) =
-            (params.timeout, params.bitrate_kbps, params.gamepad);
-        let (preferred_codec, offered_codecs) = (params.preferred_codec, params.video_codecs);
+        let (timeout, requested_gamepad) = (params.timeout, params.gamepad);
         let asked_444 = params.video_caps & crate::quic::VIDEO_CAP_444 != 0;
         // RED is core-decided; HIRES is not. See `advertised_client_caps`.
         params.client_caps =
@@ -942,15 +936,6 @@ impl NativeClient {
             audio_av_offset_ms: Arc::new(AtomicI64::new(0)),
             audio_buffer_ms: Arc::new(AtomicU32::new(0)),
             hud,
-            // Match the pump: Automatic AND host echoed a rate. Dropping the last term
-            // over-advertises against an old host that reports no rate.
-            wants_decode: crate::quic::session_bitrate_kbps(
-                bitrate_kbps,
-                preferred_codec,
-                offered_codecs,
-                welcome.codec,
-            ) == 0
-                && welcome.bitrate_kbps > 0,
             asked_444,
             host_fingerprint: negotiated.host_fingerprint,
             pq_pin: negotiated.pq_pin,
@@ -1479,10 +1464,8 @@ impl NativeClient {
         self.hud.set_enabled(on, &self.hud_counters());
     }
 
-    /// Close the overlay window with everything the connector knows filled in: mode, codec,
-    /// colour, chroma asked and granted, the monitor a mirror streams, the screen role and why,
-    /// audio format, counters and, with `l10n`, the link line and the weak-network warning. The
-    /// caller adds the decoder, display HDR and its own extras.
+    /// Close the overlay window with the live stream policy, negotiated formats and counters.
+    /// The caller adds the decoder, display HDR and its own extras.
     pub fn hud_snapshot(&self) -> crate::hud::StatsSnapshot {
         // Whole AUs the all-intra drain dropped before the decoder: it fell behind.
         let behind = self.shared.frames.take_skipped();
@@ -1507,7 +1490,7 @@ impl NativeClient {
         }
         s.role = self.role.and_then(|r| r.role);
         s.role_reason = self.role.map(|r| r.reason);
-        s.auto_rate = self.wants_decode;
+        s.auto_rate = self.automatic_rate();
         let a = self.audio_format();
         s.audio_lossless = a.is_pcm();
         s.audio_rate_hz = a.rate_hz;
@@ -1587,10 +1570,14 @@ impl NativeClient {
         *self.shared.au_memory.lock().unwrap() = Some(memory);
     }
 
-    /// Whether [`report_decode_us`](Self::report_decode_us) is used (Automatic). Constant for
-    /// the session.
+    fn automatic_rate(&self) -> bool {
+        self.resolved_bitrate_kbps > 0 && self.shared.fixed_kbps.load(Ordering::Relaxed) == 0
+    }
+
+    /// Decoders cache this at startup. A session that can switch to Automatic needs
+    /// decode timing even when it starts with a fixed rate.
     pub fn wants_decode_latency(&self) -> bool {
-        self.wants_decode
+        self.automatic_rate() || (self.resolved_bitrate_kbps > 0 && self.supports_stream_policy())
     }
 
     /// The ABR windows that closed since the last call, oldest first.

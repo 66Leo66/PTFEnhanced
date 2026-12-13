@@ -65,6 +65,7 @@ pub fn render_launcher(
         .frame(Frame::new().fill(theme::SURFACE).inner_margin(central_margin))
         .show(ctx, |ui| {
             ScrollArea::vertical()
+                .id_salt(("launcher", state.recaps.show))
                 .auto_shrink([false, false])
                 .drag_to_scroll(true)
                 .show(ui, |ui| {
@@ -98,6 +99,10 @@ pub fn render_launcher(
 
                                 match state.active_tab {
                                     ActiveTab::Hosts => {
+                                        if state.recaps.show {
+                                            state.recaps.launcher(ui, lang, actions);
+                                            return;
+                                        }
                                         if let Some(host_id) = state.selected_host_id.clone() {
                                             if let Some(host) =
                                                 data.hosts.iter().find(|h| h.id == host_id)
@@ -192,6 +197,7 @@ fn render_top_bar(
                         };
                         if icon_text_button(ui, icon, label, tone).clicked() {
                             state.active_tab = tab;
+                            state.recaps.close();
                             if tab == ActiveTab::Hosts {
                                 state.selected_host_id = None;
                             }
@@ -289,6 +295,7 @@ fn render_bottom_nav(ctx: &egui::Context, state: &mut AppUiState) {
                     if bottom_nav_button(ui, icon, label, state.active_tab == tab, item_w).clicked()
                     {
                         state.active_tab = tab;
+                        state.recaps.close();
                         if tab == ActiveTab::Hosts {
                             state.selected_host_id = None;
                         }
@@ -307,11 +314,14 @@ fn render_hosts_home(
 ) {
     let lang = state.active_lang;
     ui.vertical(|ui| {
-        ui.label(
-            RichText::new(tr(lang, "Configured Hosts", "已配置主机"))
-                .size(20.0)
-                .strong(),
-        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(tr(lang, "Configured Hosts", "已配置主机"))
+                    .size(20.0)
+                    .strong(),
+            );
+            state.recaps.entry(ui, lang);
+        });
         ui.add(
             egui::Label::new(
                 RichText::new(tr(

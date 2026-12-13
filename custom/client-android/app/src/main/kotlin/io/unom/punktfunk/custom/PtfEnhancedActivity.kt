@@ -168,62 +168,24 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 }
             }
             val decoded = NativeBridge.nativeVideoDecodedSize(h)
-            val hasDecodedSize = decoded != null && decoded.size >= 2 && decoded[0] > 0 && decoded[1] > 0
-            if (hasDecodedSize) {
-                if (decoded!![0] != streamVideoWidth || decoded[1] != streamVideoHeight) {
-                    streamVideoWidth = decoded[0]
-                    streamVideoHeight = decoded[1]
-                    updateVideoSurfaceLayout()
-                }
+                ?.takeIf { it.size >= 2 && it[0] > 0 && it[1] > 0 }
+            if (decoded != null && (decoded[0] != streamVideoWidth || decoded[1] != streamVideoHeight)) {
+                streamVideoWidth = decoded[0]
+                streamVideoHeight = decoded[1]
+                updateVideoSurfaceLayout()
             }
 
-            // Always sample telemetry so both the sidebar header and optional HUD stay live.
+            // A stopped decoder retains its last sample. Only record freshly drained windows.
             val panelHz = activePanelModeRefreshHz()
             val queryTier = statsHudTier.coerceAtLeast(1)
-            NativeBridge.nativeVideoStatsLines(h, queryTier, false, panelHz, panelHz, "")
-            val sample = NativeBridge.nativeVideoStatsSample(h)
-            if (sample != null && sample.size > NativeBridge.STAT_RTT_MS) {
-                val rawFps = when {
-                    sample[NativeBridge.STAT_PRESENTED_FPS] >= 0f -> sample[NativeBridge.STAT_PRESENTED_FPS]
-                    sample[NativeBridge.STAT_DECODED_FPS] >= 0f -> sample[NativeBridge.STAT_DECODED_FPS]
-                    else -> sample[NativeBridge.STAT_RECEIVED_FPS]
-                }
-                val fps = rawFps.coerceAtLeast(0f).roundToInt()
-                val mbps = sample[NativeBridge.STAT_MBPS].coerceAtLeast(0f)
-                val decodeMs = sample[NativeBridge.STAT_DECODE_MS].coerceAtLeast(0f)
-                val windowSecs = (sample[NativeBridge.STAT_WINDOW_MS].coerceAtLeast(1f)) / 1000f
-                val receivedFrames = sample[NativeBridge.STAT_RECEIVED_FPS].coerceAtLeast(0f) * windowSecs
-                val lostFrames = sample[NativeBridge.STAT_LOST].coerceAtLeast(0f)
-                val fecFrames = sample[NativeBridge.STAT_FEC].coerceAtLeast(0f)
-                val totalFrames = receivedFrames + lostFrames
-                val lossPct = if (totalFrames > 0f) {
-                    (lostFrames * 100f / totalFrames).coerceIn(0f, 100f)
-                } else {
-                    0f
-                }
-                val fecPct = if (totalFrames > 0f) {
-                    (fecFrames * 100f / totalFrames).roundToInt().coerceIn(0, 100)
-                } else {
-                    0
-                }
-                val rtt = sample[NativeBridge.STAT_RTT_MS].coerceAtLeast(0f).roundToInt()
-                val drsScalePct = if (hostSupportsStreamPolicy &&
-                    hasDecodedSize && streamModeWidth > 0
-                ) {
-                    ((decoded!![0] * 100L) / streamModeWidth.toLong()).toInt().coerceIn(50, 100)
-                } else {
-                    100
-                }
-                val codec = NativeBridge.nativeVideoCodecLabel(h)
+            val sample = NativeBridge.nativeVideoStatsLines(h, queryTier, false, panelHz, panelHz, "")
+                ?.let { NativeBridge.nativeVideoStatsSample(h) }
+            val decodedWidth = decoded?.get(0) ?: 0
+            sample?.toVideoWindow(decodedWidth, streamModeWidth)?.let { window ->
                 CustomUiBridge.nativeUpdateTelemetry(
-                    rtt,
-                    mbps,
-                    fps,
-                    decodeMs,
-                    lossPct,
-                    fecPct,
-                    drsScalePct,
-                    codec
+                    window.rttMs, window.mbps, window.fps, window.decodeMs, window.lossPct,
+                    window.fecRepaired, window.scalePct, window.targetKbps, window.rateCut,
+                    window.noOutput, NativeBridge.nativeVideoCodecLabel(h)
                 )
                 overlayView.requestRedraw()
             }
@@ -236,6 +198,31 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             }
             mainHandler.postDelayed(this, if (awaitingFirstFrame) 150L else 1000L)
         }
+    }
+
+    private var exportSource: File? = null
+    private val exportPicker = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/csv")
+    ) { uri ->
+        val source = exportSource
+        if (uri == null || source == null) {
+            finishExport(if (uri == null) 0 else 2)
+        } else {
+            Thread({
+                val result = runCatching {
+                    source.inputStream().use { input ->
+                        checkNotNull(contentResolver.openOutputStream(uri, "wt")).use { input.copyTo(it) }
+                    }
+                }
+                mainHandler.post { if (!isDestroyed) finishExport(if (result.isSuccess) 1 else 2) }
+            }, "recap-export").start()
+        }
+    }
+
+    private fun finishExport(result: Int) {
+        exportSource = null
+        CustomUiBridge.nativeRecapExported(result)
+        overlayView.requestRedraw()
     }
 
     private val tomlPicker = registerForActivityResult(
@@ -1281,6 +1268,11 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             when (obj.optString("type")) {
                 "launch_stream" -> launchNativeStream(obj)
                 "pick_toml_file" -> tomlPicker.launch(arrayOf("*/*"))
+                "export_recap" -> {
+                    val source = File(obj.optString("source"))
+                    exportSource = source
+                    runCatching { exportPicker.launch("PTFEnhanced.csv") }.onFailure { finishExport(2) }
+                }
                 "check_app_update" -> appUpdater.checkForUpdate()
                 "install_app_update" -> startAppUpdateDownloadAndInstall()
                 "open_url" -> {

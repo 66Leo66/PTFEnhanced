@@ -245,7 +245,8 @@ pub(super) async fn run_pump(mut args: WorkerArgs) {
     shared
         .clock_offset
         .store(negotiated.clock_offset_ns, Ordering::Relaxed);
-    // Welcome is the starting encoder target (0 if the host reports none).
+    // Publish the requested policy and the granted rate before the decoder starts.
+    shared.fixed_kbps.store(bitrate_kbps, Ordering::Relaxed);
     shared
         .live_bitrate_kbps
         .store(welcome.bitrate_kbps, Ordering::Relaxed);
@@ -407,7 +408,6 @@ pub(super) async fn run_pump(mut args: WorkerArgs) {
         events,
         events_tx,
         encode_lat,
-        bitrate_kbps,
         resolved_bitrate_kbps,
         negotiated_codec,
         bit_depth,

@@ -46,6 +46,7 @@ fn detect_os_locale() -> Option<String> {
 
 enum BgEvent {
     PairFinished(PairingCompletion),
+    RecapExported(Option<bool>),
     EasyTierDone(Option<String>),
     TomlPicked {
         stem: String,
@@ -97,6 +98,7 @@ impl PtfEnhancedOverlay {
         let orchestrator = Arc::new(FailoverOrchestrator::new(easytier.clone()));
         let (bg_tx, bg_rx) = mpsc::channel();
         let mut ui_state = AppUiState::new(PlatformKind::Desktop);
+        ui_state.load_recaps(&store);
         ui_state.system_locale = detect_os_locale();
         Self {
             sidebar_hotkey: KeyChord::load(&store.data().settings.sidebar_hotkey),
@@ -152,6 +154,7 @@ impl PtfEnhancedOverlay {
         while let Ok(ev) = self.bg_rx.try_recv() {
             self.needs_redraw = true;
             match ev {
+                BgEvent::RecapExported(result) => self.ui_state.finish_recap_export(result),
                 BgEvent::PairFinished(done) => {
                     self.ui_state.resume_pairing(done, &mut self.store, &self.orchestrator);
                 }
@@ -421,6 +424,26 @@ impl PtfEnhancedOverlay {
                             }
                         })
                         .ok();
+                }
+                UiAction::RecordSessions(enabled) => {
+                    self.ui_state.record_sessions(&mut self.store, enabled);
+                    self.needs_redraw = true;
+                }
+                UiAction::ExportRecap(source) => {
+                    let tx = self.bg_tx.clone();
+                    let worker = std::thread::Builder::new().name("recap-picker".into()).spawn(move || {
+                        let picker = rfd::FileDialog::new()
+                            .add_filter("CSV", &["csv"])
+                            .set_file_name("PTFEnhanced.csv");
+                        let result = picker.save_file().map(|dest| {
+                            dest != source && std::fs::copy(&source, dest).is_ok()
+                        });
+                        let _ = tx.send(BgEvent::RecapExported(result));
+                    });
+                    if worker.is_err() {
+                        self.ui_state.finish_recap_export(Some(false));
+                        self.needs_redraw = true;
+                    }
                 }
                 UiAction::SaveSettings(settings) => {
                     self.easytier
@@ -707,9 +730,12 @@ impl Overlay for PtfEnhancedOverlay {
             SessionPhase::Streaming => {
                 self.ui_state.in_stream = true;
                 self.ui_state.overlay.sidebar_open = false;
-                self.ui_state
-                    .overlay
-                    .set_connecting_stage(Some(StreamConnectStage::WaitingFirstFrame));
+                // The frame queue can reach the presenter before the connection event.
+                if self.ui_state.overlay.connecting_stage.is_some() {
+                    self.ui_state
+                        .overlay
+                        .set_connecting_stage(Some(StreamConnectStage::WaitingFirstFrame));
+                }
             }
             SessionPhase::Ended(outcome) => {
                 self.ui_state.in_stream = false;
@@ -725,6 +751,7 @@ impl Overlay for PtfEnhancedOverlay {
                 self.ui_state.banner_error = Some(message.to_owned());
             }
             SessionPhase::Reconnecting(reason) => {
+                self.ui_state.note_stream_interruption();
                 self.inputs = None;
                 self.held_hotkey = None;
                 let overlay = &mut self.ui_state.overlay;
@@ -760,30 +787,7 @@ impl Overlay for PtfEnhancedOverlay {
     }
 
     fn update_live_telemetry(&mut self, snap: &StatsSnapshot) {
-        let t = &mut self.ui_state.overlay.telemetry;
-        t.rtt_ms = snap.rtt_us.unwrap_or(0) / 1000;
-        t.bitrate_mbps = snap.mbps() as f32;
-        t.fps = snap
-            .presented_fps()
-            .unwrap_or_else(|| snap.received_fps())
-            .round() as u32;
-        t.loss_pct = snap.lost_pct() as f32;
-        let total = snap.received.saturating_add(snap.lost);
-        t.fec_pct = if total > 0 {
-            ((snap.fec as f32 * 100.0) / total as f32)
-                .round()
-                .clamp(0.0, 100.0) as u8
-        } else {
-            0
-        };
-        t.decode_ms = snap.decode.p50_us as f32 / 1000.0;
-        t.codec = snap.codec.clone();
-        if let Some((pw, _)) = snap.picture {
-            if snap.width > 0 {
-                let pct = ((u64::from(pw) * 100) / u64::from(snap.width)).clamp(50, 100) as u8;
-                t.drs_scale_pct = pct;
-            }
-        }
+        self.ui_state.observe_hud(snap, snap.picture.map(|(width, _)| width));
         self.needs_redraw = true;
     }
 

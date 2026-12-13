@@ -36,7 +36,18 @@ impl Menu {
             ..Default::default()
         };
         let output = self.ctx.run(raw, |ctx| {
-            overlay::render_stream_overlay(ctx, &mut self.state, &mut actions);
+            if self.state.in_stream {
+                overlay::render_stream_overlay(ctx, &mut self.state, &mut actions);
+            } else {
+                crate::launcher::render_launcher(
+                    ctx,
+                    &mut self.state,
+                    &Default::default(),
+                    &|_| unreachable!(),
+                    &|_| None,
+                    &mut actions,
+                );
+            }
         });
         self.labels.clear();
         for shape in output.shapes {
@@ -309,6 +320,36 @@ fn scrolling_a_narrow_keyboard_cannot_send_the_key_under_the_drag() {
         [UiAction::SidebarToggled(false)]
     ));
     assert!(!menu.state.overlay.keyboard.visible());
+}
+
+#[test]
+fn cancelled_launcher_touches_leave_recording_and_saved_reports_alone() {
+    use pf_custom_client_core::recap::{Archive, Recorder};
+    use pf_custom_client_core::{model::new_id, ClientStore};
+
+    for platform in [PlatformKind::Android, PlatformKind::Ios] {
+        let mut menu = Menu::new(platform, vec2(390.0, 820.0));
+        let dir = std::env::temp_dir().join(new_id("recap-touches"));
+        let store = ClientStore::open(dir.clone()).unwrap();
+        let archive = Archive::new(&dir);
+        let mut recorder = Recorder::start();
+        recorder.observe(Default::default());
+        archive.save(&recorder.finish().unwrap()).unwrap();
+        menu.state.load_recaps(&store);
+        menu.state.in_stream = false;
+        menu.click("Network recap");
+        menu.cancel("Off");
+        assert!(matches!(
+            menu.click("Off").as_slice(),
+            [UiAction::RecordSessions(true)]
+        ));
+        menu.click("Delete");
+        menu.cancel("Delete");
+        assert_eq!(archive.list().unwrap().len(), 1);
+        menu.click("Delete");
+        assert!(archive.list().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[test]

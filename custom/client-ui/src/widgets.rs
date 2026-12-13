@@ -5,6 +5,24 @@
 use crate::theme;
 use egui::{Color32, CornerRadius, Frame, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 
+// Mobile bridges release the pointer even on cancellation. Ignore that release for all controls.
+pub(crate) fn cancel_touch(ui: &mut Ui) {
+    if ui.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Touch {
+                    phase: egui::TouchPhase::Cancel,
+                    ..
+                }
+            )
+        })
+    }) {
+        ui.disable();
+        ui.ctx().request_repaint();
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ButtonTone {
     Secondary,

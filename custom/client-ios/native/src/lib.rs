@@ -23,7 +23,7 @@ use pf_custom_client_ui::pfg1::{
 use pf_custom_client_ui::{
     apply_mobile_metrics, apply_ptfenhanced_theme, fonts, render_ui, AppUiState,
     PairingCompletion, PairingMethod, PairingModalState,
-    PlatformKind, SafeInsets, StreamConnectStage, StreamHudTelemetry, UiAction,
+    PlatformKind, SafeInsets, StreamConnectStage, UiAction,
 };
 use serde::Serialize;
 use std::ffi::{c_char, CStr};
@@ -66,6 +66,7 @@ pub enum IosUiBridgeAction {
         wire_mtu_cap: u16,
     },
     PickTomlFile,
+    ExportRecap { source: PathBuf },
     ToggleSoftKeyboard,
     SidebarToggled {
         open: bool,
@@ -121,6 +122,7 @@ pub struct IosCustomRuntime {
     bg_tx: mpsc::Sender<BgEvent>,
     bg_rx: mpsc::Receiver<BgEvent>,
     last_screen_pt: (f32, f32),
+    decoded_width: Option<u32>,
 }
 
 impl IosCustomRuntime {
@@ -141,6 +143,7 @@ impl IosCustomRuntime {
         fonts::install_fonts(&egui_ctx, cjk_font_bytes);
 
         let mut ui_state = AppUiState::new(PlatformKind::Ios);
+        ui_state.load_recaps(&store);
         ui_state.system_locale = system_locale
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -161,6 +164,7 @@ impl IosCustomRuntime {
             bg_tx,
             bg_rx,
             last_screen_pt: (1024.0, 768.0),
+            decoded_width: None,
         })
     }
 
@@ -321,6 +325,7 @@ impl IosCustomRuntime {
     }
 
     pub fn set_in_stream(&mut self, in_stream: bool, host_name: &str, route_label: &str) {
+        self.decoded_width = None;
         self.ui_state.in_stream = in_stream;
         self.ui_state.overlay.sidebar_open = false;
         if !host_name.is_empty() {
@@ -342,8 +347,8 @@ impl IosCustomRuntime {
         self.set_in_stream(false, "", "");
     }
 
-    pub fn update_telemetry(&mut self, t: StreamHudTelemetry) {
-        self.ui_state.overlay.telemetry = t;
+    fn update_telemetry(&mut self, snap: &punktfunk_core::hud::StatsSnapshot) {
+        self.ui_state.observe_hud(snap, self.decoded_width);
     }
 
     pub fn toggle_sidebar(&mut self) -> bool {
@@ -613,6 +618,12 @@ impl IosCustomRuntime {
                         })
                         .ok();
                 }
+                UiAction::RecordSessions(enabled) => {
+                    self.ui_state.record_sessions(&mut self.store, enabled);
+                }
+                UiAction::ExportRecap(source) => {
+                    bridge_actions.push(IosUiBridgeAction::ExportRecap { source });
+                }
                 UiAction::SaveSettings(s) => {
                     self.easytier
                         .set_keepalive(Duration::from_secs(s.easytier_keepalive_secs));
@@ -854,6 +865,9 @@ unsafe fn opt_str<'a>(ptr: *const c_char) -> Option<&'a str> {
     unsafe { CStr::from_ptr(ptr) }.to_str().ok()
 }
 
+/// # Safety
+/// Each string is null or NUL-terminated for the call. A non-null font buffer
+/// must be readable for `cjk_font_len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pf_custom_ios_init(
     config_dir: *const c_char,
@@ -863,12 +877,9 @@ pub unsafe extern "C" fn pf_custom_ios_init(
     cjk_font_len: usize,
 ) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: C string arguments are NULL or NUL-terminated UTF-8.
-        let Some(dir) = (unsafe { opt_str(config_dir) }) else {
-            return false;
-        };
-        let dev = unsafe { opt_str(device_name) };
-        let loc = unsafe { opt_str(locale) };
+        // SAFETY: Swift keeps the three optional strings alive through initialization.
+        let (dir, dev, loc) = unsafe { (opt_str(config_dir), opt_str(device_name), opt_str(locale)) };
+        let Some(dir) = dir else { return false };
         let font = if !cjk_font_bytes.is_null() && cjk_font_len > 0 {
             // SAFETY: caller guarantees `cjk_font_bytes` is readable for `cjk_font_len` bytes.
             Some(unsafe { std::slice::from_raw_parts(cjk_font_bytes, cjk_font_len) }.to_vec())
@@ -877,6 +888,9 @@ pub unsafe extern "C" fn pf_custom_ios_init(
         };
         match IosCustomRuntime::open(PathBuf::from(dir), dev, loc, font) {
             Ok(rt) => {
+                let _ = punktfunk_ffi::HUD_WINDOW.set(|snap| {
+                    with_runtime(|rt| rt.update_telemetry(snap));
+                });
                 let lock = RUNTIME.get_or_init(|| Mutex::new(None));
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some(rt);
@@ -973,17 +987,21 @@ pub extern "C" fn pf_custom_ios_push_key(key_code: i32, pressed: bool) {
     });
 }
 
+/// # Safety
+/// Both strings are null or NUL-terminated for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pf_custom_ios_import_toml(stem: *const c_char, content: *const c_char) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: caller provides NULL or NUL-terminated UTF-8.
-        let stem = unsafe { opt_str(stem) }.unwrap_or("imported");
-        if let Some(body) = unsafe { opt_str(content) } {
-            with_runtime(|rt| rt.import_toml(stem, body.to_string()));
+        // SAFETY: The picker keeps both optional strings alive until this copy.
+        let (stem, body) = unsafe { (opt_str(stem), opt_str(content)) };
+        if let Some(body) = body {
+            with_runtime(|rt| rt.import_toml(stem.unwrap_or("imported"), body.to_string()));
         }
     }));
 }
 
+/// # Safety
+/// Both labels are null or NUL-terminated for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pf_custom_ios_set_in_stream(
     in_stream: bool,
@@ -991,10 +1009,9 @@ pub unsafe extern "C" fn pf_custom_ios_set_in_stream(
     route_label: *const c_char,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: caller provides NULL or NUL-terminated UTF-8.
-        let host = unsafe { opt_str(host_name) }.unwrap_or("");
-        let route = unsafe { opt_str(route_label) }.unwrap_or("");
-        with_runtime(|rt| rt.set_in_stream(in_stream, host, route));
+        // SAFETY: Swift holds both labels through the synchronous state update.
+        let (host, route) = unsafe { (opt_str(host_name), opt_str(route_label)) };
+        with_runtime(|rt| rt.set_in_stream(in_stream, host.unwrap_or(""), route.unwrap_or("")));
     }));
 }
 
@@ -1030,38 +1047,17 @@ pub unsafe extern "C" fn pf_custom_ios_on_stream_ended(error_msg: *const c_char)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pf_custom_ios_update_telemetry(
-    host_name: *const c_char,
-    route_label: *const c_char,
-    rtt_ms: u32,
-    bitrate_mbps: f32,
-    fps: u32,
-    drs_scale_pct: u8,
-    loss_pct: f32,
-    fec_pct: u8,
-    decode_ms: f32,
-    codec: *const c_char,
-) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: caller provides NULL or NUL-terminated UTF-8.
-        let host = unsafe { opt_str(host_name) }.unwrap_or("").to_string();
-        let route = unsafe { opt_str(route_label) }.unwrap_or("").to_string();
-        let codec = unsafe { opt_str(codec) }.unwrap_or("").to_string();
-        with_runtime(|rt| {
-            rt.update_telemetry(StreamHudTelemetry {
-                host_name: host,
-                route_label: route,
-                rtt_ms,
-                bitrate_mbps,
-                fps,
-                drs_scale_pct,
-                loss_pct,
-                fec_pct,
-                decode_ms,
-                codec,
-            });
-        });
-    }));
+pub extern "C" fn pf_custom_ios_decoded_width(width: u32) {
+    let _ = catch_unwind(|| {
+        with_runtime(|rt| rt.decoded_width = (width > 0).then_some(width));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pf_custom_ios_recap_exported(result: i32) {
+    let _ = catch_unwind(|| {
+        with_runtime(|rt| rt.ui_state.finish_recap_export((result != 0).then_some(result == 1)));
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -1069,6 +1065,9 @@ pub extern "C" fn pf_custom_ios_toggle_sidebar() -> bool {
     catch_unwind(|| with_runtime(|rt| rt.toggle_sidebar()).unwrap_or(false)).unwrap_or(false)
 }
 
+/// # Safety
+/// Each non-null output points to a distinct writable slot. Return a successful
+/// packet to `pf_custom_ios_free_buffer` exactly once after the last read.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pf_custom_ios_render_frame(
     width_px: u32,
@@ -1086,11 +1085,9 @@ pub unsafe extern "C" fn pf_custom_ios_render_frame(
         else {
             return false;
         };
-        let mut boxed = pkt.into_boxed_slice();
-        let len = boxed.len();
-        let ptr = boxed.as_mut_ptr();
-        std::mem::forget(boxed);
-        // SAFETY: `out_ptr` and `out_len` were null-checked above.
+        let len = pkt.len();
+        let ptr = Box::into_raw(pkt.into_boxed_slice()).cast::<u8>();
+        // SAFETY: Both slots are non-null and the caller grants exclusive writes.
         unsafe {
             *out_ptr = ptr;
             *out_len = len;
@@ -1100,17 +1097,23 @@ pub unsafe extern "C" fn pf_custom_ios_render_frame(
     .unwrap_or(false)
 }
 
+/// # Safety
+/// A non-null pointer and length must be the exact pair from a live render
+/// packet. No reader may still use it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pf_custom_ios_free_buffer(ptr: *mut u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `ptr`/`len` came from `Box<[u8]>` in `pf_custom_ios_render_frame`.
-        let slice = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
-        drop(unsafe { Box::from_raw(slice as *mut [u8]) });
+        let slice = std::ptr::slice_from_raw_parts_mut(ptr, len);
+        // SAFETY: The caller returns the sole live allocation and its original slice length.
+        drop(unsafe { Box::from_raw(slice) });
     }));
 }
+
+#[cfg(test)]
+mod recap_test;
 
 #[cfg(test)]
 mod tests {
@@ -1174,8 +1177,9 @@ mod tests {
             serde_json::json!([{"type": "hide_soft_keyboard"}, {"type": "send_chord", "vks": [162, 160, 36]}])
         );
         rt.set_stream_stage(4);
-        rt.update_telemetry(StreamHudTelemetry {
-            fps: 60,
+        rt.update_telemetry(&punktfunk_core::hud::StatsSnapshot {
+            window_ms: 1_000,
+            received: 60,
             ..Default::default()
         });
         assert_eq!(
@@ -1277,6 +1281,7 @@ mod tests {
         let c_dev = CString::new("iPad Air").unwrap();
         let c_loc = CString::new("en-US").unwrap();
 
+        // SAFETY: The C strings outlive the call and there is no font buffer.
         let ok = unsafe {
             pf_custom_ios_init(
                 c_dir.as_ptr(),
@@ -1291,13 +1296,54 @@ mod tests {
 
         let mut ptr: *mut u8 = std::ptr::null_mut();
         let mut len: usize = 0;
+        // SAFETY: The output slots are independent locals.
         let rendered = unsafe { pf_custom_ios_render_frame(1600, 1200, 2.0, 4096, &mut ptr, &mut len) };
         assert!(rendered);
         assert!(!ptr.is_null());
         assert!(len >= 28);
+        // SAFETY: The owned packet contains at least four readable bytes.
         let magic = unsafe { u32::from_le_bytes(*(ptr as *const [u8; 4])) };
         assert_eq!(magic, IOS_PACKET_MAGIC);
+        // SAFETY: The packet is no longer read and the pointer and length are unchanged.
         unsafe { pf_custom_ios_free_buffer(ptr, len) };
+
+        with_runtime(|rt| {
+            rt.set_in_stream(true, "Desk", "Direct");
+            rt.process_actions(vec![UiAction::RecordSessions(true)]);
+        }).unwrap();
+        pf_custom_ios_decoded_width(1440);
+        let receive = punktfunk_ffi::HUD_WINDOW.get().unwrap();
+        receive(&punktfunk_core::hud::StatsSnapshot {
+            window_ms: 1_000,
+            width: 1920,
+            rtt_us: Some(12_725),
+            fec: 87,
+            target_kbps: 30_000,
+            ..Default::default()
+        });
+        let live = recap_test::drain_frame();
+        // SAFETY: The static message outlives the callback.
+        unsafe { pf_custom_ios_on_stream_ended(c"disconnected".as_ptr()) };
+        receive(&punktfunk_core::hud::StatsSnapshot {
+            window_ms: 1_000,
+            ..Default::default()
+        });
+        let archive = pf_custom_client_core::recap::Archive::new(&dir);
+        let reports = archive.list().unwrap();
+        assert_eq!(reports.len(), 1);
+        let report = archive.load(reports[0]).unwrap();
+        assert_eq!(report.samples().len(), 2);
+        assert_eq!(report.samples()[1].kbps, (live.mbps * 1000.0).round() as u32);
+        let sample = report.samples()[0];
+        assert_eq!(sample.scale_pct, 75);
+        assert_eq!(sample.rtt_us, 12_725);
+        assert_eq!(sample.target_kbps, 30_000);
+        assert_eq!(sample.fec_repaired, 87);
+        assert_eq!(report.event_rows(), &[1]);
+        assert_eq!(
+            report.samples()[1].events().collect::<Vec<_>>(),
+            [pf_custom_client_core::recap::Event::Interrupted]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

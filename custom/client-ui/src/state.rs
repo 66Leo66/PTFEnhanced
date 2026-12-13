@@ -230,6 +230,7 @@ impl SettingsFormDraft {
                 .unwrap_or(base.easytier_wire_mtu)
                 .clamp(1200, 1280),
             language: self.language,
+            record_sessions: base.record_sessions,
         }
     }
 }
@@ -334,6 +335,8 @@ pub enum UiAction {
 
     // Settings, app updates & Android onboarding
     SaveSettings(AppSettings),
+    RecordSessions(bool),
+    ExportRecap(std::path::PathBuf),
     CheckAppUpdate,
     InstallAppUpdate,
     OpenAppReleaseNotes(String),
@@ -422,6 +425,7 @@ pub struct AppUiState {
     pub(crate) benchmark: Option<crate::benchmark::Benchmark>,
     pub(crate) monitors: crate::connection::MonitorList,
     pub(crate) connection: crate::connection::Connections,
+    pub(crate) recaps: crate::recap::Recaps,
 
     // EasyTier TOML editor state
     pub selected_et_id: Option<String>,
@@ -468,6 +472,7 @@ impl AppUiState {
             benchmark: None,
             monitors: Default::default(),
             connection: Default::default(),
+            recaps: Default::default(),
             selected_et_id: None,
             et_name_draft: String::new(),
             et_toml_draft: String::new(),
@@ -542,8 +547,7 @@ impl AppUiState {
         self.et_toml_draft = toml_text;
     }
 
-    /// Navigate one level back (Android system back gesture / button).
-    /// Returns `true` if handled in-app, `false` when already on the root launcher screen.
+    /// Dismiss the innermost view before leaving the launcher.
     pub fn handle_back(&mut self) -> bool {
         if self.in_stream {
             self.overlay.toggle_sidebar();
@@ -567,6 +571,10 @@ impl AppUiState {
         }
         if self.address_draft.is_some() {
             self.address_draft = None;
+            return true;
+        }
+        if self.active_tab == ActiveTab::Hosts && self.recaps.show {
+            self.recaps.close();
             return true;
         }
         if self.selected_host_id.is_some() {

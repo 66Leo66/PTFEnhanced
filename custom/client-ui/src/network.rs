@@ -121,8 +121,9 @@ impl Path {
 }
 
 impl AppUiState {
-    /// Read the route and stage before the shell drops its session.
-    pub fn stream_failure(&self, reason: &str) -> String {
+    /// Mark the interruption and read the last route sample before the shell ends the session.
+    pub fn stream_failure(&mut self, reason: &str) -> String {
+        self.note_stream_interruption();
         let Some(path) = self.connection.path() else {
             return reason.to_owned();
         };
@@ -229,10 +230,11 @@ pub(crate) fn sidebar(ui: &mut Ui, state: &AppUiState) {
             detail(
                 ui,
                 format!(
-                    "{} {:.1}% · FEC {}% · {} · {:.1} ms",
-                    lang.message(m::speedtest_loss),
+                    "{} {:.1}% · {} {} · {} · {:.1} ms",
+                    lang.message(m::enhanced_recap_frame_loss),
                     t.loss_pct,
-                    t.fec_pct,
+                    lang.message(m::enhanced_recap_fec),
+                    t.fec_repaired,
                     t.codec,
                     t.decode_ms
                 ),

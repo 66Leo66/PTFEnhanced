@@ -14,6 +14,7 @@ fn overlay(dir: &std::path::Path) -> PtfEnhancedOverlay {
 fn telemetry_does_not_reveal_video_before_the_first_present() {
     let dir = std::env::temp_dir().join(pf_custom_client_core::model::new_id("ptf-wait"));
     let mut app = overlay(&dir);
+    app.session_phase(SessionPhase::Connecting);
     app.session_phase(SessionPhase::Streaming);
     app.update_live_telemetry(&StatsSnapshot {
         window_ms: 1000,
@@ -48,6 +49,64 @@ fn telemetry_does_not_reveal_video_before_the_first_present() {
         pf_client_core::connect::ConnectOutcome::Cancelled,
     ));
     assert!(app.ui_state.overlay.connecting_stage.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_late_streaming_notice_keeps_the_presented_picture_visible() {
+    let dir = std::env::temp_dir().join(pf_custom_client_core::model::new_id("ptf-redial"));
+    let mut app = overlay(&dir);
+    for phase in [
+        SessionPhase::Connecting,
+        SessionPhase::Reconnecting("retry"),
+    ] {
+        app.session_phase(phase);
+        assert!(app.ui_state.overlay.connecting_stage.is_some());
+        app.first_frame_presented();
+        app.session_phase(SessionPhase::Streaming);
+        assert!(app.ui_state.overlay.connecting_stage.is_none());
+        assert!(!app.ui_state.wants_pointer_release());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn retries_share_one_interruption_until_the_next_picture() {
+    use pf_custom_client_core::recap::{Archive, Event as RecapEvent};
+
+    let dir = std::env::temp_dir().join(pf_custom_client_core::model::new_id("ptf-recap"));
+    let mut app = overlay(&dir);
+    let window = StatsSnapshot {
+        window_ms: 1_000,
+        received: 60,
+        bytes: 625_000,
+        target_kbps: 5_000,
+        ..Default::default()
+    };
+    app.session_phase(SessionPhase::Connecting);
+    app.ui_state.record_sessions(&mut app.store, true);
+    app.session_phase(SessionPhase::Streaming);
+    app.first_frame_presented();
+    app.update_live_telemetry(&window);
+    for reason in ["retry", "again"] {
+        app.session_phase(SessionPhase::Reconnecting(reason));
+        app.update_live_telemetry(&window);
+    }
+    app.first_frame_presented();
+    app.session_phase(SessionPhase::Streaming);
+    app.update_live_telemetry(&window);
+    app.session_phase(SessionPhase::Ended(
+        pf_client_core::connect::ConnectOutcome::Cancelled,
+    ));
+
+    let archive = Archive::new(&dir);
+    let ids = archive.list().unwrap();
+    assert_eq!(ids.len(), 1);
+    let report = archive.load(ids[0]).unwrap();
+    assert_eq!(report.samples().len(), 2);
+    assert_eq!(report.event_rows(), &[0]);
+    assert!(report.samples()[0].events().eq([RecapEvent::Interrupted]));
+    assert_eq!(report.samples()[1].target_kbps, 5_000);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
