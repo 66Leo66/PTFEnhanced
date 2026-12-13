@@ -730,9 +730,12 @@ impl Overlay for PtfEnhancedOverlay {
             SessionPhase::Streaming => {
                 self.ui_state.in_stream = true;
                 self.ui_state.overlay.sidebar_open = false;
-                self.ui_state
-                    .overlay
-                    .set_connecting_stage(Some(StreamConnectStage::WaitingFirstFrame));
+                // The frame queue can reach the presenter before the connection event.
+                if self.ui_state.overlay.connecting_stage.is_some() {
+                    self.ui_state
+                        .overlay
+                        .set_connecting_stage(Some(StreamConnectStage::WaitingFirstFrame));
+                }
             }
             SessionPhase::Ended(outcome) => {
                 self.ui_state.in_stream = false;
