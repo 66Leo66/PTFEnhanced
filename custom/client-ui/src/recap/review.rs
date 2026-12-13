@@ -1,11 +1,15 @@
 use super::hint;
 use crate::widgets::{icon_text_button, ButtonTone};
 use crate::{theme, Lang};
-use egui::{pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui};
+use egui::{
+    emath::GuiRounding, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui,
+};
 use pf_custom_client_core::recap::{Event, Report, Sample};
 use pf_l10n::client as m;
 
 const PAGE: usize = 5;
+const PLOT_TOP: f32 = 27.0;
+const PLOT_BOTTOM: f32 = 25.0;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Metric {
@@ -75,6 +79,8 @@ struct Bin {
     end_ms: u32,
     peak: u32,
     peak_ms: Option<u32>,
+    low: u32,
+    low_ms: u32,
     event_ms: Option<u32>,
 }
 
@@ -89,6 +95,7 @@ struct Chart {
     last_ms: u32,
     count: usize,
     bins: Vec<Bin>,
+    high: u32,
     peak_rtt: u32,
     peak_loss: u32,
 }
@@ -113,6 +120,7 @@ impl Chart {
             bin.start_ms = start;
             start = bin.end_ms;
         }
+        let mut high = 0;
         let mut peak_rtt = 0;
         let mut peak_loss = 0;
         let mut index = 0;
@@ -122,7 +130,12 @@ impl Chart {
             }
             let bin = &mut bins[index];
             let value = metric.value(row);
+            if bin.peak_ms.is_none() || value < bin.low {
+                bin.low = value;
+                bin.low_ms = row.elapsed_ms;
+            }
             if bin.peak_ms.is_none() || value > bin.peak {
+                high = high.max(value);
                 bin.peak = value;
                 bin.peak_ms = Some(row.elapsed_ms);
             }
@@ -137,6 +150,7 @@ impl Chart {
             last_ms,
             count: samples.len(),
             bins,
+            high,
             peak_rtt,
             peak_loss,
         }
@@ -147,17 +161,26 @@ impl Chart {
         &self.bins[index.min(self.bins.len() - 1)]
     }
 
-    // Sparse charts show each window. Dense charts keep its column's peak and marker.
-    fn inspect(&self, fraction: f32, marker: bool) -> u32 {
+    fn shows_range(&self) -> bool {
+        self.metric == Metric::Rate && self.count > self.bins.len()
+    }
+
+    // A tap above the plot selects an event. Within a rate band, pick the nearer end.
+    fn inspect(&self, fraction: f32, level: Option<f32>) -> u32 {
         let ms = (fraction.clamp(0.0, 1.0) * self.last_ms as f32).round() as u32;
         let bin = self.bin_at(ms);
         if ms < bin.start_ms {
             return ms;
         }
-        if marker {
-            if let Some(ms) = bin.event_ms {
-                return ms;
+        if let Some(level) = level {
+            if self.shows_range()
+                && bin.low < bin.peak
+                && level * (self.high as f32) < bin.low.midpoint(bin.peak) as f32
+            {
+                return bin.low_ms;
             }
+        } else if let Some(ms) = bin.event_ms {
+            return ms;
         }
         bin.peak_ms.unwrap_or(ms)
     }
@@ -165,17 +188,16 @@ impl Chart {
     fn paint(&self, ui: &Ui, rect: Rect, selected: u32) {
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
         painter.rect_filled(rect, 6, theme::SURFACE_LOW);
+        let start = rect.top() + PLOT_TOP;
+        let end = rect.bottom() - PLOT_BOTTOM;
         let rect = rect.shrink(6.0);
-        let high = self.bins.iter().map(|b| b.peak).max().unwrap_or_default();
-        let start = rect.top() + 21.0;
-        let end = rect.bottom() - 19.0;
         let label = |p: Pos2, align, text, color| {
             painter.text(p, align, text, FontId::monospace(11.0), color);
         };
         label(
             rect.left_top(),
             Align2::LEFT_TOP,
-            self.metric.format(high),
+            self.metric.format(self.high),
             self.metric.color(),
         );
         label(
@@ -199,17 +221,24 @@ impl Chart {
         }
         let pixels_per_ms = rect.width() / self.last_ms.max(1) as f32;
         let center = |bin: &Bin| rect.left() + bin.center() * pixels_per_ms;
+        let edge = |ms: u32| {
+            (rect.left() + ms as f32 * pixels_per_ms).round_to_pixels(painter.pixels_per_point())
+        };
         for bin in &self.bins {
             let x = center(bin);
-            let width = (bin.end_ms - bin.start_ms) as f32 * pixels_per_ms;
             if bin.peak > 0 {
-                let h = (end - start) * (bin.peak as f32 / high as f32);
-                let size = vec2((width * 0.8).max(1.0), h.max(1.5));
-                painter.rect_filled(
-                    Rect::from_center_size(pos2(x, end - size.y * 0.5), size),
-                    1.0,
-                    self.metric.color(),
-                );
+                let scale = (end - start) / self.high as f32;
+                let h = (bin.peak as f32 * scale).max(1.5);
+                let left = edge(bin.start_ms);
+                let right = edge(bin.end_ms).max(left + 1.0);
+                let mut bar = Rect::from_min_max(pos2(left, end - h), pos2(right, end));
+                if self.shows_range() {
+                    painter.rect_filled(bar, 0, theme::PRIMARY_CONTAINER);
+                    bar.max.y = (end - bin.low as f32 * scale).max(bar.top() + 2.0).min(end);
+                } else if bar.width() > 5.0 {
+                    bar = bar.shrink2(vec2(bar.width() * 0.1, 0.0));
+                }
+                painter.rect_filled(bar, 0, self.metric.color());
             }
             if bin.event_ms.is_some() {
                 painter.circle_filled(pos2(x, start - 4.0), 2.25, theme::AMBER);
@@ -280,10 +309,20 @@ impl Review {
             .filter(|_| response.clicked() || response.dragged())
         {
             let fraction = ((pos.x - rect.left() - 6.0) / (width - 12.0).max(1.0)).clamp(0.0, 1.0);
-            let time = chart.inspect(fraction, pos.y < rect.top() + 32.0);
+            let level = (pos.y >= rect.top() + PLOT_TOP).then(|| {
+                (rect.bottom() - PLOT_BOTTOM - pos.y) / (rect.height() - PLOT_TOP - PLOT_BOTTOM)
+            });
+            let time = chart.inspect(fraction, level);
             self.cursor = Some(nearest(rows, time).elapsed_ms);
         }
-        hint(ui, lang.message(m::enhanced_recap_jump));
+        hint(
+            ui,
+            lang.message(if chart.shows_range() {
+                m::enhanced_recap_band
+            } else {
+                m::enhanced_recap_jump
+            }),
+        );
         if self.metric == Metric::Repairs {
             hint(ui, lang.message(m::enhanced_recap_fec_hint));
         }
@@ -508,7 +547,7 @@ mod tests {
             assert_eq!(bin.peak_ms, Some(row.elapsed_ms));
             assert_eq!(bin.peak, row.kbps);
         }
-        assert_eq!(chart.inspect(0.42, false), 3106);
+        assert_eq!(chart.inspect(0.42, Some(0.9)), 3106);
     }
 
     #[test]
@@ -520,10 +559,12 @@ mod tests {
             row.kbps = [8_000, 200, 12_000][i];
         }
         let chart = Chart::build(&rows, Metric::Rate, 1);
+        assert_eq!(chart.inspect(0.5, Some(0.1)), 2000);
+        assert_eq!(chart.inspect(0.5, Some(0.8)), 3000);
         let ctx = egui::Context::default();
         crate::apply_mobile_metrics(&ctx);
         for lang in [Lang::En, Lang::ZhCn] {
-            let mut cursor = Some(chart.inspect(0.5, false));
+            let mut cursor = Some(chart.inspect(0.5, Some(0.9)));
             let frame = |cursor: &mut Option<u32>, events| {
                 ctx.run(
                     RawInput {
@@ -585,8 +626,8 @@ mod tests {
         let chart = Chart::build(&[first, resumed], Metric::Rate, 2);
         assert_eq!(chart.bins[0].center(), 500.0);
         assert_eq!(chart.bins[1].center(), 9_500.0);
-        assert_eq!(chart.inspect(0.2, false), 2_000);
-        assert_eq!(chart.inspect(0.96, false), 10_000);
+        assert_eq!(chart.inspect(0.2, Some(0.9)), 2_000);
+        assert_eq!(chart.inspect(0.96, Some(0.9)), 10_000);
     }
 
     #[test]
@@ -610,13 +651,13 @@ mod tests {
         end.rtt_us = 2;
         let rows = [loss, delay, tail, end];
         let chart = Chart::build(&rows, Metric::Latency, 3);
-        assert_eq!(chart.inspect(0.1, false), 980);
-        assert_eq!(chart.inspect(0.1, true), 700);
-        assert_eq!(chart.inspect(1.0, false), 5_000);
+        assert_eq!(chart.inspect(0.1, Some(0.9)), 980);
+        assert_eq!(chart.inspect(0.1, None), 700);
+        assert_eq!(chart.inspect(1.0, Some(0.9)), 5_000);
         assert_eq!(chart.peak_rtt, 79_250);
         assert_eq!(chart.peak_loss, 600);
         assert_eq!(nearest(&rows, 0), &loss);
-        assert_eq!(nearest(&rows, chart.inspect(0.5, false)), &delay);
+        assert_eq!(nearest(&rows, chart.inspect(0.5, Some(0.9))), &delay);
         assert_eq!(nearest(&rows, u32::MAX), &end);
         assert_eq!(elapsed(90_601_000), "25:10:01");
     }

@@ -1520,5 +1520,6 @@
 	"enhanced_recap_fec_hint": "Each interval counts the video fragments recovered by error correction.",
 	"enhanced_recap_frame_loss": "Frame loss",
 	"enhanced_recap_previous": "Earlier",
-	"enhanced_recap_next": "Later"
+	"enhanced_recap_next": "Later",
+	"enhanced_recap_band": "Select the top or bottom of the light blue band to inspect the highest or lowest rate in that interval."
 }

@@ -141,5 +141,6 @@
 	"enhanced_recap_fec_hint": "每个时间段统计通过前向纠错恢复的视频分片数。",
 	"enhanced_recap_frame_loss": "丢帧率",
 	"enhanced_recap_previous": "上一条",
-	"enhanced_recap_next": "下一条"
+	"enhanced_recap_next": "下一条",
+	"enhanced_recap_band": "选择浅蓝色带的上沿或下沿，查看该时段的最高或最低码率。"
 }

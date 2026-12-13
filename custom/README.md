@@ -34,8 +34,9 @@ The statistics overlay can stay hidden.
 
 Open Hosts → Network recap to choose a recording by its UTC start time.
 Select a chart position or event to inspect the rate, round-trip time, frame loss,
-frame rate, decode time, scale and target bitrate. Step through adjacent readings with
-Earlier and Later, even when several share a chart column. Latest follows a live stream.
+frame rate, decode time, scale and target bitrate. When readings share a chart column,
+the light blue band shows the lowest and highest rates. Select either edge or step
+through readings with Earlier and Later. Latest follows a live stream.
 FEC repairs count video fragments recovered in each interval.
 A repaired frame does not count as lost.
 Use Export CSV to save a copy.
