@@ -149,10 +149,10 @@ jobs:
           cargo build --release --locked -p punktfunk-host --features nvenc,qsv
           cargo build --release --locked -p punktfunk-capture-worker
           cargo build --release --locked -p pf-host-updater
-      - name: Test live rate policy and Windows capture framing
+      - name: Test rate control, tunnel MTU and Windows capture framing
         shell: pwsh
         run: |
-          cargo test --release --locked -p punktfunk-host --features nvenc,qsv -- --test-threads=1 abr_share native::control::scaling live_bandwidth_overrides mirrored_worker_receives_framing a_mirrored_view_reopens tenure_rows
+          cargo test --release --locked -p punktfunk-host --features nvenc,qsv -- --test-threads=1 abr_share native::wire_mtu native::control::scaling live_bandwidth_overrides mirrored_worker_receives_framing a_mirrored_view_reopens tenure_rows
       - name: Build PTFEnhanced Web Console bundle (optional drop-in update)
         shell: pwsh
         working-directory: web
