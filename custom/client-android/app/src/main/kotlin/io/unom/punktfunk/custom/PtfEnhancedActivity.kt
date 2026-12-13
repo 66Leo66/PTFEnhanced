@@ -180,14 +180,13 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             val queryTier = statsHudTier.coerceAtLeast(1)
             NativeBridge.nativeVideoStatsLines(h, queryTier, false, panelHz, panelHz, "")
             val sample = NativeBridge.nativeVideoStatsSample(h)
-            var fps = 0
             if (sample != null && sample.size > NativeBridge.STAT_RTT_MS) {
                 val rawFps = when {
                     sample[NativeBridge.STAT_PRESENTED_FPS] >= 0f -> sample[NativeBridge.STAT_PRESENTED_FPS]
                     sample[NativeBridge.STAT_DECODED_FPS] >= 0f -> sample[NativeBridge.STAT_DECODED_FPS]
                     else -> sample[NativeBridge.STAT_RECEIVED_FPS]
                 }
-                fps = rawFps.coerceAtLeast(0f).roundToInt()
+                val fps = rawFps.coerceAtLeast(0f).roundToInt()
                 val mbps = sample[NativeBridge.STAT_MBPS].coerceAtLeast(0f)
                 val decodeMs = sample[NativeBridge.STAT_DECODE_MS].coerceAtLeast(0f)
                 val windowSecs = (sample[NativeBridge.STAT_WINDOW_MS].coerceAtLeast(1f)) / 1000f
@@ -226,7 +225,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 )
                 overlayView.requestRedraw()
             }
-            if (awaitingFirstFrame && (hasDecodedSize || fps > 0)) {
+            if (awaitingFirstFrame && videoStarted && NativeBridge.nativeVideoReady(h)) {
                 awaitingFirstFrame = false
                 CustomUiBridge.nativeSetStreamStage(0)
                 updateStreamPointerIcon()
@@ -1096,9 +1095,11 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 surfaceW = w,
                 surfaceH = hPx
             )
-            if (awaitingFirstFrame && sessionHandle == h) {
-                CustomUiBridge.nativeSetStreamStage(4)
-                mainHandler.post { overlayView.requestRedraw() }
+            mainHandler.post {
+                if (awaitingFirstFrame && sessionHandle == h) {
+                    CustomUiBridge.nativeSetStreamStage(4)
+                    overlayView.requestRedraw()
+                }
             }
         }
     }

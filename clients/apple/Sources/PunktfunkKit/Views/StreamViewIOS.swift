@@ -314,6 +314,9 @@ public final class StreamViewController: StreamViewControllerBase {
         }
     }
 
+    /// True once the active presenter has a video picture to reveal.
+    public var hasPresentedVideo: Bool { presenter.hasPresentedVideo }
+
     /// Attach a live session directly from a UIKit parent controller.
     public func attach(
         connection: PunktfunkConnection,

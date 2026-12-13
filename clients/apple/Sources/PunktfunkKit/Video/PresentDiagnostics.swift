@@ -316,6 +316,16 @@ final class PresentDebugStats: @unchecked Sendable {
     private var decoded = 0, decodedRepeats = 0, shownRepeats = 0
     private var ok = 0, failed = 0, empty = 0, dropped = 0, gated = 0, noDrawable = 0
     private var maxRenderMs = 0.0
+    var hasPresentedVideo: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        #if targetEnvironment(simulator)
+        return ok > 0
+        #else
+        return lastGlassNs > 0
+        #endif
+    }
+
     private var lastGlassNs: Int64 = 0
     /// The previous on-glass frame's source pts, for `cadErrMs`; 0 = no cadence reference (a
     /// repeat, or a frame whose pts did not survive).

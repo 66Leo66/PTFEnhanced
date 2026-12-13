@@ -408,9 +408,6 @@ impl AndroidCustomRuntime {
     }
 
     pub fn update_telemetry(&mut self, t: StreamHudTelemetry) {
-        if t.fps > 0 {
-            self.ui_state.overlay.set_connecting_stage(None);
-        }
         self.ui_state.overlay.telemetry = t;
     }
 
@@ -1572,9 +1569,6 @@ mod jni_exports {
         let _ = env.with_env(|env| -> jni::errors::Result<()> {
             let codec_str = codec.try_to_string(env).unwrap_or_default();
             with_runtime(|rt| {
-                if fps > 0 {
-                    rt.ui_state.overlay.set_connecting_stage(None);
-                }
                 let t = &mut rt.ui_state.overlay.telemetry;
                 t.rtt_ms = rtt_ms.max(0) as u32;
                 t.bitrate_mbps = bitrate_mbps.max(0.0);
@@ -1683,6 +1677,14 @@ mod tests {
 
         rt.set_in_stream(true, "Desk", "Direct");
         rt.set_stream_stage(4);
+        rt.update_telemetry(StreamHudTelemetry {
+            fps: 60,
+            ..Default::default()
+        });
+        assert_eq!(
+            rt.ui_state.overlay.connecting_stage,
+            Some(StreamConnectStage::WaitingFirstFrame)
+        );
         assert!(rt.overlay_consumes_pointer(400.0, 400.0, true));
         rt.set_stream_stage(0);
 

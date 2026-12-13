@@ -289,14 +289,6 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         let gen = connectGeneration
         svc.attach(
             connection: conn,
-            onFrame: { [weak self] _ in
-                DispatchQueue.main.async {
-                    guard let self, self.connectGeneration == gen, !self.firstFrameSeen else { return }
-                    self.firstFrameSeen = true
-                    pf_custom_ios_set_stream_stage(0)
-                    self.eguiView?.requestRedraw()
-                }
-            },
             onSessionEnd: { [weak self] in
                 DispatchQueue.main.async {
                     guard let self, self.connectGeneration == gen else { return }
@@ -308,6 +300,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         pf_custom_ios_set_stream_stage(4)
         eguiView?.requestRedraw()
 
+        waitForPicture(generation: gen)
         sessionAudio = StreamAudio(connection: conn, permission: { complete in
             AVAudioApplication.requestRecordPermission { granted in
                 DispatchQueue.main.async { complete(granted) }
@@ -321,6 +314,21 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
 
         UIApplication.shared.isIdleTimerDisabled = true
         startStatsTimer()
+    }
+
+    /// The view is mounted before the decoder starts. A late check for a
+    /// disconnected session must leave the next session's overlay alone.
+    private func waitForPicture(generation: UInt64) {
+        guard connectGeneration == generation, let streamVC, !firstFrameSeen else { return }
+        if streamVC.hasPresentedVideo {
+            firstFrameSeen = true
+            pf_custom_ios_set_stream_stage(0)
+            eguiView?.requestRedraw()
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
+            self?.waitForPicture(generation: generation)
+        }
     }
 
     func teardownStream(deliberate: Bool, errorMsg: String, notifyRust: Bool = true) {

@@ -45,6 +45,7 @@ object NativeBridge {
         surfaceH: Int
     )
 
+    external fun nativeVideoReady(handle: Long): Boolean
     external fun nativeVideoSize(handle: Long): IntArray?
     external fun nativeVideoDecodedSize(handle: Long): IntArray?
     external fun nativeVideoCodecLabel(handle: Long): String

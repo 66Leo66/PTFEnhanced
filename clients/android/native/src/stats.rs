@@ -6,8 +6,8 @@
 
 use punktfunk_core::config::Mode;
 use punktfunk_core::hud::Stats;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// What [`VideoStats::no_picture`] reads, for one stream mode: when the first stamp at it came,
@@ -46,6 +46,8 @@ pub const PICTURE_REFUSED: i32 = 2;
 
 pub struct VideoStats {
     hud: Arc<Stats>,
+    first_submit: OnceLock<Instant>,
+    displayed: AtomicBool,
     /// The codec's resolved `AMediaCodec` name, and whether it advertised `FEATURE_LowLatency`.
     decoder: Mutex<Option<(String, bool)>>,
     /// The presenter's last 1 s cadence window: off-mode present intervals (‰) and frames the
@@ -96,6 +98,8 @@ impl VideoStats {
     pub fn new(hud: Arc<Stats>) -> VideoStats {
         VideoStats {
             hud,
+            first_submit: OnceLock::new(),
+            displayed: AtomicBool::new(false),
             decoder: Mutex::new(None),
             judder_permille: AtomicU32::new(0),
             coalesced: AtomicU64::new(0),
@@ -103,6 +107,18 @@ impl VideoStats {
             codec_call: Mutex::new(None),
             picture: Mutex::new(PictureWatch::default()),
         }
+    }
+
+    /// A sink submitted a real picture to the surface. Some devices never
+    /// deliver a display timestamp, even for a visible frame.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn note_submitted(&self) {
+        self.first_submit.get_or_init(Instant::now);
+    }
+
+    pub fn video_ready(&self, grace: Duration) -> bool {
+        self.displayed.load(Ordering::Relaxed)
+            || self.first_submit.get().is_some_and(|t| t.elapsed() >= grace)
     }
 
     /// An access unit with presentation time `pts_us` reached the MediaCodec feeder while the
@@ -226,8 +242,8 @@ impl VideoStats {
         }
     }
 
-    /// One frame on glass. `released_ns` is the presenter's submit (`0` = none paired): the core
-    /// splits `display` into pace and latch from it, and latch is this platform's OS floor.
+    /// Keep the first display stamp visible to the UI across HUD window resets.
+    /// A zero release means there is no matching submit for the OS floor.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn note_displayed(
         &self,
@@ -236,6 +252,9 @@ impl VideoStats {
         released_ns: i128,
         displayed_ns: i128,
     ) {
+        if displayed_ns > 0 {
+            self.displayed.store(true, Ordering::Relaxed);
+        }
         self.hud
             .note_displayed(pts_ns, ns(decoded_ns), ns(released_ns), ns(displayed_ns));
         if let Some(us) = sane_us(displayed_ns - released_ns).filter(|_| released_ns > 0) {
@@ -280,6 +299,20 @@ mod tests {
         assert!(stats.codec_call(|| stats.codec_stuck(Duration::ZERO)));
         assert!(!stats.codec_call(|| stats.codec_stuck(Duration::from_secs(60))));
         assert!(!stats.codec_stuck(Duration::ZERO));
+    }
+
+    #[test]
+    fn video_waits_for_display_or_a_submit_without_callbacks() {
+        let stats = VideoStats::new(Arc::new(Stats::new(Arc::default())));
+        stats.note_au(Mode::default(), 1);
+        stats.note_output(Mode::default(), 1);
+        assert!(!stats.video_ready(Duration::ZERO));
+        stats.note_submitted();
+        let grace = Duration::from_secs(60);
+        assert!(!stats.video_ready(grace));
+        assert!(stats.video_ready(Duration::ZERO));
+        stats.note_displayed(1, 2, 3, 4);
+        assert!(stats.video_ready(grace));
     }
 
     #[test]
