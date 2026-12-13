@@ -201,6 +201,7 @@ impl Shell {
             shortcut_rx,
             shortcuts,
             keys,
+            capture_hint: None,
             armed: None,
             audio_mute_at: Instant::now(),
             audio_mute_seen: 0,
@@ -258,7 +259,13 @@ impl Shell {
                 }
             }
         }
-        self.pump.bind(self.sdl.gamepad().context("SDL gamepad")?);
+        let sender = self.sdl_events.event_sender();
+        self.pump.bind(
+            self.sdl.gamepad().context("SDL gamepad")?,
+            Box::new(move || {
+                let _ = sender.push_custom_event(FrameWake);
+            }),
+        );
         #[cfg(target_os = "linux")]
         {
             self.overlay_focus = pf_client_core::overlay_focus::OverlayFocus::start();
@@ -286,21 +293,21 @@ impl Shell {
     }
 
     /// Resize the window to `picture`, the size the stream is shown at (its view, else its
-    /// mode), within the display's usable area, before the stream starts. Match-window and
-    /// fullscreen keep the size they own.
-    pub(super) fn size_to_stream(&mut self, picture: (u32, u32)) {
+    /// mode), within the display's usable area, before the stream starts. Returns the pixel
+    /// size asked for, which X11 applies later. Match-window and fullscreen keep the size they
+    /// own and return `None`.
+    pub(super) fn size_to_stream(&mut self, picture: (u32, u32)) -> Option<(u32, u32)> {
         if self.fullscreen || self.opts.match_window {
-            return;
+            return None;
         }
-        let Ok(area) = self
+        let area = self
             .window
             .get_display()
             .and_then(|d| d.get_usable_bounds())
-        else {
-            return;
-        };
+            .ok()?;
         // Windows and X11 report the frame; Wayland reports none.
         let frame = self.window.border_size().unwrap_or_default();
+        let density = self.window.pixel_density();
         let top_bar_dp = self
             .overlay
             .as_ref()
@@ -308,7 +315,7 @@ impl Shell {
             .round() as u32;
         let (w, h, x, y) = stream_window_rect(
             picture,
-            self.window.pixel_density(),
+            density,
             (
                 frame.0.saturating_add(top_bar_dp.min(u16::MAX as u32) as u16),
                 frame.1,
@@ -321,10 +328,11 @@ impl Shell {
         let total_h = h.saturating_add(top_bar_dp);
         tracing::info!(w, h = total_h, "window sized to the stream");
         self.last_aspect_size = Some((w, total_h));
-        if self.window.set_size(w, total_h).is_ok() {
-            use sdl3::video::WindowPos::Positioned;
-            self.window.set_position(Positioned(x), Positioned(y));
-        }
+        self.window.set_size(w, total_h).ok()?;
+        use sdl3::video::WindowPos::Positioned;
+        self.window.set_position(Positioned(x), Positioned(y));
+        let px = |v: u32| (v as f32 * density).round().max(1.0) as u32;
+        Some((px(w), px(h)))
     }
 
     /// Lock windowed client size to the stream aspect ratio while reserving the top chrome bar.

@@ -25,7 +25,7 @@ tracing = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-parking_lot = "0.12"
+parking_lot = "0.13"
 # The RemoteDesktop portal for the libei injector on KWin/GNOME (headless grant via kde-authorized).
 # `screencast` too: ashpd 0.13's `remote_desktop` names `screencast::Stream` without enabling it.
 ashpd = { version = "0.13", features = ["remote_desktop", "screencast"] }
@@ -54,8 +54,8 @@ zbus = { version = "5", default-features = false, features = ["tokio", "blocking
 # Vendored + trimmed usbip server core — presents every `*_usbip` virtual pad over USB/IP.
 usbip-sim = { path = "vendor/usbip-sim" }
 # The seat pad broker's relay (`pad_broker`): fd passing over its socket, the relay's poll, and
-# whether a pad node is writable here.
-rustix = { version = "1", features = ["net", "event", "fs"] }
+# whether a pad node is writable here. The desk watch's own uid (`uinput_reach`).
+rustix = { version = "1", features = ["net", "event", "fs", "process"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 pf-paths-win = { path = "../pf-paths-win" }
@@ -74,6 +74,8 @@ windows = { version = "0.62", features = [
     # The channel proof: HidD_GetIndexedString + GUID_DEVINTERFACE_HID (the pads/mouse leg) and
     # CreateFileW to open the device interface the proof is asked over.
     "Win32_Devices_HumanInterfaceDevice",
+    # The desk fence cycles a lent controller's hub port.
+    "Win32_Devices_Usb",
     "Win32_Storage_FileSystem",
     "Win32_System_Memory",
     # The xinputhid service probe: a filter service PnP cannot resolve kills the devnode.

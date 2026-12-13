@@ -4,8 +4,11 @@
 //! For every DualSense the seat host serves, it creates two `Global\` sections named for its
 //! session and the pad's OS slot. The presence section holds [`PRESENT_MAGIC`] while the host
 //! serves the slot: then the enumerator lists the slot's render endpoint in that session alone.
-//! Only a privileged process can create a `Global\` section and only SYSTEM may write this one,
-//! so another session's user can neither fake it nor keep it present. The ring section carries a
+//! Only SYSTEM may write the presence section. Making a `Global\` section outside session 0
+//! takes `SeCreateGlobalPrivilege`, which LocalService holds and a signed-in user lacks; any
+//! account may make the wake event. So the seat host keeps an existing section or event only when
+//! SYSTEM or Administrators own it. The enumerator reads the presence section without checking
+//! who made it. The ring section carries a
 //! [`RingHeader`] and a ring of 4-channel S16 frames; the endpoint object inside audiodg writes
 //! what the engine renders, and the seat host reads it for the `0xD1` plane. The seat host
 //! creates both on the pad's arrival and zeroes the magic when the pad goes.
@@ -70,7 +73,10 @@ pub struct RingHeader {
     pub slot: u32,
     /// [`RING_FRAMES`].
     pub ring_frames: u32,
-    pub reserved: [u32; 11],
+    /// [`WAKES`] while the endpoint that opened the ring last signals [`wake_name`] after each
+    /// [`publish`], else 0. Endpoints write it; the seat host only reads it.
+    pub wakes: u32,
+    pub reserved: [u32; 10],
     /// Frames written since the section was created. Endpoints move it with [`publish`] after
     /// the frames; readers load it with Acquire.
     pub write_pos: u64,
@@ -78,12 +84,16 @@ pub struct RingHeader {
 }
 
 pub const WRITE_POS_OFFSET: usize = offset_of!(RingHeader, write_pos);
+/// [`RingHeader::wakes`] of a ring whose endpoints signal the wake event.
+pub const WAKES: u32 = 1;
+pub const WAKES_OFFSET: usize = offset_of!(RingHeader, wakes);
 /// Where frame 0 of the ring starts in the section.
 pub const RING_OFFSET: usize = size_of::<RingHeader>();
 pub const SECTION_BYTES: usize = RING_OFFSET + RING_FRAMES as usize * FRAME_BYTES;
 
 const _: () = assert!(size_of::<RingHeader>() == 128);
 const _: () = assert!(WRITE_POS_OFFSET == 64);
+const _: () = assert!(WAKES_OFFSET == 20);
 const _: () = assert!(RING_FRAMES.is_power_of_two());
 
 impl RingHeader {
@@ -121,6 +131,14 @@ pub fn presence_name(session: u32, slot: u8) -> alloc::string::String {
 #[must_use]
 pub fn ring_name(session: u32, slot: u8) -> alloc::string::String {
     alloc::format!("Global\\punktfunk-seat-pad-{session}-{slot}-pcm")
+}
+
+/// `Global\punktfunk-seat-pad-<session>-<slot>-wake`: an auto-reset event the seat host creates
+/// with the ring, so its reader can sleep until an endpoint publishes. Any account can make
+/// this name, so the seat host checks its owner.
+#[must_use]
+pub fn wake_name(session: u32, slot: u8) -> alloc::string::String {
+    alloc::format!("Global\\punktfunk-seat-pad-{session}-{slot}-wake")
 }
 
 /// The slot's bare endpoint GUID. AudioEndpointBuilder prefixes `{3.0.0.<session hex>}.`.
@@ -221,6 +239,7 @@ mod tests {
             "Global\\punktfunk-seat-pad-5-2-present"
         );
         assert_eq!(ring_name(5, 2), "Global\\punktfunk-seat-pad-5-2-pcm");
+        assert_eq!(wake_name(5, 2), "Global\\punktfunk-seat-pad-5-2-wake");
     }
 
     #[test]

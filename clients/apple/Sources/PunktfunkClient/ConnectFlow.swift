@@ -39,12 +39,21 @@ struct ConnectFlow {
     @Binding var unlockAsk: UnlockAsk?
 
     /// What this window's flow keeps between taps, since a `ConnectFlow` lives for one use.
-    @MainActor
+    @MainActor @Observable
     final class Life {
+        /// A tap's profile ask. `late`: unanswered past the grace, so the takeover names its host.
+        struct Asking {
+            let id = UUID()
+            let hostID: StoredHost.ID
+            let hostName: String
+            var late = false
+        }
+
         /// False while the window is gone: work begun before then never dials for its model.
         private(set) var isOpen = true
-        /// A tap's profile fetch is running: another tap does nothing until it answers.
-        var fetching = false
+        /// A tap's profile ask is running: another tap does nothing until it answers. Cancel
+        /// clears it, and its answer then dials nothing.
+        var asking: Asking?
 
         func close() { isOpen = false }
         /// The root view is back with the same state: its taps must work again.
@@ -90,7 +99,7 @@ struct ConnectFlow {
         preset: PresetSelection = .inherit, allowTofu: Bool? = nil,
         fromLibrary: Bool = false, profile: ProfileChoice = .ask(), fromLink: Bool = false
     ) {
-        guard life.isOpen, !life.fetching else { return }
+        guard life.isOpen, life.asking == nil else { return }
         let door = ConnectPlan.door(
             pinned: host.pinnedSHA256 != nil, allowTofu: allowTofu,
             advertsTofu: discovery.hosts.contains { host.matches($0) && $0.allowsTofu },
@@ -128,15 +137,25 @@ struct ConnectFlow {
     }
 
     /// Ask the host who is playing, then run `go` with the profile to dial as and what opens it.
-    /// `ConnectPlan.afterProfiles` decides what follows the list.
+    /// An ask slower than the grace raises the connect takeover; its Cancel drops the answer.
+    /// `ConnectPlan.afterProfiles` decides what follows the list. The picker saves its pick only
+    /// with Remember on, and forgets the saved one without, as the console's does.
     private func askProfile(
         _ host: StoredHost, link: String?, go: @escaping @MainActor (ProfileDial) -> Void
     ) {
         let saved = (store.hosts.first { $0.id == host.id } ?? host).pickedProfile
-        life.fetching = true
+        let ask = Life.Asking(hostID: host.id, hostName: host.displayName)
+        life.asking = ask
+        Task { @MainActor in
+            // The console's grace: a list faster than this opens its sheet without a flash.
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if life.asking?.id == ask.id { life.asking?.late = true }
+        }
         Task { @MainActor in
             let answer = await ProfileFetch.list(host, within: ProfileFetch.wait)
-            life.fetching = false
+            guard life.asking?.id == ask.id else { return }
+            // Down in the same turn as any sheet below, so none opens over the takeover.
+            life.asking = nil
             guard life.isOpen else { return }
             let rows = answer.rows
             let unlocked: @MainActor (String?) -> Void = { id in
@@ -160,9 +179,10 @@ struct ConnectFlow {
                 settleSeat(host, rows: rows, id: id, go: unlocked)
             case .pick(let rows, let saved, let gone):
                 profileAsk = ProfileAsk(
-                    host: host, content: .choose(rows, saved: saved, gone: gone),
+                    host: host, content: .choose(rows, saved: saved, gone: gone), connects: true,
                     pick: { pick in
-                        store.setProfile(host.id, pick)
+                        guard let pick else { return }
+                        store.setProfile(host.id, pick.remember ? pick : nil)
                         settleSeat(host, rows: rows, id: pick.id, afterSheet: true, go: unlocked)
                     })
             }
@@ -515,7 +535,8 @@ struct ConnectFlow {
                 Result {
                     let identity = try ClientIdentityStore.shared.loadForPairing()
                     return try PunktfunkKit.requestAccess(
-                        host: address, port: port, identity: identity, pinSHA256: pin,
+                        host: address, port: port, identity: identity,
+                        pq: ClientIdentityStore.pqIdentity(), pinSHA256: pin,
                         name: DeviceName.current)
                 }
             }.value
@@ -523,10 +544,10 @@ struct ConnectFlow {
             guard awaiting.wrappedValue?.token == req.token else { return }
             awaiting.wrappedValue = nil
             switch result {
-            case .success(let fingerprint):
-                store.pin(req.host.id, fingerprint: fingerprint)
+            case .success(let paired):
+                store.pin(req.host.id, fingerprint: paired.fingerprint, pqPin: paired.pqPin)
                 var pinned = req.host
-                pinned.pinnedSHA256 = fingerprint
+                (pinned.pinnedSHA256, pinned.pqPin) = (paired.fingerprint, paired.pqPin)
                 req.thenConnect?(pinned)
             case .failure(let error):
                 model.errorMessage = ConnectOffer.failureMessage(
@@ -541,6 +562,11 @@ struct ConnectFlow {
     func cancelApproval(_ req: ApprovalRequest) {
         guard req.viaDial, model.phase == .connecting else { return }
         model.disconnect()
+    }
+
+    /// Cancel on the connect takeover: drops the profile ask it covers, else ends the dial.
+    func cancelConnect() {
+        if life.asking != nil { life.asking = nil } else { model.disconnect() }
     }
 
     /// Explicit wake-only (a host card's or the library's "Wake Host"): fire the packet and wait
@@ -560,7 +586,7 @@ struct ConnectFlow {
     /// (request access / pair with PIN). (A pinned discovered host connects silently inside
     /// `connect`.)
     func connectDiscovered(_ d: DiscoveredHost) {
-        guard !model.isBusy, !life.fetching else { return }
+        guard !model.isBusy, life.asking == nil else { return }
         let host = save(d)
         if d.allowsTofu {
             connect(host, allowTofu: true)
@@ -576,22 +602,6 @@ struct ConnectFlow {
         let host = StoredHost(advert: d)
         store.add(host)
         return host
-    }
-
-    /// The console Pair screen's "Request access" on a saved host: keep its pin, else take
-    /// the one its advert carries.
-    func consoleRequestAccess(_ host: StoredHost) {
-        requestAccess(
-            ApprovalRequest(
-                host: host,
-                advertisedFingerprint: host.pinnedSHA256 ?? advertisedFingerprint(for: host)))
-    }
-
-    /// The same on a host the console only saw advertised: saved first, as a tap on it would.
-    func requestAccessDiscovered(_ d: DiscoveredHost) {
-        guard !model.isBusy else { return }
-        requestAccess(
-            ApprovalRequest(host: save(d), advertisedFingerprint: pinFingerprint(d.fingerprintHex)))
     }
 
     /// The certificate fingerprint a live mDNS advert carries for this saved host (advisory — see

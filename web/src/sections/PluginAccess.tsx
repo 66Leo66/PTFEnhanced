@@ -14,6 +14,7 @@ import { type FC, useId, useState } from "react";
 import { useGetEmulators } from "@/api/gen/emulators/emulators";
 import type { AccessWalk } from "@/api/gen/model/accessWalk";
 import type { DecideRequest } from "@/api/gen/model/decideRequest";
+import type { EmulatorStatus } from "@/api/gen/model/emulatorStatus";
 import type { PluginAccessSnapshot } from "@/api/gen/model/pluginAccessSnapshot";
 import {
 	getGetPluginAccessQueryKey,
@@ -33,6 +34,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
+import { apiErrorMessage } from "@/lib/errors";
 import { usePerson } from "@/lib/person";
 import { isStringArray, useLocalPref } from "@/lib/prefs";
 import { cn } from "@/lib/utils";
@@ -61,7 +63,36 @@ export const usePluginAccess = () => {
 	const [allowing, setAllowing] = useState<{
 		plugin: string;
 		paths: string[];
+		installs: string[];
 	} | null>(null);
+	const emulators = useGetEmulators({
+		query: {
+			enabled: !!access.data?.some((row) =>
+				row.pending.some((p) => p.emulator),
+			),
+		},
+	});
+	// The dialog names an install instead of access, and lists several.
+	const installs = allowing?.installs ?? [];
+	const install = installs[0];
+	const copy =
+		installs.length > 1
+			? {
+					title: m.plugin_access_install_all_confirm_title(),
+					body: m.plugin_access_install_all_confirm_body(),
+					submit: m.plugin_access_install_all(),
+				}
+			: install
+				? {
+						title: m.plugin_access_install_confirm_title({ name: install }),
+						body: m.plugin_access_install_confirm_body({ name: install }),
+						submit: m.plugin_access_install(),
+					}
+				: {
+						title: m.plugin_access_confirm_title(),
+						body: m.plugin_access_confirm_body(),
+						submit: m.plugin_access_allow(),
+					};
 	const run = async (
 		plugin: string,
 		paths: string[],
@@ -87,7 +118,15 @@ export const usePluginAccess = () => {
 		decision: AccessDecision,
 	) => {
 		if (decision === "allow" && !person) {
-			setAllowing({ plugin, paths });
+			// What each path installs first is named now: a row leaves the list once its
+			// install is in, which can be under the open dialog.
+			const installs = paths.flatMap(
+				(path) =>
+					installOf(access.data, plugin, path, (id) =>
+						emulatorName(emulators.data, id),
+					) ?? [],
+			);
+			setAllowing({ plugin, paths, installs });
 			return;
 		}
 		try {
@@ -104,21 +143,37 @@ export const usePluginAccess = () => {
 		<PasswordConfirmDialog
 			open={allowing !== null}
 			id="plugin-access-password"
-			title={m.plugin_access_confirm_title()}
-			body={m.plugin_access_confirm_body()}
-			submitLabel={m.plugin_access_allow()}
-			busyLabel={m.plugin_access_allowing()}
+			title={copy.title}
+			body={copy.body}
+			submitLabel={copy.submit}
+			busyLabel={
+				install ? m.plugin_access_installing() : m.plugin_access_allowing()
+			}
 			failedText={
 				allowing?.paths.some(isPortPath)
 					? m.plugin_access_port_failed()
 					: m.plugin_access_decision_failed()
 			}
 			onSubmit={async (password) => {
-				if (allowing)
-					await run(allowing.plugin, allowing.paths, "allow", password);
+				if (!allowing) return;
+				const { plugin, paths } = allowing;
+				await run(plugin, paths.slice(0, 1), "allow", password);
+				// The first answer proved the password. The host takes seconds to answer each
+				// install, so the rest follow with the dialog closed.
+				run(plugin, paths.slice(1), "allow", password).catch((e) =>
+					toast.error(apiErrorMessage(e) ?? m.plugin_access_decision_failed()),
+				);
 			}}
 			onClose={() => setAllowing(null)}
-		/>
+		>
+			{installs.length > 1 && (
+				<ul className="max-h-60 list-disc space-y-1 overflow-y-auto pl-5 text-sm">
+					{installs.map((name) => (
+						<li key={name}>{name}</li>
+					))}
+				</ul>
+			)}
+		</PasswordConfirmDialog>
 	);
 	return {
 		access,
@@ -127,6 +182,26 @@ export const usePluginAccess = () => {
 		onDecide,
 		dialog,
 	};
+};
+
+/** An emulator's name from the host's list, else its catalog id. */
+const emulatorName = (list: EmulatorStatus[] | undefined, id: string) =>
+	list?.find((e) => e.id === id)?.name ?? id;
+
+/** What a yes on `plugin`'s `path` installs first: an emulator's name, or the cores'. */
+const installOf = (
+	rows: PluginAccessSnapshot[] | undefined,
+	plugin: string,
+	path: string,
+	name: (id: string) => string,
+): string | undefined => {
+	const asked =
+		rows
+			?.find((row) => row.plugin === plugin)
+			?.pending.filter((row) => row.path === path) ?? [];
+	const emulator = asked.find((row) => row.emulator)?.emulator;
+	const cores = asked.flatMap((row) => (row.core ? [row.core] : []));
+	return emulator ? name(emulator) : cores.join(", ") || undefined;
 };
 
 /** A port on this computer as the host spells it in a row and takes it in a decision. */
@@ -220,7 +295,8 @@ const Mode: FC<{ write: boolean; files?: boolean }> = ({ write, files }) => (
 	</span>
 );
 
-/** A folder whose access is still changing, which takes minutes on a large Windows folder. */
+/** A folder whose access is still changing, which takes minutes on a large Windows folder, or
+ * the install a row asked for, with its download once its size is known. */
 const WalkLine: FC<{ walk: AccessWalk; named?: boolean }> = ({
 	walk,
 	named,
@@ -229,9 +305,13 @@ const WalkLine: FC<{ walk: AccessWalk; named?: boolean }> = ({
 		<Spinner className="size-3.5 shrink-0" />
 		<span className="min-w-0 break-all">
 			{named && <span className="font-mono">{walk.path} </span>}
-			{walk.removing
-				? m.plugin_access_walk_back({ seconds: walk.seconds })
-				: m.plugin_access_walk({ seconds: walk.seconds })}
+			{walk.installing
+				? walk.percent != null
+					? m.plugin_access_walk_download({ percent: walk.percent })
+					: m.plugin_access_walk_install({ seconds: walk.seconds })
+				: walk.removing
+					? m.plugin_access_walk_back({ seconds: walk.seconds })
+					: m.plugin_access_walk({ seconds: walk.seconds })}
 		</span>
 	</div>
 );
@@ -251,8 +331,6 @@ export const PendingAccess: FC<{
 	const emulators = useGetEmulators({
 		query: { enabled: access.pending.some((row) => !!row.emulator) },
 	});
-	const emulatorName = (id: string) =>
-		emulators.data?.find((e) => e.id === id)?.name ?? id;
 	// The host answers a folder, not a row: a yes on RetroArch's cores folder installs every
 	// core asked for there, so the rows on one folder show as one.
 	const rows = [
@@ -264,6 +342,14 @@ export const PendingAccess: FC<{
 		);
 	const walkAt = (path: string) =>
 		access.walks?.find((walk) => walk.path === path);
+	const failedAt = (path: string) =>
+		access.failed?.find((failure) => failure.path === path);
+	// One yes for every row at once: the folders when all are read-only, else the installs
+	// not yet running.
+	const installs = rows.filter(
+		(row) => (row.emulator || row.core) && !walkAt(row.path),
+	);
+	const all = allowAll ? rows : installs.length > 1 ? installs : [];
 	const [asked, setAsked] = useState<string>();
 	return (
 		<div className="mt-3 space-y-2 border-t pt-3">
@@ -300,7 +386,10 @@ export const PendingAccess: FC<{
 														name: cores.join(", "),
 													})
 												: m.plugin_access_install_emulator({
-														name: emulatorName(row.emulator ?? ""),
+														name: emulatorName(
+															emulators.data,
+															row.emulator ?? "",
+														),
 													})}
 										</div>
 										<div className="break-all font-mono text-xs text-muted-foreground">
@@ -347,8 +436,15 @@ export const PendingAccess: FC<{
 										</div>
 										{row.spelled && (
 											<div className="break-all text-xs text-muted-foreground">
-												{m.plugin_access_via_link({ path: row.spelled })}
+												{row.network
+													? m.plugin_access_via_drive({ path: row.spelled })
+													: m.plugin_access_via_link({ path: row.spelled })}
 											</div>
+										)}
+										{row.network && (
+											<p className="text-xs text-muted-foreground">
+												{m.plugin_access_network_note()}
+											</p>
 										)}
 										<Mode write={row.write} files={row.files} />
 									</>
@@ -360,6 +456,16 @@ export const PendingAccess: FC<{
 								)}
 							</div>
 						</div>
+						{failedAt(row.path) && !walkAt(row.path) && (
+							<p className="mt-2 break-words text-xs text-destructive">
+								{m.plugin_access_install_failed({
+									name:
+										cores.join(", ") ||
+										emulatorName(emulators.data, row.emulator ?? ""),
+									cause: failedAt(row.path)?.error ?? "",
+								})}
+							</p>
+						)}
 						{walkAt(row.path) ? (
 							<div className="mt-2">
 								<WalkLine walk={walkAt(row.path) as AccessWalk} />
@@ -395,7 +501,7 @@ export const PendingAccess: FC<{
 					</div>
 				);
 			})}
-			{allowAll && (
+			{all.length > 0 && (
 				<div className="flex justify-end">
 					<Button
 						size="sm"
@@ -403,12 +509,14 @@ export const PendingAccess: FC<{
 						disabled={busy}
 						onClick={() =>
 							onDecide(
-								access.pending.map((row) => row.path),
+								all.map((row) => row.path),
 								"allow",
 							)
 						}
 					>
-						{m.plugin_access_allow_all()}
+						{allowAll
+							? m.plugin_access_allow_all()
+							: m.plugin_access_install_all()}
 					</Button>
 				</div>
 			)}
@@ -417,44 +525,58 @@ export const PendingAccess: FC<{
 };
 
 /** The operator's own way to let a plugin reach a server on this computer: a port and Allow,
- * with no request from the plugin. The host refuses a port of its own. */
+ * with no request from the plugin. Folded like the row's other access lines until asked for.
+ * The host refuses a port of its own. */
 export const AllowPort: FC<{ busy: boolean; onDecide: DecideAccess }> = ({
 	busy,
 	onDecide,
 }) => {
 	const id = useId();
+	const [open, setOpen] = useState(false);
 	const [value, setValue] = useState("");
 	const port = Number(value);
 	const valid = Number.isInteger(port) && port >= 1 && port <= 65535;
 	return (
-		<form
-			className="mt-1 flex flex-wrap items-center gap-2 text-xs"
-			onSubmit={(e) => {
-				e.preventDefault();
-				if (!valid) return;
-				onDecide([portPath(port)], "allow");
-				setValue("");
-			}}
-		>
-			<label htmlFor={id} className="text-muted-foreground">
-				{m.plugin_access_port_add()}
-			</label>
-			<Input
-				id={id}
-				inputMode="numeric"
-				className="h-7 w-24"
-				value={value}
-				onChange={(e) => setValue(e.target.value.replace(/\D/g, ""))}
-			/>
-			<Button
-				type="submit"
-				size="sm"
-				variant="outline"
-				disabled={busy || !valid}
+		<div className="mt-1">
+			<button
+				type="button"
+				aria-expanded={open}
+				onClick={() => setOpen((v) => !v)}
+				className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
 			>
-				{m.plugin_access_allow()}
-			</Button>
-		</form>
+				<ChevronRight
+					className={cn("size-3.5 transition-transform", open && "rotate-90")}
+				/>
+				{m.plugin_access_port_add()}
+			</button>
+			{open && (
+				<form
+					className="mt-2 flex items-center gap-2 pl-5"
+					onSubmit={(e) => {
+						e.preventDefault();
+						if (!valid) return;
+						onDecide([portPath(port)], "allow");
+						setValue("");
+						setOpen(false);
+					}}
+				>
+					<label htmlFor={id} className="sr-only">
+						{m.plugin_access_port_add()}
+					</label>
+					{/* `!`: the field's own height is a theme token a plain class does not displace. */}
+					<Input
+						id={id}
+						inputMode="numeric"
+						className="h-8! w-24 font-mono"
+						value={value}
+						onChange={(e) => setValue(e.target.value.replace(/\D/g, ""))}
+					/>
+					<Button type="submit" size="sm" disabled={busy || !valid}>
+						{m.plugin_access_allow()}
+					</Button>
+				</form>
+			)}
+		</div>
 	);
 };
 
@@ -500,6 +622,12 @@ export const RecordedAccess: FC<{
 							<div className="min-w-0 flex-1">
 								<span className="break-all font-mono">{grant.path}</span>{" "}
 								<Mode write={grant.write} files={grant.files} />
+								{grant.network && (
+									<span className="text-xs text-muted-foreground">
+										{" · "}
+										{m.plugin_access_network_grant()}
+									</span>
+								)}
 							</div>
 							<Button
 								variant="ghost"

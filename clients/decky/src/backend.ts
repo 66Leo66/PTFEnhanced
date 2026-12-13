@@ -24,6 +24,7 @@ export interface DiscoveredHost {
   addr: string;
   port: number;
   fp: string; // advertised cert fingerprint (lowercase hex); "" when not advertised
+  pq?: string; // the host's ML-DSA-87 fingerprint; "" from an older host, absent from an older client
   pair: string; // the HOST's policy: "required" | "optional"
   id: string; // the host's advertised stable id; "" when not advertised
   mgmt: number; // management-API port; 0 = not advertised
@@ -52,6 +53,7 @@ export interface SavedHost {
   addr: string;
   port: number;
   fp_hex: string; // "" for a placeholder saved by address with no pin yet
+  pq_pin?: string; // the ML-DSA-87 pin saved for the host; "" before a rollover, absent from an older client
   paired: boolean;
   mac: string[];
   os: string;
@@ -122,7 +124,7 @@ export interface HostProfile {
   display_name: string;
   accent?: string | null;
   owner: boolean;
-  /** The one line under it: `Steam sign-in once`, `In use by Ben's Apple TV`. */
+  /** The one line under it: `Sign in to Steam on the first stream`, `In use by Ben's Apple TV`. */
   note?: string | null;
   /** Its picture as a data URL. A client older than this field sends none. */
   picture?: string | null;
@@ -160,8 +162,8 @@ export interface UpdateInfo {
   client_update_available: boolean;
   client_current: string; // installed client commit (flatpak) or version (native)
   client_latest: string; // newest client commit (flatpak) or version (native)
-  // "flatpak" | "apt" | "dnf" | "pacman" | "rpm-ostree" | "sysext" | "steamos-source" | "nix" |
-  // "source" | "" (`InstallKind::as_str` in pf-update-check).
+  // "flatpak" | "apt" | "dnf" | "zypper" | "pacman" | "rpm-ostree" | "sysext" |
+  // "steamos-source" | "nix" | "source" | "" (`InstallKind::as_str` in pf-update-check).
   client_install: string;
   // Who can perform the update: "flatpak" (this plugin runs it), "helper" (the client drives the
   // packaged root helper), "none" (nothing here can — show `client_command`).

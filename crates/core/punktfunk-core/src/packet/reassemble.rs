@@ -21,7 +21,7 @@ use crate::error::Result;
 use crate::fec::ErasureCoder;
 use crate::session::{Frame, FramePart};
 use crate::stats::StatsCounters;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 /// Incomplete-frame fuse: capture time behind the newest pts. Time, not index count —
 /// 4 frames is 66 ms at 60 fps and 33 ms at 120 fps, inside Wi-Fi retry/reorder.
@@ -82,7 +82,7 @@ struct FrameBuf {
     /// Whole data region. Shards copy to their final offset; FEC writes only the holes;
     /// a partial zeroes what never arrived. On completion it is [`Frame::data`].
     buf: AuBuf,
-    blocks: HashMap<u16, BlockState>,
+    blocks: FxHashMap<u16, BlockState>,
     /// Blocks reconstructed into `buf`. A failed block never counts; the frame ages out.
     blocks_ok: usize,
     /// A block's last shard arrived and parity could not close it. Reported once.
@@ -135,11 +135,11 @@ impl ReassemblerLimits {
 /// [`VIDEO_CAP_PROBE_SEQ`]: crate::quic::VIDEO_CAP_PROBE_SEQ
 #[derive(Default)]
 struct ReassemblyWindow {
-    frames: HashMap<u32, FrameBuf>,
+    frames: FxHashMap<u32, FrameBuf>,
     /// Terminated frame indices (emitted or abandoned) so a straggler cannot resurrect
     /// them, each with what it still lacked ([`Done`]). Pruned with `frames` to
     /// [`REORDER_WINDOW`].
-    completed: HashMap<u32, Done>,
+    completed: FxHashMap<u32, Done>,
     /// Loss-window anchor `(frame_index, capture pts)`. Incomplete frames die once they
     /// sit [`LOSS_WINDOW_NS`] behind this pts or [`HARD_LOSS_WINDOW`] indices.
     newest_frame: Option<(u32, u64)>,
@@ -220,8 +220,8 @@ pub struct Reassembler {
     /// packet seeds it.
     pts_ref_us: Option<i64>,
     /// Opt-in: emit [`USER_FLAG_CHUNK_ALIGNED`] frames that cannot complete instead of
-    /// dropping them: aged out, overtaken by a newer frame, or released. One that went up
-    /// without its head block is still a dropped frame.
+    /// dropping them: aged out, overtaken by a newer frame, or released. One without its
+    /// head block is dropped all the same.
     deliver_partial: bool,
     /// Newest parked partial (newest-wins; partials are lossy).
     pending_partial: Option<Frame>,
@@ -331,6 +331,11 @@ impl Reassembler {
 
     pub fn take_partial(&mut self) -> Option<Frame> {
         self.pending_partial.take()
+    }
+
+    /// A partial is parked for [`Self::take_partial`].
+    pub fn partial_pending(&self) -> bool {
+        self.pending_partial.is_some()
     }
 
     /// The frame a NACK is out for: a newer frame does not hand it up, since its resend may
@@ -611,7 +616,7 @@ impl Reassembler {
                     next_part_block: 0,
                     delivered_shards: 0,
                     buf: AuBuf::take(memory, buf_len),
-                    blocks: HashMap::new(),
+                    blocks: FxHashMap::default(),
                     blocks_ok: 0,
                     short_tail: false,
                 })
@@ -857,6 +862,11 @@ impl Reassembler {
     /// Video frame `frame_index` is still being reassembled: neither emitted nor abandoned.
     pub fn frame_in_flight(&self, frame_index: u32) -> bool {
         self.video.frames.contains_key(&frame_index)
+    }
+
+    /// The wire flags of in-flight video frame `frame_index`.
+    pub fn flags_in_flight(&self, frame_index: u32) -> Option<u32> {
+        self.video.frames.get(&frame_index).map(|f| f.user_flags)
     }
 
     /// The shards an in-flight video frame still lacks, at most `max`: its missing data
@@ -1165,11 +1175,12 @@ fn pin_totals(frame: &mut FrameBuf, g: &Geom) -> Pin {
     Pin::Keep
 }
 
-/// Hand `f` up through `sink` (newest-wins) when it is chunk-aligned and its size is known:
-/// received shards at their offsets, holes zeroed and counted in `partial_shards_lost`.
-/// `Some(true)` when its head block, the one at base 0, is whole: a picture with patches
-/// missing, not a lost frame. `None` when it is not chunk-aligned or its size is unknown: its
-/// holes are uncounted.
+/// Hand `f` up through `sink` (newest-wins) when it is chunk-aligned, its size is known and
+/// its head block, the one at base 0, is whole: received shards at their offsets, holes
+/// zeroed. `Some(true)` then: a picture with patches missing, not a lost frame.
+/// `Some(false)` without the head: nothing goes up, because a picture without wavelet level 4
+/// is grey over up to half the frame. Either way the holes count in `partial_shards_lost`.
+/// `None` when it is not chunk-aligned or its size is unknown: its holes are uncounted.
 fn hand_up_partial(
     idx: u32,
     f: &mut FrameBuf,
@@ -1182,6 +1193,9 @@ fn hand_up_partial(
         return None;
     }
     StatsCounters::add(&stats.partial_shards_lost, unrepaired(f));
+    if !head_whole(f) {
+        return Some(false);
+    }
     zero_holes(f);
     let mut buf = std::mem::replace(&mut f.buf, Vec::new().into());
     buf.truncate(f.frame_bytes);
@@ -1202,7 +1216,7 @@ fn hand_up_partial(
             new_format: None,
         });
     }
-    Some(head_whole(f))
+    Some(true)
 }
 
 /// Retire an aged-out `f`, handing it up through `sink` when it can go as a partial (whose

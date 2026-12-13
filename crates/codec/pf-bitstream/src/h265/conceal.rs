@@ -1,11 +1,16 @@
 //! Conceal a missing HEVC reference for a decoder that binds references from the bitstream
 //! alone. A stateless backend takes the stand-in [`H265Planner`] chose; VideoToolbox
-//! (macOS 27) reads the RPS itself, and one current entry it does not hold puts its session
-//! into an error state that refuses every later non-IDR picture, the recovery anchor
-//! included. So the slice header is rewritten before submit: `used_by_curr_pic` cleared on
-//! the absent entries and set on the nearest present one. Same header length; a retained
-//! (Foll) entry the decoder lacks is tolerated; an intra-refresh wave then sweeps the
-//! garbage base clean.
+//! (macOS 27) reads the RPS itself, and a picture whose reference list reaches one it does
+//! not hold puts its session into an error state that refuses every later non-IDR picture,
+//! the recovery anchor included. So the slice header is rewritten before submit:
+//! `used_by_curr_pic` cleared on the absent entries and set on the nearest present one. Same
+//! header length; an intra-refresh wave then sweeps the garbage base clean.
+//!
+//! A retained (Foll) entry the decoder lacks is tolerated. VideoToolbox also tolerates a
+//! current one that no list reaches, and decodes the picture exact
+//! ([`H265Concealer::tolerating_unreached`]). NVENC's anchor after a late loss is such a
+//! picture: it lists every long-term picture it holds as current and predicts from the kept
+//! one alone.
 
 use std::ops::Range;
 
@@ -17,12 +22,12 @@ use super::{H265Planner, PlanError, PlanWarning};
 /// What the pump does with the access unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Concealment {
-    /// Every current reference is present: decode the AU as it came.
+    /// The decoder holds every picture it needs for this AU: decode it as it came.
     Intact,
-    /// Decode these bytes instead: every current reference names a picture the decoder holds.
+    /// Decode these bytes instead: every reference list is on pictures the decoder holds.
     Rewritten(Vec<u8>),
-    /// No present entry to stand in: keep this AU off the decoder and ask for recovery. The
-    /// concealer forgets it, so the host's anchor on a picture the decoder holds plans intact.
+    /// No rewrite puts the lists on held pictures: keep this AU off the decoder and ask for
+    /// recovery. The concealer forgets it, so the host's anchor on a held picture plans intact.
     Unrecoverable,
 }
 
@@ -31,6 +36,8 @@ pub enum Concealment {
 /// decoded would be "present" for the next rewrite.
 pub struct H265Concealer {
     planner: H265Planner,
+    /// The decoder takes a picture that lists an absent picture no list reaches.
+    unreached_ok: bool,
 }
 
 impl Default for H265Concealer {
@@ -43,7 +50,25 @@ impl H265Concealer {
     pub fn new() -> Self {
         Self {
             planner: H265Planner::new(),
+            unreached_ok: false,
         }
+    }
+
+    /// For a decoder that decodes a picture exact while its RPS lists, as current, a picture
+    /// it lacks and no list reaches. Such a picture passes as it came. Measured for
+    /// VideoToolbox (macOS 27.2) on NVENC's anchors; no other decoder is measured.
+    pub fn tolerating_unreached(mut self) -> Self {
+        self.unreached_ok = true;
+        self
+    }
+
+    /// The decoder cannot take a picture with these warnings as it came.
+    fn damaged(&self, warnings: &[PlanWarning]) -> bool {
+        warnings.iter().any(|w| match w {
+            PlanWarning::MissingReference { .. } => true,
+            PlanWarning::UnusedReferenceMissing { .. } => !self.unreached_ok,
+            PlanWarning::TruncatedAu { .. } | PlanWarning::NonZeroReorder { .. } => false,
+        })
     }
 
     /// The decoder lost an AU this concealer folded: forget the decoding state. Every AU is
@@ -64,11 +89,7 @@ impl H265Concealer {
                 return Concealment::Intact;
             }
         };
-        let missing = plan
-            .warnings
-            .iter()
-            .any(|w| matches!(w, PlanWarning::MissingReference { .. }));
-        if !missing {
+        if !self.damaged(&plan.warnings) {
             return Concealment::Intact;
         }
         let present: Vec<i32> = plan.dpb_refs.iter().map(|r| r.pic_order_cnt).collect();
@@ -104,13 +125,24 @@ impl H265Concealer {
             cursor = range.end;
         }
         out.extend_from_slice(&au[cursor..]);
-        Concealment::Rewritten(out)
+        // The mirror folds what the decoder gets. Only short-term flags move, so a list that
+        // reaches an absent long-term picture still reaches it: no cure.
+        self.planner.restore(before);
+        let before = self.planner.checkpoint();
+        let reached = |w: &PlanWarning| matches!(w, PlanWarning::MissingReference { .. });
+        match self.planner.plan_au(&out) {
+            Ok(plan) if !plan.warnings.iter().any(reached) => Concealment::Rewritten(out),
+            _ => {
+                self.planner.restore(before);
+                Concealment::Unrecoverable
+            }
+        }
     }
 }
 
 /// Rewrite one slice NALU (start code included) so its current short-term references are
 /// present pictures. `None` when the RPS cannot be moved: it lives in the SPS or is
-/// inter-predicted, no present entry exists, or the miss is a long-term entry.
+/// inter-predicted, no present entry exists, or no short-term entry is absent.
 fn rewrite_slice(
     nal: &[u8],
     hdr: &SliceHeader,
@@ -318,7 +350,9 @@ pub(super) fn escape(rbsp: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{opening_idr_au, trail_p, SpsOpts};
+    use super::super::tests::{
+        opening_idr_au, synth_slice, trail_p, wpp_idr_au, wpp_offsets, SliceOpts, SpsOpts,
+    };
     use super::super::H265Planner;
     use super::*;
     use crate::testing::split_h265_aus;
@@ -378,6 +412,35 @@ mod tests {
         assert_eq!(current, vec![0]);
     }
 
+    /// A WPP slice moves the same two flags, and its entry points come through untouched.
+    #[test]
+    fn a_wpp_slice_keeps_its_entry_points() {
+        let mut c = H265Concealer::new();
+        c.conceal(&wpp_idr_au());
+        // POC 1 never arrived; POC 2 names it current and retains the IDR.
+        let au = synth_slice(&SliceOpts {
+            poc_lsb: 2,
+            neg: vec![(0, true), (0, false)],
+            entry_points: Some(wpp_offsets()),
+            ..Default::default()
+        });
+        let Concealment::Rewritten(out) = c.conceal(&au) else {
+            panic!("a missing current reference is rewritten");
+        };
+        assert_eq!(out.len(), au.len());
+        let moved = (0..au.len() * 8)
+            .filter(|&b| read_bit(&au, b) != read_bit(&out, b))
+            .count();
+        assert_eq!(moved, 2, "exactly the two used_by_curr_pic flags move");
+        let mut fresh = H265Planner::new();
+        fresh.plan_au(&wpp_idr_au()).expect("plans");
+        let plan = fresh.plan_au(&out).expect("plans");
+        assert_eq!(
+            plan.slices[0].header.entry_point_offset_minus1[..],
+            wpp_offsets()[..]
+        );
+    }
+
     #[test]
     fn a_flush_holds_every_au_until_the_next_idr() {
         let mut c = H265Concealer::new();
@@ -411,6 +474,46 @@ mod tests {
         assert_eq!(c.conceal(&trail_p(6, &[(0, true)], 1)), Concealment::Intact);
         assert_eq!(c.conceal(&idr()), Concealment::Intact);
         assert_eq!(c.conceal(&trail_p(1, &[(0, true)], 1)), Concealment::Intact);
+    }
+
+    /// NVENC after a late loss: IDR, frame 1 lost, 2–8 chained from it, the anchor 9 on the
+    /// kept long-term picture 0, then 10. The anchor lists the long-term picture 2 and the
+    /// short-term picture 8 as current and reaches neither. Measured on VideoToolbox
+    /// (macOS 27.2): passed as it came, it and every picture after it decode bit-exact.
+    #[test]
+    fn the_nvenc_anchor_passes_with_absent_pictures_listed() {
+        let dropped = include_bytes!("../../tests/vectors/nvenc-ltr-anchor-dropped.h265");
+        let aus = split_h265_aus(dropped);
+        assert_eq!(aus.len(), 10);
+        let mut c = H265Concealer::new().tolerating_unreached();
+        assert_eq!(c.conceal(aus[0]), Concealment::Intact);
+        for au in &aus[1..8] {
+            assert_eq!(c.conceal(au), Concealment::Unrecoverable);
+        }
+        assert_eq!(c.conceal(aus[8]), Concealment::Intact);
+        assert_eq!(c.conceal(aus[9]), Concealment::Intact);
+        // A decoder not measured to take it gets no anchor that lists an absent picture.
+        let mut c = H265Concealer::new();
+        assert_eq!(c.conceal(aus[0]), Concealment::Intact);
+        for au in &aus[1..] {
+            assert_eq!(c.conceal(au), Concealment::Unrecoverable);
+        }
+    }
+
+    /// NVENC under confirmed references, frames 5 and 7 lost. Frames 6 and 8 list the
+    /// long-term picture 5 and reach others: they pass. Frame 9 predicts from 5. Moving its
+    /// short-term flags from 7 to 6 would leave that list on 5, which VideoToolbox answers
+    /// with an error on every later picture, so the frame is held back.
+    #[test]
+    fn a_list_on_an_absent_long_term_picture_is_unrecoverable() {
+        let dropped = include_bytes!("../../tests/vectors/nvenc-ltr-reached-dropped.h265");
+        let aus = split_h265_aus(dropped);
+        assert_eq!(aus.len(), 8);
+        let mut c = H265Concealer::new().tolerating_unreached();
+        for au in &aus[..7] {
+            assert_eq!(c.conceal(au), Concealment::Intact);
+        }
+        assert_eq!(c.conceal(aus[7]), Concealment::Unrecoverable);
     }
 
     /// The Vulkan encoder's intra-refresh smoke (IDR, P1, P2, wave 3–6, P7, anchor 8) with

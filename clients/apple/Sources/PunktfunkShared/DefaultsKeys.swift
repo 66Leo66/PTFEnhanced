@@ -110,6 +110,10 @@ public enum DefaultsKey {
     /// sends. The row shows it as the rate it needs, never as bits per pixel.
     public static let pyrowaveBpp = "punktfunk.pyrowaveBpp"
     public static let micEnabled = "punktfunk.micEnabled"
+    /// The in-stream mic mute as the player last left it, on this device. Not a setting: the mute
+    /// button writes it and a new session with the mic on starts from it, so a player who muted
+    /// does not have to mute again. "Stream microphone" off still sends no mic at all.
+    public static let micMuted = "punktfunk.micMuted"
     /// visionOS: the room places the stream's audio at its window (on, the platform's own
     /// default); off plays the game's mix straight to the ears. This device's, never a preset's.
     public static let spatialAudio = "punktfunk.spatialAudio"
@@ -201,14 +205,10 @@ public enum DefaultsKey {
     /// In-stream shortcuts: one JSON blob parsed by `Shortcuts.parse`. Empty = this platform's
     /// defaults, which read `guideGesture`. Cross-client `shortcuts`, presetable as the whole blob.
     public static let shortcuts = "punktfunk.shortcuts"
-    /// Location-based modifier mapping (a `ModifierLayout` value, default `.mac`): which Windows VK
-    /// each PHYSICAL modifier position forwards to the host. `.mac` keeps ⌥ Option → Alt and
-    /// ⌘ Command → Super/Win (the Apple positions). `.windows` swaps the Alt/Super ROLE between the
-    /// Option and Command keys — preserving side (L/R) — so the key nearest the space bar acts as
-    /// Alt and the next one as the Windows key, matching a Windows keyboard's `Ctrl / ⊞ / Alt` row.
-    /// Only what's FORWARDED changes; client-local shortcuts (⌘⎋ &co.) stay on the physical ⌘ key.
-    /// Read per key event, from the session's settings, at the wire boundary (`InputCapture`).
-    /// Control/Shift never move (same position on both keyboards).
+    /// Location-based modifier mapping (a `ModifierLayout` raw value, default `.mac`): which
+    /// Windows VK each PHYSICAL modifier key forwards to the host. Only what is FORWARDED changes;
+    /// the client's own shortcuts (⌘⎋ and the rest) stay on the physical key. Read per key event,
+    /// from the session's settings, at the wire boundary (`InputCapture`).
     public static let modifierLayout = "punktfunk.modifierLayout"
     /// Send system chords to the host while input is captured — the cross-client
     /// `inhibit_shortcuts`, ON by default. On the SDL clients it is SDL's keyboard grab (Alt+Tab,
@@ -433,7 +433,8 @@ public enum SettingDefault {
 
     /// What Reset removes, so each key reads as its default again: every setting, and the
     /// legacy overlay switch the tier migrates from. Hosts, presets, the default host, the
-    /// last pad, the library's place and the muted VRR notice are records and stay.
+    /// last pad, the last mic mute, the library's place and the muted VRR notice are records and
+    /// stay.
     public static let resetKeys: [String] = [
         DefaultsKey.streamWidth, DefaultsKey.streamHeight, DefaultsKey.streamHz,
         DefaultsKey.matchWindow, DefaultsKey.renderScale, DefaultsKey.videoFit,

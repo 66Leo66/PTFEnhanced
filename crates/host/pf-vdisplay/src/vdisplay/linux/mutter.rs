@@ -62,6 +62,10 @@ const CURSOR_EMBEDDED: u32 = 1;
 /// `RecordVirtual` take the lock while the doomed session still stands.
 static TOPOLOGY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The connector of the first session's virtual monitor, once identified. `None` while a new
+/// first session brings its monitor up. A tablet pin ([`map_tablet`]) maps onto it.
+static STREAMED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 /// Mutter virtual-display driver. Each `create` spins a keepalive thread
 /// that owns the D-Bus sessions behind the virtual monitor.
 pub struct MutterDisplay {
@@ -87,6 +91,8 @@ pub struct MutterDisplay {
     /// The last `create`'s connector (`Meta-N`), set by its session thread once
     /// identified. A joiner records that connector.
     join_name: Option<crate::backend::JoinName>,
+    /// The size the picture has on the client's glass ([`VirtualDisplay::set_display_mm`]).
+    display_mm: Option<(u16, u16)>,
 }
 
 impl MutterDisplay {
@@ -99,6 +105,7 @@ impl MutterDisplay {
             last_slot: None,
             join_live: false,
             join_name: None,
+            display_mm: None,
         })
     }
 }
@@ -125,6 +132,47 @@ impl VirtualDisplay for MutterDisplay {
         self.first_in_group = first;
     }
 
+    /// Not under [`TOPOLOGY_LOCK`]: a new display's session holds it until its monitor shows,
+    /// and the monitor shows only once the registry attaches the capture, after its pass. That
+    /// pass reads the display unnamed and moves nothing; the pass three seconds later reads
+    /// the settled layout.
+    fn heads(&self) -> Result<Vec<crate::monitors::PhysicalMonitor>> {
+        list_monitors()
+    }
+
+    fn placing(&self) -> crate::Placing {
+        crate::Placing::Registry
+    }
+
+    /// One temporary config: each monitor named at its place, the rest where Mutter shows them,
+    /// the whole shifted to start at the origin. Under [`TOPOLOGY_LOCK`], so it reads and
+    /// replaces the layout a session's own config left.
+    fn place_heads(&mut self, moves: &[(String, i32, i32)]) -> Result<()> {
+        // A session that holds the lock waits on its capture, which the registry attaches only
+        // after this pass: waiting here would stall it. The pass three seconds later moves.
+        let _topology = match TOPOLOGY_LOCK.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                bail!("a display's session is changing the layout")
+            }
+        };
+        on_own_runtime(async {
+            let dc = display_config().await?;
+            let state = get_state(&dc).await?;
+            let config = moved_config(&state, moves);
+            let none = HashMap::<String, Value<'static>>::new();
+            let applied: zbus::Result<()> = (dc.call(
+                "ApplyMonitorsConfig",
+                &(state.0, APPLY_TEMPORARY, config, none),
+            ))
+            .await;
+            applied.context("DisplayConfig.ApplyMonitorsConfig (place monitors)")?;
+            settle_topology(Some(&dc), None).await;
+            Ok(())
+        })
+    }
+
     /// Also reports the slot `create` will resolve for this device, read without taking one, so
     /// a reuse and the same-client retire know whose display this is before any create.
     /// `per-client-mode` keys on a mode only `create` has; the 0x0 peek finds none there.
@@ -134,8 +182,20 @@ impl VirtualDisplay for MutterDisplay {
         self.last_slot = crate::identity::peek_slot(fingerprint, (0, 0), default);
     }
 
+    fn client_identity(&self) -> Option<[u8; 32]> {
+        self.client_fp
+    }
+
     fn set_topology(&mut self, topology: Option<crate::policy::Topology>) {
         self.topology = topology;
+    }
+
+    fn start_scale(&self, px: (u32, u32), mm: Option<(u16, u16)>) -> f64 {
+        crate::panel_scale::for_panel(px, mm).unwrap_or(1.0)
+    }
+
+    fn set_display_mm(&mut self, mm: Option<(u16, u16)>) {
+        self.display_mm = mm;
     }
 
     fn topology(&self) -> Option<crate::policy::Topology> {
@@ -175,7 +235,7 @@ impl VirtualDisplay for MutterDisplay {
         &mut self,
         name: &str,
         _node_id: u32,
-    ) -> Result<Option<crate::backend::SessionCastParts>> {
+    ) -> Result<Option<crate::backend::SessionCast>> {
         Ok(Some(
             stream_existing_output(name, self.hw_cursor)?.into_cast(),
         ))
@@ -194,11 +254,10 @@ impl VirtualDisplay for MutterDisplay {
             (mode.width, mode.height),
             crate::policy::Identity::Shared,
         );
-        // What the desktop last settled on for this device, else what the operator set for
-        // it (§6.3 P2). Learned beats configured: once someone has scaled the screen by
-        // hand, that is the answer, and Mutter mints a fresh EDID serial every session so
-        // its own monitors.xml never rematches to say so.
-        let remembered_scale = crate::identity::scales()
+        // The scale someone gave this device's screen by hand in the desktop, else the one
+        // the operator set for the device, else the one that fits the client's glass. Mutter
+        // mints a fresh EDID serial every session, so its monitors.xml never brings one back.
+        let saved = crate::identity::scales()
             .lock()
             .unwrap()
             .get(&scale_key)
@@ -207,8 +266,11 @@ impl VirtualDisplay for MutterDisplay {
                     .get()
                     .scale_for(crate::policy::fp_hex(self.client_fp).as_deref())
             });
+        let fits = crate::panel_scale::for_panel((mode.width, mode.height), self.display_mm);
+        let remembered_scale = saved.or(fits);
         if let Some(scale) = remembered_scale {
-            tracing::info!(scale, "mutter: reapplying the client's saved display scale");
+            let fitted = saved.is_none();
+            tracing::info!(scale, fitted, "mutter: starting the client's screen scaled");
         }
         let (setup_tx, setup_rx) = std::sync::mpsc::channel::<Result<Reported, String>>();
         let stop = Arc::new(AtomicBool::new(false));
@@ -223,6 +285,9 @@ impl VirtualDisplay for MutterDisplay {
         let topology = self.topology;
         let join_name = crate::backend::JoinName::default();
         self.join_name = Some(join_name.clone());
+        if first_in_group {
+            *streamed() = None;
+        }
         thread::Builder::new()
             .name("punktfunk-mutter-vout".into())
             .spawn(move || {
@@ -357,17 +422,10 @@ fn session_thread(
         use crate::policy::Topology;
         let topo = crate::create_topology(topology, client_fp);
         let topo_policy = matches!(topo, Topology::Primary | Topology::Exclusive);
-        // Only the first display of the group applies topology. A later
-        // sibling extends: Mutter connectors are un-nameable, so a config
-        // that keeps every group virtual cannot be built. Skipping is the
-        // safe choice; APPLY_TEMPORARY revert of the first is residual.
+        // Only the first display of the group applies the topology. Mutter lays a new set of
+        // monitors out from scratch, lighting monitors the topology turned off, so a later
+        // display re-applies the layout from before its RecordVirtual, itself at the row's end.
         let want_config = first_in_group && topo_policy;
-        if topo_policy && !first_in_group {
-            tracing::info!(
-                "mutter: joining an existing display group — extending (the first session owns the \
-                 exclusive/primary topology)"
-            );
-        }
         let exclusive = matches!(topo, Topology::Exclusive);
         // Pre-virtual snapshot: the new connector is "present now, absent
         // then". Taken even when we will not touch topology (scale
@@ -450,8 +508,27 @@ fn session_thread(
                                 "mutter: virtual output not made primary — streaming continues, but the desktop may render on the physical monitor"
                             ),
                         }
+                    } else if topo_policy {
+                        let build = |vmode: &str, size, scale| {
+                            beside_config(&pre, &state, &vconn, vmode, size, scale)
+                        };
+                        let what = "place a further screen";
+                        match apply_virtual(&dc, mode, &state, &vconn, remembered_scale, what, build)
+                            .await
+                        {
+                            Ok(()) => tracing::info!(
+                                "mutter: further screen added at the end of the row, the rest kept"
+                            ),
+                            Err(e) => tracing::warn!(
+                                error = %format!("{e:#}"),
+                                "mutter: further screen left where Mutter put it — monitors the topology turned off may be lit"
+                            ),
+                        }
                     }
                     let _ = join_name.set(vconn.clone());
+                    if first_in_group {
+                        *streamed() = Some(vconn.clone());
+                    }
                     tracked = Some((dc, pre, vconn));
                 }
                 Err(e) => tracing::warn!(
@@ -500,8 +577,13 @@ fn session_thread(
         let _topology_guard = TOPOLOGY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = session.rd_session.call_method("Stop", &()).await;
         let vconn = tracked.as_ref().map(|(_, _, v)| v.clone());
-        // APPLY_TEMPORARY revert waits on this DisplayConfig proxy
-        // closing. Drop ours, then observe settle on a fresh connection.
+        let mut current = streamed();
+        if current.is_some() && *current == vconn {
+            *current = None;
+        }
+        drop(current);
+        // Mutter lays the remaining monitors out again once this one is
+        // gone. Drop ours, then observe settle on a fresh connection.
         drop(tracked);
         drop(session);
         settle_topology(None, vconn.as_deref()).await;
@@ -616,6 +698,7 @@ pub(crate) fn stream_existing_output(
         // and Mutter honours it, so there is nothing to report back.
         cursor_mode: None,
         keepalive: Box::new(guard),
+        deferred: None,
     })
 }
 
@@ -904,9 +987,8 @@ async fn connect(
     Ok(session)
 }
 
-// Promote the RecordVirtual output via DisplayConfig.ApplyMonitorsConfig.
-// Applied APPLY_TEMPORARY — Mutter reverts when the virtual monitor
-// disappears and our DisplayConfig connection closes. Never re-assert
+// Promote the RecordVirtual output via DisplayConfig.ApplyMonitorsConfig, APPLY_TEMPORARY: a
+// config Mutter keeps until the set of monitors changes, then lays out again. Never re-assert
 // the layout on teardown: that ApplyMonitorsConfig SIGSEGVs gnome-shell.
 
 /// `GetCurrentState` reply shapes (Mutter DisplayConfig XML):
@@ -1121,8 +1203,7 @@ fn pick_virtual<'a>(fresh: &[&'a MonitorInfo], mode: Mode) -> Option<&'a Monitor
 
 /// Make the virtual output primary — sole (`exclusive`: physicals
 /// disabled) or with physicals kept as secondaries — so focus stays on
-/// the streamed surface. Applied at `remembered_scale` (validated against
-/// supported scales; 1.0 if none). Reverted by Mutter (APPLY_TEMPORARY).
+/// the streamed surface, at the scale [`apply_virtual`] picks.
 async fn make_virtual_primary(
     dc: &zbus::Proxy<'_>,
     mode: Mode,
@@ -1132,23 +1213,35 @@ async fn make_virtual_primary(
     exclusive: bool,
     remembered_scale: Option<f64>,
 ) -> Result<()> {
-    let vmode = state
-        .1
-        .iter()
-        .find(|m| m.0 .0 == vconn)
-        .and_then(|m| {
-            m.1.iter()
-                .find(|md| md.1 == mode.width as i32 && md.2 == mode.height as i32)
-                .map(|md| md.0.clone())
-        })
-        .or_else(|| current_mode(state, vconn).map(|(id, _, _)| id));
-    let Some(vmode) = vmode else {
+    // Exclusive: virtual alone. Primary: virtual at (0,0) plus physicals as secondaries.
+    // Headless, the two are identical.
+    let build = |vmode: &str, (w, _): (i32, i32), scale| {
+        if exclusive {
+            build_exclusive_config(state, vconn, vmode, w, scale)
+        } else {
+            build_primary_keeping_physicals(pre, state, vconn, vmode, w, scale)
+        }
+    };
+    let what = "set virtual primary";
+    apply_virtual(dc, mode, state, vconn, remembered_scale, what, build).await
+}
+
+/// Apply `build`'s config, given the new virtual monitor `vconn`'s mode id, its size and its
+/// scale. The scale is `remembered_scale` snapped to whole pixels, else the one Mutter derived
+/// from RecordVirtual's preferred scale; older Mutter stays at 1.0. A remembered scale Mutter
+/// refuses is retried at the derived one.
+async fn apply_virtual(
+    dc: &zbus::Proxy<'_>,
+    mode: Mode,
+    state: &CurrentState,
+    vconn: &str,
+    remembered_scale: Option<f64>,
+    what: &str,
+    build: impl Fn(&str, (i32, i32), f64) -> Vec<ApplyLogical>,
+) -> Result<()> {
+    let Some((vmode, w, h)) = virtual_mode(state, vconn, mode) else {
         bail!("virtual monitor {vconn} has no usable mode yet");
     };
-    // Prefer the scale Mutter derived from RecordVirtual preferred-scale;
-    // do not force 1.0 (that clobbers it). Older Mutter stays at 1.0:
-    // snap to an integral logical size (no supported-scales on virtuals)
-    // and retry at derived if the apply is rejected.
     let derived = logical_scale(state, vconn)
         .filter(|s| s.is_finite() && *s > 0.0)
         .unwrap_or(1.0);
@@ -1159,13 +1252,7 @@ async fn make_virtual_primary(
         _ => derived,
     };
     loop {
-        // Exclusive: virtual alone. Primary: virtual at (0,0) plus
-        // physicals as secondaries. Headless, the two are identical.
-        let config = if exclusive {
-            build_exclusive_config(state, vconn, &vmode, mode.width as i32, scale)
-        } else {
-            build_primary_keeping_physicals(pre, state, vconn, &vmode, mode.width as i32, scale)
-        };
+        let config = build(&vmode, (w, h), scale);
         let res: zbus::Result<()> = dc
             .call(
                 "ApplyMonitorsConfig",
@@ -1189,10 +1276,165 @@ async fn make_virtual_primary(
                 scale = derived;
             }
             Err(e) => {
-                return Err(e).context("DisplayConfig.ApplyMonitorsConfig (set virtual primary)")
+                return Err(e)
+                    .with_context(|| format!("DisplayConfig.ApplyMonitorsConfig ({what})"))
             }
         }
     }
+}
+
+/// The mode id and size to give the new virtual monitor `vconn`: the one of `mode`'s size,
+/// else its current one.
+fn virtual_mode(state: &CurrentState, vconn: &str, mode: Mode) -> Option<(String, i32, i32)> {
+    let (w, h) = (mode.width as i32, mode.height as i32);
+    let listed = state.1.iter().find(|m| m.0 .0 == vconn).and_then(|m| {
+        m.1.iter()
+            .find(|md| md.1 == w && md.2 == h)
+            .map(|md| (md.0.clone(), w, h))
+    });
+    listed.or_else(|| current_mode(state, vconn))
+}
+
+/// A monitor's size in layout units: its mode `(w, h)` turned by `transform`, over `scale`
+/// unless the layout counts physical pixels (`layout-mode` 2). Mutter rounds the quotient.
+fn layout_size(state: &CurrentState, (w, h): (i32, i32), scale: f64, transform: u32) -> (i32, i32) {
+    let physical = matches!(
+        state.3.get("layout-mode").map(|v| &**v),
+        Some(&Value::U32(2))
+    );
+    let (w, h) = if transform % 2 == 1 { (h, w) } else { (w, h) };
+    let side = |px: i32| {
+        if physical || !(scale.is_finite() && scale > 0.0) {
+            px.max(0)
+        } else {
+            ((f64::from(px) / scale).round() as i32).max(0)
+        }
+    };
+    (side(w), side(h))
+}
+
+/// Shift `logicals` so the leftmost and the topmost sit at 0: Mutter refuses a layout offset
+/// from the origin.
+fn to_origin(logicals: &mut [ApplyLogical]) {
+    let dx = logicals.iter().map(|l| l.0).min().unwrap_or(0);
+    let dy = logicals.iter().map(|l| l.1).min().unwrap_or(0);
+    for l in logicals {
+        (l.0, l.1) = (l.0.saturating_sub(dx), l.1.saturating_sub(dy));
+    }
+}
+
+/// A further screen's config: every logical monitor `pre` showed, as it showed it (a monitor it
+/// had off stays off), and the new virtual monitor `vconn` right of the rightmost one, level
+/// with it. A live virtual monitor no logical monitor holds joins the row too: a config that
+/// leaves one unassigned SIGSEGVs Mutter 50 (GNOME/mutter#5007).
+fn beside_config(
+    pre: &CurrentState,
+    state: &CurrentState,
+    vconn: &str,
+    vmode: &str,
+    vsize: (i32, i32),
+    scale: f64,
+) -> Vec<ApplyLogical> {
+    let live = |c: &str| c != vconn && state.1.iter().any(|m| m.0 .0 == c);
+    let mut logicals: Vec<ApplyLogical> = Vec::new();
+    // The rightmost edge so far, and the top of the monitor that ends there.
+    let mut end: Option<(i32, i32)> = None;
+    let mut reach = |x: i32, y: i32, w: i32| {
+        if end.is_none_or(|(e, _)| x + w > e) {
+            end = Some((x + w, y));
+        }
+    };
+    for l in &pre.2 {
+        let mut size = None;
+        let monitors: Vec<ApplyMon> = (l.5.iter().filter(|spec| live(&spec.0)))
+            .filter_map(|spec| {
+                let c = spec.0.as_str();
+                let (mode, w, h) = if is_virtual_connector(c) {
+                    current_mode(state, c)?
+                } else {
+                    physical_keep_mode(pre, state, c)?
+                };
+                size.get_or_insert((w, h));
+                let props = kept_monitor_props(pre, c).or_else(|| kept_monitor_props(state, c));
+                Some((c.to_string(), mode, props.unwrap_or_default()))
+            })
+            .collect();
+        let Some(size) = size else {
+            continue;
+        };
+        reach(l.0, l.1, layout_size(state, size, l.2, l.3).0);
+        logicals.push((l.0, l.1, l.2, l.3, l.4, monitors));
+    }
+    let held =
+        |logicals: &[ApplyLogical], c: &str| logicals.iter().any(|l| l.5.iter().any(|m| m.0 == c));
+    let mut joining = vec![(vconn.to_string(), vmode.to_string(), vsize, scale)];
+    for m in &state.1 {
+        let c = &m.0 .0;
+        if is_virtual_connector(c) && live(c) && !held(&logicals, c) {
+            if let Some((mode, w, h)) = current_mode(state, c) {
+                joining.push((
+                    c.clone(),
+                    mode,
+                    (w, h),
+                    logical_scale(state, c).unwrap_or(1.0),
+                ));
+            }
+        }
+    }
+    for (conn, mode, size, scale) in joining {
+        let (x, y) = end.unwrap_or((0, 0));
+        let w = layout_size(state, size, scale, 0).0;
+        end = Some((x + w, y));
+        logicals.push((x, y, scale, 0, false, vec![(conn, mode, HashMap::new())]));
+    }
+    if !logicals.iter().any(|l| l.4) {
+        logicals[0].4 = true;
+    }
+    to_origin(&mut logicals);
+    logicals
+}
+
+/// Every logical monitor `state` shows, at its place but those holding a monitor `moves`
+/// names, at theirs, then shifted so the top-left is the origin. Each monitor keeps its mode
+/// and properties.
+fn moved_config(state: &CurrentState, moves: &[(String, i32, i32)]) -> Vec<ApplyLogical> {
+    let mut logicals: Vec<ApplyLogical> = (state.2.iter())
+        .map(|l| {
+            let named = |n: &String| l.5.iter().any(|spec| spec.0 == *n);
+            let to = moves
+                .iter()
+                .find(|(n, ..)| named(n))
+                .map(|&(_, x, y)| (x, y));
+            let (x, y) = to.unwrap_or((l.0, l.1));
+            let monitors = (l.5.iter())
+                .filter_map(|spec| {
+                    let (mode, ..) = current_mode(state, &spec.0)?;
+                    let props = kept_monitor_props(state, &spec.0).unwrap_or_default();
+                    Some((spec.0.clone(), mode, props))
+                })
+                .collect();
+            (x, y, l.2, l.3, l.4, monitors)
+        })
+        .collect();
+    logicals.retain(|l| !l.5.is_empty());
+    to_origin(&mut logicals);
+    logicals
+}
+
+/// Run `work` to completion on a runtime of its own thread: a caller inside the host's async
+/// runtime (the console's settings save re-aims the input anchor) cannot `block_on` there.
+fn on_own_runtime<T: Send>(work: impl std::future::Future<Output = Result<T>> + Send) -> Result<T> {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("build tokio runtime (DisplayConfig)")?
+                .block_on(work)
+        })
+        .join()
+        .unwrap_or_else(|_| Err(anyhow!("DisplayConfig thread panicked")))
+    })
 }
 
 /// Snap `want` to a scale that gives the mode an integral logical size.
@@ -1265,22 +1507,7 @@ fn keep_head_layout(
 /// is logical-monitor space (`state.2`); a monitor absent from every
 /// logical monitor is disabled and reported at the origin, not dropped.
 pub(crate) fn list_monitors() -> Result<Vec<crate::monitors::PhysicalMonitor>> {
-    // On its own thread: a caller inside the host's async runtime (the console's settings
-    // save re-aims the input anchor) cannot `block_on` where it stands.
-    let state = std::thread::scope(|s| {
-        s.spawn(|| {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .context("build tokio runtime (monitor enumeration)")?;
-            rt.block_on(async {
-                let dc = display_config().await?;
-                get_state(&dc).await
-            })
-        })
-        .join()
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("monitor enumeration thread panicked")))
-    })?;
+    let state = current_state()?;
     let mut out: Vec<_> = state
         .1
         .iter()
@@ -1293,6 +1520,8 @@ pub(crate) fn list_monitors() -> Result<Vec<crate::monitors::PhysicalMonitor>> {
             let (w, h, refresh) = current_mode_full(&state, connector)
                 .map(|(_id, w, h, hz)| (w.max(0) as u32, h.max(0) as u32, (hz * 1000.0) as u32))
                 .unwrap_or((0, 0, 0));
+            let px = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
+            let extent = logical.map(|l| layout_size(&state, (px(w), px(h)), l.2, l.3));
             crate::monitors::PhysicalMonitor {
                 connector: connector.clone(),
                 description: crate::monitors::describe(vendor, product, connector),
@@ -1304,6 +1533,7 @@ pub(crate) fn list_monitors() -> Result<Vec<crate::monitors::PhysicalMonitor>> {
                 scale: logical.map(|l| l.2).filter(|s| *s > 0.0).unwrap_or(1.0),
                 primary: logical.map(|l| l.4).unwrap_or(false),
                 enabled: logical.is_some(),
+                extent,
                 // Our RecordVirtual outputs are `Meta-N`; the console draws each once.
                 managed: is_virtual_connector(connector),
             }
@@ -1311,6 +1541,82 @@ pub(crate) fn list_monitors() -> Result<Vec<crate::monitors::PhysicalMonitor>> {
         .collect();
     out.sort_by_key(|m| (m.x, m.y, m.connector.clone()));
     Ok(out)
+}
+
+/// GetCurrentState on a short-lived connection, on [`on_own_runtime`].
+fn current_state() -> Result<CurrentState> {
+    on_own_runtime(async {
+        let dc = display_config().await?;
+        get_state(&dc).await
+    })
+}
+
+fn streamed() -> std::sync::MutexGuard<'static, Option<String>> {
+    STREAMED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Maps the tablet `vendor:product` onto the monitor `head` names, else onto [`STREAMED`],
+/// waiting as long as a session waits for its connector. Writes GNOME's tablet `output` key:
+/// Mutter follows it live, for a device added later too, and keeps it in dconf.
+pub(crate) fn map_tablet(vendor: u16, product: u16, head: Option<&str>) -> Result<Option<String>> {
+    let connector = match head {
+        Some(head) => head.to_owned(),
+        None => {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            loop {
+                if let Some(c) = streamed().clone() {
+                    break c;
+                }
+                if Instant::now() >= deadline {
+                    bail!("no streamed monitor was identified within 6s");
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    let state = current_state()?;
+    let spec = state
+        .1
+        .iter()
+        .map(|m| &m.0)
+        .find(|spec| spec.0 == connector)
+        .with_context(|| format!("Mutter lists no monitor {connector}"))?;
+    let schema = tablet_settings(vendor, product);
+    let value = output_value(spec);
+    let out = crate::proc::output_within(
+        std::process::Command::new("gsettings").args(["set", &schema, "output", &value]),
+        Duration::from_secs(5),
+    )
+    .context("run gsettings")?;
+    if !out.status.success() {
+        bail!(
+            "gsettings set {schema} output {value}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(Some(connector))
+}
+
+/// GNOME's settings for the tablet `vendor:product`: the relocatable schema at its path.
+fn tablet_settings(vendor: u16, product: u16) -> String {
+    format!(
+        "org.gnome.desktop.peripherals.tablet:/org/gnome/desktop/peripherals/tablets/\
+         {vendor:04x}:{product:04x}/"
+    )
+}
+
+/// The `output` key's GVariant text: `[vendor, product, serial, connector]`. Mutter matches
+/// the first three; the connector tells identical monitors apart.
+fn output_value(spec: &MonitorSpec) -> String {
+    let (connector, vendor, product, serial) = spec;
+    let quote = |s: &str| format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"));
+    format!(
+        "[{}, {}, {}, {}]",
+        quote(vendor),
+        quote(product),
+        quote(serial),
+        quote(connector)
+    )
 }
 
 /// The scale the keepalive counts as already persisted: what Mutter shows once setup has
@@ -1549,8 +1855,9 @@ mod tests {
     }
 
     use super::{
-        keep_head_layout, pick_keep_mode, pick_virtual, scale_baseline, shell_pins_modes,
-        snap_integral_scale, HashMap, LogicalMonitor, Mode, MonitorInfo, OwnedValue, Value,
+        keep_head_layout, output_value, pick_keep_mode, pick_virtual, scale_baseline,
+        shell_pins_modes, snap_integral_scale, tablet_settings, HashMap, LogicalMonitor, Mode,
+        MonitorInfo, OwnedValue, Value,
     };
 
     // (id, w, h, refresh, is_current, is_preferred)
@@ -1563,6 +1870,22 @@ mod tests {
         pref: bool,
     ) -> (String, i32, i32, f64, bool, bool) {
         (id.to_string(), w, h, hz, cur, pref)
+    }
+
+    #[test]
+    fn a_tablet_maps_through_its_gnome_settings() {
+        assert_eq!(
+            tablet_settings(0x1209, 0x5046),
+            "org.gnome.desktop.peripherals.tablet:/org/gnome/desktop/peripherals/tablets/1209:5046/"
+        );
+        assert!(tablet_settings(0x0abc, 0x5046).ends_with("/0abc:5046/"));
+        let spec = (
+            "Meta-0".to_string(),
+            "O'B".to_string(),
+            "P\\Q".to_string(),
+            "0x01".to_string(),
+        );
+        assert_eq!(output_value(&spec), r"['O\'B', 'P\\Q', '0x01', 'Meta-0']");
     }
 
     #[test]
@@ -1736,6 +2059,85 @@ mod tests {
         assert!(!cfg[1].4 && cfg[1].0 == 1246 && cfg[1].5[0].0 == "Meta-0");
         assert_eq!(cfg[1].5[0].1, "5120x1440");
         assert!(cfg.iter().all(|l| l.5.iter().all(|m| m.0 != "eDP-1")));
+    }
+
+    /// A further screen keeps every monitor the layout before it showed (one that was off stays
+    /// off) and joins right of the rightmost, with any live virtual monitor nothing held.
+    #[test]
+    fn a_further_screen_joins_the_row_and_keeps_the_rest() {
+        let pre = (
+            1u32,
+            vec![
+                mon("Meta-0", &[(2560, 1440)]),
+                mon("eDP-1", &[(1920, 1080)]),
+            ],
+            vec![logical(0, &["Meta-0"])],
+            HashMap::new(),
+        );
+        // Mutter's own layout after RecordVirtual lit eDP-1.
+        let state = (
+            2u32,
+            vec![
+                mon("Meta-0", &[(2560, 1440)]),
+                mon("eDP-1", &[(1920, 1080)]),
+                mon("Meta-1", &[(3024, 1964)]),
+                mon("Meta-2", &[(1280, 720)]),
+            ],
+            vec![logical(0, &["eDP-1"]), logical(1920, &["Meta-0"])],
+            HashMap::new(),
+        );
+        let cfg = super::beside_config(&pre, &state, "Meta-1", "3024x1964", (3024, 1964), 2.0);
+        let at: Vec<(i32, i32, bool, &str)> = (cfg.iter())
+            .map(|l| (l.0, l.1, l.4, l.5[0].0.as_str()))
+            .collect();
+        assert_eq!(
+            at,
+            [
+                (0, 0, true, "Meta-0"),
+                (2560, 0, false, "Meta-1"),
+                (4072, 0, false, "Meta-2")
+            ]
+        );
+    }
+
+    /// A move keeps every other monitor where it is, and the layout starts at the origin.
+    #[test]
+    fn a_move_keeps_the_rest_and_starts_at_the_origin() {
+        let state = (
+            1u32,
+            vec![
+                mon("Meta-0", &[(2560, 1440)]),
+                mon("Meta-1", &[(1920, 1080)]),
+            ],
+            vec![logical(0, &["Meta-0"]), logical(2560, &["Meta-1"])],
+            HashMap::new(),
+        );
+        let at = |moves: &[(String, i32, i32)]| -> Vec<(i32, i32)> {
+            let cfg = super::moved_config(&state, moves);
+            cfg.iter().map(|l| (l.0, l.1)).collect()
+        };
+        assert_eq!(at(&[("Meta-1".into(), 0, 1440)]), [(0, 0), (0, 1440)]);
+        assert_eq!(at(&[("Meta-1".into(), -1920, 0)]), [(1920, 0), (0, 0)]);
+    }
+
+    /// Layout units: the mode over the scale, turned with the monitor, or pixels when the
+    /// layout counts physical pixels.
+    #[test]
+    fn a_layout_size_follows_scale_rotation_and_layout_mode() {
+        let mut state = (1u32, vec![], vec![], HashMap::new());
+        assert_eq!(
+            super::layout_size(&state, (3024, 1964), 2.0, 0),
+            (1512, 982)
+        );
+        assert_eq!(
+            super::layout_size(&state, (2560, 1440), 1.0, 1),
+            (1440, 2560)
+        );
+        state.3.insert("layout-mode".into(), OwnedValue::from(2u32));
+        assert_eq!(
+            super::layout_size(&state, (3024, 1964), 2.0, 0),
+            (3024, 1964)
+        );
     }
 
     /// A 1920x1080 head reporting these monitor properties.

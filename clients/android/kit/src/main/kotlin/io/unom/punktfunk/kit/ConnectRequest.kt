@@ -109,6 +109,19 @@ data class ConnectRequest(
     /** A preset's screen wish, as `host_screen` spells it (`second`, `monitor:HDMI-A-1`); empty
      *  asks for none. Rides the Hello; the host may not grant it. */
     val hostScreen: String = "",
+    /** The size the picture has on the glass, in millimetres. `0` on either side is unknown
+     *  and writes neither key: the host keeps its own sizing. */
+    val displayWidthMm: Int = 0,
+    val displayHeightMm: Int = 0,
+    /** This device's ML-DSA-87 identity, both halves or neither. A connect on [certPem] offers
+     *  it, and a host that takes the offer moves this device's pin to it ([NativeBridge.nativePqPin]). */
+    val pqCertPem: String = "",
+    val pqKeyPem: String = "",
+    /** The host's ML-DSA-87 pin as [NativeBridge.nativePqPin] gave it, 64 hex, or empty. Dialed
+     *  first, on [pqCertPem]. */
+    val pqPinHex: String = "",
+    /** The saved pin was confirmed: a connect on it that fails does not fall back to [pinHex]. */
+    val pqPinConfirmed: Boolean = false,
 ) {
     fun toJson(): String = JSONObject()
         .put("host", host)
@@ -120,6 +133,10 @@ data class ConnectRequest(
         .put("cert_pem", certPem)
         .put("key_pem", keyPem)
         .put("pin_hex", pinHex)
+        .put("pq_cert_pem", pqCertPem)
+        .put("pq_key_pem", pqKeyPem)
+        .put("pq_pin_hex", pqPinHex)
+        .put("pq_pin_confirmed", pqPinConfirmed)
         .put("bitrate_kbps", bitrateKbps)
         .put("pyrowave_bpp_x100", pyrowaveBppX100)
         .put("compositor_pref", compositorPref)
@@ -149,5 +166,10 @@ data class ConnectRequest(
         .put("view_width", viewWidth)
         .put("view_height", viewHeight)
         .put("host_screen", hostScreen)
+        .apply {
+            if (displayWidthMm > 0 && displayHeightMm > 0) {
+                put("display_width_mm", displayWidthMm).put("display_height_mm", displayHeightMm)
+            }
+        }
         .toString()
 }

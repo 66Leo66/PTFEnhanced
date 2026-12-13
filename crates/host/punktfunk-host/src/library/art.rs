@@ -25,7 +25,7 @@ use self::posix as plat;
 
 /// 16 MiB. A cover never approaches it; the ceiling is what bounds host memory on a disk read
 /// and on a fetch.
-const MAX_ART_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_ART_BYTES: u64 = 16 * 1024 * 1024;
 
 /// A stored cover is revalidated no more often than this, whatever the CDN's `max-age` says:
 /// revalidation is a network round trip on a client's request path.
@@ -46,8 +46,9 @@ enum Fetch {
     Refused,
 }
 
-/// Fetch one cover. `data:` decodes inline; `http(s)` reads at most [`MAX_ART_BYTES`] decoded and
-/// accepts a declared image on 200 only. Sniffing decides the stored type; `etag` makes it
+/// Fetch one cover. `data:` decodes inline; `http(s)` is parsed as a browser parses an `<img>`
+/// source (a raw space becomes `%20`), reads at most [`MAX_ART_BYTES`] decoded and accepts a
+/// declared image on 200 only. Sniffing decides the stored type; `etag` makes it
 /// conditional. Redirects are refused so an artwork URL cannot aim the host at an internal
 /// endpoint. Logs carry only the origin: userinfo, paths and queries can hold CDN credentials.
 /// Blocking (`ureq`) — call off the async runtime.
@@ -78,6 +79,10 @@ fn fetch_art(url: &str, etag: Option<&str>) -> Fetch {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Fetch::Refused;
     }
+    // A URL with no request form is a bad URL, not an unreachable CDN: refuse it, never retry it.
+    let Ok(request_url) = url::Url::parse(url) else {
+        return Fetch::Refused;
+    };
     let log_url = crate::hooks::webhook_origin(url);
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(10)))
@@ -86,7 +91,7 @@ fn fetch_art(url: &str, etag: Option<&str>) -> Fetch {
         .http_status_as_error(false)
         .build()
         .into();
-    let mut req = agent.get(url);
+    let mut req = agent.get(request_url.as_str());
     if let Some(tag) = etag {
         req = req.header("If-None-Match", tag);
     }
@@ -272,13 +277,12 @@ pub(crate) fn users_base() -> Option<PathBuf> {
 /// Canonicalize first so a junction out of the root is resolved before the containment test.
 /// The config-dir exclusion is unconditional even if `PUNKTFUNK_LIBRARY_ART_ROOTS` names it.
 fn art_path_is_confined(path: &Path) -> bool {
-    // Refuse UNC before touching the filesystem: `canonicalize` would itself coerce the host's
-    // machine account into outbound SMB. Any two leading separators — `\\`, `//`, mixed — count:
-    // Windows accepts each form equally.
+    // Refuse a share or a device spelling (`\??\UNC\…`) before touching the filesystem:
+    // `canonicalize` would itself coerce the host's machine account into outbound SMB.
     let lossy = path.to_string_lossy();
-    let bytes = lossy.as_bytes();
-    let is_sep = |c: u8| c == b'\\' || c == b'/';
-    if bytes.len() >= 2 && is_sep(bytes[0]) && is_sep(bytes[1]) {
+    if crate::plugins::netpath::device_path(&lossy)
+        || !crate::plugins::manifest::on_local_disk(path)
+    {
         return false;
     }
     let Ok(real) = path.canonicalize() else {
@@ -288,7 +292,8 @@ fn art_path_is_confined(path: &Path) -> bool {
 }
 
 /// Containment half of [`art_path_is_confined`] on an already-resolved path (`canonicalize` or
-/// [`final_path_of`]). The read path must judge the object it opened, not the path it was asked.
+/// [`crate::hostsys::files::final_path_of`]). The read path must judge the object it opened,
+/// not the path it was asked.
 /// Both config dirs are refused: this host's, and on a seat the box's, which holds its secrets.
 fn resolved_art_path_is_confined(real: &Path) -> bool {
     for config in [pf_paths::config_dir(), pf_paths::seat::library_dir()] {
@@ -440,7 +445,7 @@ pub fn local_art_bytes(path: &str) -> Option<(Vec<u8>, String)> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
     let mut f = open.open(p).ok()?;
-    let real = plat::final_path_of(&f)?;
+    let real = crate::hostsys::files::final_path_of(&f)?;
     // The extension was the requested path's; a symlink named `.tga` can point anywhere.
     if !has_image_extension(&real) || !resolved_art_path_is_confined(&real) {
         tracing::debug!(
@@ -459,6 +464,13 @@ pub fn local_art_bytes(path: &str) -> Option<(Vec<u8>, String)> {
         .take(MAX_ART_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
+    checked_art(bytes)
+}
+
+/// `bytes` as a cover this host may serve, typed by what they are: what another account's host
+/// answered is held to the same check as a file here. `None` for no image or past
+/// [`MAX_ART_BYTES`].
+pub(crate) fn checked_art(bytes: Vec<u8>) -> Option<(Vec<u8>, String)> {
     if bytes.is_empty() || bytes.len() as u64 > MAX_ART_BYTES {
         return None;
     }
@@ -544,10 +556,39 @@ fn art_refused_path(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("{key}.refused"))
 }
 
-/// True once a fetch refused this URL. [`proxy_art`] then leaves it in the catalog verbatim, so
-/// the client fetches it itself.
-fn remote_art_refused(url: &str) -> bool {
-    art_refused_path(&art_store_dir(), &art_key(url)).exists()
+/// The [`art_key`]s of the store's `.refused` markers, for [`proxy_art`], which runs per listed
+/// row. One `read_dir` per [`REFUSED_REREAD`]; a marker this process writes or evicts drops the
+/// set at once. A marker another process deletes leaves the set at the next read.
+fn refused_keys() -> std::sync::Arc<HashSet<String>> {
+    let dir = art_store_dir();
+    let mut kept = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((.., keys)) = kept
+        .as_ref()
+        .filter(|(at_dir, at, _)| *at_dir == dir && at.elapsed() < REFUSED_REREAD)
+    {
+        return keys.clone();
+    }
+    let keys: HashSet<String> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| Some(e.file_name().to_str()?.strip_suffix(".refused")?.to_owned()))
+        .collect();
+    let keys = std::sync::Arc::new(keys);
+    *kept = Some((dir, std::time::Instant::now(), keys.clone()));
+    keys
+}
+
+/// The kept [`refused_keys`]: the store it was read from, when, and the keys.
+type RefusedKeys = Option<(PathBuf, std::time::Instant, std::sync::Arc<HashSet<String>>)>;
+static REFUSED: std::sync::Mutex<RefusedKeys> = std::sync::Mutex::new(None);
+
+/// 60 s: how long a `library art --clear` from another process can leave a URL verbatim.
+const REFUSED_REREAD: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Drop the kept [`refused_keys`] after this process adds or deletes a marker.
+fn forget_refused_keys() {
+    *REFUSED.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Fresh until the CDN's `max-age`, and never for less than [`ART_REVALIDATE_S`]. A `data:`
@@ -637,6 +678,7 @@ fn evict_art_store(dir: &Path) {
             total = total.saturating_sub(len);
         }
     }
+    forget_refused_keys();
 }
 
 /// Delete every stored cover and every refusal marker; the next request for one fetches it
@@ -657,6 +699,7 @@ pub fn clear_art_store() -> Result<(usize, u64)> {
         files += 1;
         bytes += meta.len();
     }
+    forget_refused_keys();
     Ok((files, bytes))
 }
 
@@ -715,6 +758,7 @@ fn stored_remote_art(url: &str) -> Option<(Vec<u8>, String)> {
                 if matches!(other, Fetch::Refused) {
                     let _ = std::fs::create_dir_all(&dir);
                     let _ = std::fs::File::create(art_refused_path(&dir, &key));
+                    forget_refused_keys();
                 }
                 None
             }
@@ -761,13 +805,24 @@ fn seat_may_serve(v: &str) -> bool {
 /// Each path carries `?v=`, the head of the source value's own hash, so pointing an entry at a
 /// different cover moves the path and every cache in front of the host — a browser holding
 /// `max-age`, a client's disk cache keyed by URL — asks again. It costs no I/O and moves exactly
-/// when the source does; the same source serving new bytes is still the ETag's job.
+/// when the source does; the same source serving new bytes is still the ETag's job. A remote
+/// URL is hashed once, for both its refusal marker and its `?v=`, and only a row with one reads
+/// the kept refusal set.
 pub fn proxy_art(id: &str, art: &mut Artwork) {
+    let refused = std::cell::OnceCell::new();
+    let version = |v: &str| {
+        if is_local_art_path(v) {
+            return Some(art_version(v));
+        }
+        let key = is_remote_art_url(v).then(|| art_key(v))?;
+        let refused = refused.get_or_init(refused_keys);
+        (!refused.contains(&key)).then(|| key[..16].to_owned())
+    };
     let rw = |field: &mut Option<String>, kind: &str| {
         let proxied = field
             .as_deref()
-            .filter(|v| is_local_art_path(v) || (is_remote_art_url(v) && !remote_art_refused(v)))
-            .map(|v| format!("/api/v1/library/art/{id}/{kind}?v={}", &art_key(v)[..16]));
+            .and_then(version)
+            .map(|v| format!("/api/v1/library/art/{id}/{kind}?v={v}"));
         if let Some(path) = proxied {
             *field = Some(path);
         }
@@ -776,6 +831,11 @@ pub fn proxy_art(id: &str, art: &mut Artwork) {
     rw(&mut art.hero, "hero");
     rw(&mut art.logo, "logo");
     rw(&mut art.header, "header");
+}
+
+/// The `?v=` [`proxy_art`] gives the art value `v`: the head of its hash.
+pub(crate) fn art_version(v: &str) -> String {
+    art_key(v)[..16].to_owned()
 }
 
 /// Best box-art for a library id, for GameStream `/appasset` (Moonlight fetches covers from the
@@ -832,6 +892,32 @@ mod tests {
             fetch_art("data:image/png;base64,", None),
             Fetch::Refused
         ));
+        assert!(matches!(fetch_art("https://", None), Fetch::Refused));
+    }
+
+    /// RomM stamps its covers `?ts=2026-11-06 14:47:04`. A browser sends the space as `%20`;
+    /// the store does too, or every such cover 404s.
+    #[test]
+    fn a_cover_url_with_a_raw_space_is_fetched_as_a_browser_would() {
+        let store = tempfile::tempdir().expect("temp store");
+        let _env = store_in(store.path());
+        let (base, seen, server) = stub_cdn(vec![png_response()]);
+        let url = format!("{base}?ts=2026-11-06 14:47:04");
+
+        assert_eq!(
+            stored_remote_art(&url).expect("the space is encoded").0,
+            PNG
+        );
+        server.join().expect("the stub answered one request");
+        let head = seen.lock().unwrap_or_else(|e| e.into_inner())[0].clone();
+        assert!(
+            head.starts_with("GET /cover.png?ts=2026-11-06%2014:47:04 "),
+            "{head}"
+        );
+        assert!(store
+            .path()
+            .join(format!("{}.png", art_key(&url)))
+            .is_file());
     }
 
     /// Exclusions are the load-bearing half: two `/`-leading shapes are emitted by the host
@@ -907,6 +993,27 @@ mod tests {
             art.header.as_deref(),
             Some("/api/v1/library/art/custom:x/header")
         );
+    }
+
+    /// The console computes the same `?v=` to mark which offered image a slot shows.
+    #[test]
+    fn shared_art_version_vectors_hold() {
+        let store = tempfile::tempdir().expect("temp store");
+        let _env = store_in(store.path());
+        let raw = include_str!("../../../../../clients/shared/library-id-vectors.json");
+        let v: serde_json::Value = serde_json::from_str(raw).expect("vectors parse");
+        for c in v["art_versions"].as_array().expect("case list") {
+            let mut art = Artwork {
+                portrait: c["url"].as_str().map(str::to_owned),
+                ..Artwork::default()
+            };
+            proxy_art("steam:570", &mut art);
+            let want = format!(
+                "/api/v1/library/art/steam:570/portrait?v={}",
+                c["v"].as_str().expect("version")
+            );
+            assert_eq!(art.portrait.as_deref(), Some(want.as_str()));
+        }
     }
 
     /// The whole point of the version tag: point the entry at a different cover and every cache
@@ -1140,8 +1247,10 @@ mod tests {
             "percent-encoded traversal must be refused"
         );
 
-        // UNC is refused before any filesystem hit (outbound SMB auth coercion).
-        assert!(!art_path_is_servable(r"\\attacker\share\a.png"));
+        // A share is refused before any filesystem hit (outbound SMB auth coercion).
+        for share in [r"\\attacker\share\a.png", r"\??\UNC\attacker\share\a.png"] {
+            assert!(!art_path_is_servable(share), "{share}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
@@ -1459,6 +1568,32 @@ mod tests {
             Some(url.as_str()),
             "a refused cover stays the client's own fetch"
         );
+    }
+
+    /// A list read after a refusal keeps the URL verbatim, and one after a cleared store proxies
+    /// it again: the kept refusal set follows the markers this process writes and deletes.
+    #[test]
+    fn a_refusal_shows_in_the_next_list_until_the_store_is_cleared() {
+        let store = tempfile::tempdir().expect("temp store");
+        let _env = store_in(store.path());
+        let (url, _seen, _server) = stub_cdn(vec![http_response(
+            "200 OK",
+            "Content-Type: text/html\r\n",
+            b"<html>not a cover</html>",
+        )]);
+        let listed = || {
+            let mut art = Artwork {
+                portrait: Some(url.clone()),
+                ..Default::default()
+            };
+            proxy_art("custom:abc", &mut art);
+            art.portrait.expect("a portrait")
+        };
+        assert_ne!(listed(), url, "a URL nothing refused is proxied");
+        assert!(stored_remote_art(&url).is_none());
+        assert_eq!(listed(), url, "a refused URL stays verbatim");
+        clear_art_store().expect("clear the store");
+        assert_ne!(listed(), url, "a cleared refusal is proxied again");
     }
 
     #[test]

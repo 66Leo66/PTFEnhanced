@@ -18,6 +18,7 @@ import coil3.request.ImageRequest
 import io.unom.punktfunk.kit.library.GameEntry
 import io.unom.punktfunk.kit.library.mtlsHttpClient
 import io.unom.punktfunk.kit.security.ClientIdentity
+import io.unom.punktfunk.kit.security.HostPins
 import java.io.File
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
@@ -54,15 +55,15 @@ fun PosterArt(game: GameEntry, loader: ImageLoader, fallback: @Composable () -> 
  * proxy, tried over [streamPort] first, public trust for a CDN, and [PosterCache] above both.
  * Call it off the main thread: the first call opens the cache.
  */
-fun posterHttp(context: Context, id: ClientIdentity, address: String, fpHex: String, streamPort: Int): OkHttpClient =
-    mtlsHttpClient(id.certPem, id.privateKeyPem, address, fpHex, streamPort).newBuilder()
+fun posterHttp(context: Context, id: ClientIdentity, address: String, pins: HostPins, streamPort: Int): OkHttpClient =
+    mtlsHttpClient(id, address, pins, streamPort).newBuilder()
         .apply { interceptors().add(0, PosterDiskCache(PosterCache.get(context))) }
         .build()
 
 /** A Coil loader over [posterHttp]. Coil's own disk cache stays off: [PosterCache] is the one. */
-fun posterLoader(context: Context, id: ClientIdentity, address: String, fpHex: String, streamPort: Int): ImageLoader =
+fun posterLoader(context: Context, id: ClientIdentity, address: String, pins: HostPins, streamPort: Int): ImageLoader =
     ImageLoader.Builder(context)
-        .components { add(OkHttpNetworkFetcherFactory(posterHttp(context, id, address, fpHex, streamPort))) }
+        .components { add(OkHttpNetworkFetcherFactory(posterHttp(context, id, address, pins, streamPort))) }
         .diskCache(null)
         .build()
 
@@ -83,12 +84,10 @@ private object PosterCache {
     }
 }
 
-/** 16 MiB. A body past it is not a poster, and is neither kept nor read whole. */
-private const val POSTER_MAX_BYTES = 16L shl 20
-
 /**
  * A GET answered from [cache] when it holds the URL, else from the network and kept on a 200. A
  * request for the cache alone (`CacheControl.FORCE_CACHE`) misses with a 504, as OkHttp's does.
+ * The client beneath ([mtlsHttpClient]) hands over each body already read and within its cap.
  */
 internal class PosterDiskCache(private val cache: DiskCache) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
@@ -101,18 +100,14 @@ internal class PosterDiskCache(private val cache: DiskCache) : Interceptor {
         if (kept != null) return answer(req, 200, kept)
         if (req.cacheControl.onlyIfCached) return answer(req, 504, ByteArray(0))
         val resp = chain.proceed(req)
-        if (resp.code != 200 || resp.body.contentLength() > POSTER_MAX_BYTES) return resp
-        // A body of no stated length is buffered no further than the cap.
-        if (resp.body.source().request(POSTER_MAX_BYTES + 1)) return resp
-        val type = resp.body.contentType()
-        val bytes = resp.body.bytes()
+        if (resp.code != 200) return resp
         cache.openEditor(key)?.let { editor ->
             runCatching {
-                cache.fileSystem.write(editor.data) { write(bytes) }
+                cache.fileSystem.write(editor.data) { writeAll(resp.body.source().peek()) }
                 editor.commit()
             }.onFailure { editor.abort() }
         }
-        return resp.newBuilder().body(bytes.toResponseBody(type)).build()
+        return resp
     }
 
     private fun answer(req: Request, code: Int, body: ByteArray): Response =

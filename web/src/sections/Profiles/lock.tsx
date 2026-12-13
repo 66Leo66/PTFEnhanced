@@ -4,6 +4,7 @@
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { toast } from "@unom/ui/toast";
 import { Lock, TriangleAlert } from "lucide-react";
+import { motion } from "motion/react";
 import { type FC, type ReactNode, useState } from "react";
 import { useListPairedClients } from "@/api/gen/clients/clients";
 import type { LockProfile } from "@/api/gen/model/lockProfile";
@@ -32,6 +33,7 @@ import {
 	PasswordConfirmField,
 	usePasswordFailure,
 } from "@/components/password-confirm";
+import { ROW, ROW_GAP, staggerProps } from "@/components/stagger";
 import { badgeVariants } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -135,28 +137,13 @@ export const LockLines: FC<{ lock: LockCard }> = ({ lock }) => {
 	) : null;
 };
 
-/** The card's one action on an open profile: lock it, or the owner's desktop it shares. */
-export const LockAction: FC<{ lock: LockCard; disabled?: boolean }> = ({
-	lock,
-	disabled,
-}) => {
-	if (lock.locked || !lock.onOpen) return null;
-	const label = lock.owner
+/** The card's lock action on an open profile: lock it, or the owner's desktop it shares. None
+ * while locked (the chip opens it then) or when the console cannot open the lock. */
+export const lockActionLabel = (lock: LockCard): string | undefined => {
+	if (lock.locked || !lock.onOpen) return undefined;
+	return lock.owner
 		? m.profiles_lock_owner_action({ owner: lock.owner })
 		: m.profiles_lock_action();
-	return (
-		<Button
-			variant="ghost"
-			size="icon"
-			aria-label={label}
-			aria-haspopup="dialog"
-			title={label}
-			disabled={disabled}
-			onClick={lock.onOpen}
-		>
-			<Lock className="size-4" />
-		</Button>
-	);
 };
 
 /**
@@ -444,13 +431,13 @@ export const PinField: FC<{
 
 /** A line with a warning sign: what a choice will do to someone. */
 const Warning: FC<{ children: ReactNode }> = ({ children }) => (
-	<p className="flex items-start gap-2 text-sm">
+	<motion.p variants={ROW} className="flex items-start gap-2 text-sm">
 		<TriangleAlert
 			className="mt-0.5 size-4 shrink-0 text-[var(--warning)]"
 			aria-hidden
 		/>
 		<span>{children}</span>
-	</p>
+	</motion.p>
 );
 
 /**
@@ -565,11 +552,14 @@ export const LockFlowDialog: FC<{
 								{m.common_loading()}
 							</span>
 						) : rows.length === 0 ? (
-							<p className="text-sm text-muted-foreground">
+							<motion.p
+								variants={ROW}
+								className="text-sm text-muted-foreground"
+							>
 								{m.pairing_native_empty()}
-							</p>
+							</motion.p>
 						) : (
-							<ul className="divide-y">
+							<motion.ul {...staggerProps(ROW_GAP)} className="divide-y">
 								{rows.map((r) => {
 									const id = `lock-device-${r.fingerprint.slice(0, 16)}`;
 									const live = playing.some(
@@ -580,8 +570,9 @@ export const LockFlowDialog: FC<{
 										r.moonlight && m.pairing_protocol_moonlight(),
 									].filter(Boolean);
 									return (
-										<li
+										<motion.li
 											key={r.fingerprint}
+											variants={ROW}
 											className="flex items-start gap-3 py-2"
 										>
 											{/* The field border is too faint for an empty box that cuts a device off. */}
@@ -608,10 +599,10 @@ export const LockFlowDialog: FC<{
 													</span>
 												)}
 											</Label>
-										</li>
+										</motion.li>
 									);
 								})}
-							</ul>
+							</motion.ul>
 						)}
 						{error && (
 							<div role="alert" className="flex flex-wrap items-center gap-x-3">
@@ -810,7 +801,7 @@ export const LockManageDialog: FC<{
 						{m.common_loading()}
 					</span>
 				) : (
-					<div className="space-y-6">
+					<motion.div variants={ROW} className="space-y-6">
 						<DevicesList
 							flush
 							devices={devices}
@@ -866,7 +857,7 @@ export const LockManageDialog: FC<{
 								</p>
 							)}
 						</section>
-					</div>
+					</motion.div>
 				)}
 				<DialogFooter>
 					{lock && (

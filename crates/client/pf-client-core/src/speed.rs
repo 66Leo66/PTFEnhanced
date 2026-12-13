@@ -8,9 +8,8 @@
 //! [`punktfunk_core::client::health::speed_test`]'s: the ceiling the bring-up ramp proved,
 //! then one clean round under it.
 //!
-//! Where the answer goes is the caller's decision, not this module's — a measured bitrate
-//! belongs in the layer the tested host resolves bitrate from
-//! (`design/client-settings-profiles.md` §5.3).
+//! Where the answer goes is [`crate::settings::bitrate_layer`]'s: the layer the tested host
+//! reads bitrate from (`design/client-settings-profiles.md` §5.3).
 
 use punktfunk_core::client::health::{self, SpeedError};
 use punktfunk_core::client::{ConnectParams, NativeClient};
@@ -80,21 +79,39 @@ fn connect_for_probe(
         refresh_hz: 60,
         refresh_mhz: 0,
     };
-    NativeClient::connect(ConnectParams {
-        // The DEVICE-FREE answer, not `decodable_codecs_for`: this connect creates no
-        // presenter and has no `VulkanDecodeDevice` to gate AV1 on, and it decodes nothing.
-        video_codecs: crate::video::decodable_codecs(),
-        // Same label a real session sends — a speed test against a host that doesn't know us
-        // yet should knock under this device's name, not a fingerprint placeholder.
-        name: Some(punktfunk_core::client::device_name()),
-        pin,
-        identity: Some(identity),
-        probe_only,
-        ..ConnectParams::new(addr, port, mode, Duration::from_secs(15))
+    let pq = pin.map(|name| crate::trust::pq_trust(&name)).transpose();
+    pq.and_then(|pq| {
+        NativeClient::connect(ConnectParams {
+            // The DEVICE-FREE answer, not `decodable_codecs_for`: this connect creates no
+            // presenter and has no `VulkanDecodeDevice` to gate AV1 on, and it decodes nothing.
+            video_codecs: crate::video::decodable_codecs(),
+            // Same label a real session sends — a speed test against a host that doesn't know us
+            // yet should knock under this device's name, not a fingerprint placeholder.
+            name: Some(punktfunk_core::client::device_name()),
+            pin,
+            identity: Some(identity),
+            pq: pq.flatten(),
+            probe_only,
+            ..ConnectParams::new(addr, port, mode, Duration::from_secs(15))
+        })
+    })
+    .inspect(|c| {
+        if let (Some(name), Some(news)) = (pin, c.pq_pin) {
+            crate::trust::keep_pq_pin(&name, news);
+        }
     })
     .map_err(|e| {
         tracing::warn!(error = ?e, "speed test connect");
-        pf_l10n::client::speedtest_start_failed().to_string()
+        match e {
+            // The host said why: "pair again" and "update" call for different next steps.
+            punktfunk_core::PunktfunkError::Rejected(reason, said) => {
+                crate::trust::reject_message(reason, Some(&said))
+            }
+            punktfunk_core::PunktfunkError::Crypto => {
+                pf_l10n::client::dial_fingerprint_changed().to_string()
+            }
+            _ => pf_l10n::client::speedtest_start_failed().to_string(),
+        }
     })
 }
 

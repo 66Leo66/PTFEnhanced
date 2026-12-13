@@ -9,8 +9,8 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-# Managed emulators: install, detect, remove. Pinned to a commit until it is on crates.io.
-hermir = { git = "https://github.com/unom-io/hermir", rev = "582fc23835d7f045ee399b484c48508827dfa80c" }
+# Managed emulators: install, detect, remove.
+hermir = { workspace = true }
 # AC-3 / E-AC-3 encoder for the `0xD4` passthrough plane. Pinned to a commit until it is on
 # crates.io. Default features only: never `joc`.
 omur = { git = "https://github.com/unom-io/omur", rev = "18981af0cd66380b06cbf520ce340f51a195cc8c" }
@@ -78,7 +78,7 @@ tracing-log = "0.2"
 # tracing-log bridge with `ignore_crate("wasapi")`). Already in the tree transitively.
 log = "0.4"
 axum = "0.8"
-mdns-sd = "0.21"
+mdns-sd = "0.22"
 # Wake-on-LAN: report the host's wake-capable NIC MAC(s) to clients via the mDNS `mac` TXT record.
 # `mac_address` reads a NIC's hardware address; `if-addrs` maps the routed IP to its interface name.
 mac_address = "1"
@@ -119,14 +119,15 @@ base64 = { version = "0.23", default-features = false, features = ["std"] }
 # Blocking HTTP: cover art, downloads, webhooks, the plugin store, updates and `ctl`. `ureq` is
 # small + sync (no tokio here) and bundles webpki roots (no system cert dependency).
 ureq = { workspace = true, features = ["gzip"] }
+# Parses a cover URL as a browser does. Already in the tree through wtransport.
+url = "2.5"
 rcgen = { workspace = true }
 # ⚠ Do not float this back below 0.18: 0.16 pulls `thiserror` 1.0 into the host graph (via
 # asn1-rs 0.6 / der-parser 9 / oid-registry 0.7). `cargo tree -p punktfunk-host -i thiserror@1`
 # must keep reporting no match.
 x509-parser = "0.18"
-# The workspace entry's `prefer-post-quantum` offers X25519MLKEM768 first on the mgmt/native TLS
-# 1.3 listeners; classical curves stay in the list, so a client without ML-KEM still connects.
-# Keep `tls12` for GameStream/Moonlight clients that negotiate TLS 1.2.
+# The mgmt/native listeners take `punktfunk_core::tls::peer_provider`; classical curves stay in
+# its list, so a client without ML-KEM still connects. `tls12` is for GameStream/Moonlight.
 rustls = { workspace = true, features = ["tls12", "logging"] }
 # Manual HTTPS+mTLS serve loop for the mgmt API (axum-server can't surface the peer cert): a
 # tokio-rustls handshake exposes the client cert, then hyper serves the axum Router with the
@@ -175,14 +176,14 @@ aws-lc-rs = { workspace = true }
 # ranges (`<0.3.2`). Already in the lockfile transitively.
 semver = "1"
 # RFC3339 timestamps on plugin access grants (`plugins::access`). Std only — no tzdb.
-jiff = { version = "0.2.35", default-features = false, features = ["std"] }
+jiff = { version = "1", default-features = false, features = ["std"] }
 # Management/control-plane REST API + OpenAPI (control pane, M2). `axum_extras` wires
 # utoipa into axum 0.8 extractors; utoipa-axum collects `#[utoipa::path]` routes into the
 # spec; utoipa-scalar serves the interactive docs. Codegen-friendly: the spec is emitted
 # verbatim by the `openapi` subcommand. Control plane only — never the per-frame path.
-utoipa = { version = "5", features = ["axum_extras"] }
-utoipa-axum = "0.2"
-utoipa-scalar = { version = "0.3", features = ["axum"] }
+utoipa = { version = "6", features = ["axum_extras"] }
+utoipa-axum = "0.3"
+utoipa-scalar = { version = "0.4", features = ["axum"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
@@ -211,8 +212,8 @@ opus = "0.4"
 # ladder in `game/gamelease`. Declared for every unix, not just Linux, or a macOS build fails on
 # code whose own cfg already says it is portable.
 libc = "0.2"
-# `openat` that returns an owned descriptor.
-rustix = { version = "1", features = ["fs"] }
+# `openat` that returns an owned descriptor, and `waitid` that leaves an exited child unreaped.
+rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The power assertion that keeps the display awake under a stream, and `power.sleep`.
@@ -273,6 +274,8 @@ windows = { version = "0.62", features = [
     # Session-local user launches (interactive.rs) and the service's active-console host selection.
     "Win32_System_RemoteDesktop",
     "Win32_NetworkManagement_IpHelper",
+    # The desk user's mapped drives (plugin_host/plugins/netpath.rs).
+    "Win32_NetworkManagement_WNet",
     # WSASendMsg + UDP_SEND_MSG_SIZE: UDP Send Offload for GameStream video (gamestream/uso.rs).
     "Win32_Networking_WinSock",
     "Win32_System_Threading",
@@ -322,7 +325,7 @@ windows-service = "0.8"
 winreg = "0.56"
 # The pad-audio capture thread's COM init and the `pad-endpoint reshape` devtest's sample types;
 # capture itself lives in pf-audio.
-wasapi = "0.25"
+wasapi = "0.28"
 # Shared host<->driver wire contract for the pf-vdisplay IddCx virtual-display backend: the
 # control-plane IOCTL codes + `#[repr(C)] Pod` request/reply structs, defined ONCE so host<->driver
 # ABI drift is a compile error (used from `windows/idd.rs`, the native stream pipeline and

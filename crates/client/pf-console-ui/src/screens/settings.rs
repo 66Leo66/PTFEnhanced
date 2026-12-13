@@ -3,7 +3,7 @@
 //! One row per setting, in the sections of [`TABS`], named in a strip of tabs over the
 //! list. Up from the first row, or B from any, reaches the sections; Left/Right there
 //! switch them, Down returns. Left/right steps the focused value (clamped); A cycles
-//! wrapping, except on Bitrate, where it types a rate; L1/R1 change section; B on the
+//! wrapping, except on Bitrate and Custom size, where it types; L1/R1 change section; B on the
 //! sections closes. Every change writes the
 //! store immediately so desktop shells round-trip the same file.
 //! Each section remembers its cursor. Presets lists the catalog and ends on New preset;
@@ -12,16 +12,16 @@
 //! Section names match `settings_sections` in `clients/shared/console-vectors.json`.
 //! The rows themselves (ids, platform split, availability, spec, step) are [`rows`].
 
+use super::preset::Scope;
 use crate::glyphs::{Hint, HintKey};
 use crate::pointer::Pointer;
-use crate::screens::{Ctx, Outbox, Screen, ScreenView, TextEntry};
+use crate::screens::{Admits, Ctx, Outbox, Screen, ScreenView, TextEntry};
+use crate::store::PresetEntry;
 use crate::theme::Fonts;
 use crate::widgets::{
-    column, field_key, permits, type_text, Charset, Entry, ListMsg, MenuList, RowSpec, TabStrip,
-    TAB_STRIP_H,
+    column, permits, Charset, Entry, ListMsg, MenuList, RowSpec, TabStrip, TAB_STRIP_H,
 };
 use pf_client_core::menu_nav::{MenuDir, MenuEvent, MenuPulse};
-use pf_client_core::presets::SettingsOverlay;
 use pf_l10n::{client, common, console};
 use skia_safe::{Canvas, Rect};
 
@@ -31,8 +31,8 @@ use rows::*;
 /// The explainer band under the rows, design units.
 const DETAIL_H: f64 = crate::widgets::FOOT_DETAIL_H;
 
-/// What the open typed field sets. A or Y opens it on Bitrate; Y on Resolution, for a width
-/// and then a height; Y on Render scale, for a percent.
+/// What the open typed field sets. A or Y opens it on Bitrate; A on Custom size or Y on
+/// Resolution, for a width and then a height; Y on Render scale, for a percent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Typing {
     Bitrate,
@@ -43,19 +43,65 @@ enum Typing {
     Height(u32),
 }
 
+/// A screen an action row opens ([`RowAction::Open`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Page {
+    /// A preset's menu, by its index on the Presets tab.
+    PresetMenu(usize),
+    PresetStarter,
+    Customize,
+    Palette,
+    RingEditor,
+    Shortcuts,
+    /// The question before every setting goes back to a fresh install's.
+    ResetPrompt,
+    /// The licences, with the host's sections.
+    Licenses,
+}
+
+impl Page {
+    /// The page as a screen. The ring editor and the shortcuts edit `scope`; a preset's menu
+    /// reads its name from `presets`, the Presets tab's catalogue.
+    pub(crate) fn screen(
+        self,
+        scope: Scope,
+        presets: &[PresetEntry],
+        ctx: &Ctx,
+        fx: &mut Outbox,
+    ) -> Screen {
+        match self {
+            Page::PresetMenu(i) => {
+                let p = &presets[i];
+                Screen::PresetMenu(super::preset::PresetMenu::new(p.id.clone(), p.name.clone()))
+            }
+            Page::PresetStarter => Screen::PresetStarter(super::preset::PresetStarter::new()),
+            Page::Customize => Screen::Customize(super::library::CustomizeScreen::new()),
+            Page::Palette => {
+                Screen::Palette(super::palette::PaletteScreen::new(&ctx.settings.ui_palette))
+            }
+            Page::RingEditor => Screen::RingEditor(Box::new(
+                super::ring_editor::RingEditorScreen::new(ctx, scope),
+            )),
+            Page::Shortcuts => {
+                Screen::Shortcuts(super::shortcuts::ShortcutsScreen::new(ctx, scope))
+            }
+            Page::ResetPrompt => Screen::Prompt(super::prompt::PromptScreen::reset_settings()),
+            Page::Licenses => Screen::Licenses(super::licenses::LicensesScreen::new(fx)),
+        }
+    }
+}
+
 pub(crate) struct SettingsScreen {
     list: MenuList,
     strip: TabStrip,
     tab: usize,
     /// Per-tab cursor so a detour does not reset the one you left.
     tab_cursors: [usize; TABS.len()],
-    /// `(id, name)`, re-read at most twice a second while the Presets tab is up: a preset
-    /// saved from its own screens lands through the host.
-    presets: Vec<(String, String)>,
+    /// The catalog, re-read at most twice a second: a preset saved from its own screens
+    /// lands through the host. Its overrides let a row say when a host's bound preset
+    /// outranks the global value the row shows.
+    presets: Vec<PresetEntry>,
     presets_at: f64,
-    /// Each preset's overrides by id, loaded with `presets`: the rows say when a
-    /// host's bound preset outranks the global value they show.
-    overrides: std::collections::HashMap<String, SettingsOverlay>,
     /// D-pad focus on the section strip. TV remotes have no shoulders and no Tab key.
     strip_focus: bool,
     /// The open typed field and its digits.
@@ -66,12 +112,10 @@ pub(crate) struct SettingsScreen {
 
 impl SettingsScreen {
     pub(crate) fn new(store: &dyn crate::store::SettingsStore) -> SettingsScreen {
-        let mut s = Self::with_presets(store.presets());
-        s.overrides = store.preset_overrides();
-        s
+        Self::with_presets(store.presets())
     }
 
-    fn with_presets(presets: Vec<(String, String)>) -> SettingsScreen {
+    fn with_presets(presets: Vec<PresetEntry>) -> SettingsScreen {
         SettingsScreen {
             list: MenuList::new(),
             strip: TabStrip::new(),
@@ -79,7 +123,6 @@ impl SettingsScreen {
             tab_cursors: [0; TABS.len()],
             presets,
             presets_at: 0.0,
-            overrides: Default::default(),
             strip_focus: false,
             typing: None,
             keyboard: TextEntry::default(),
@@ -120,7 +163,7 @@ impl SettingsScreen {
                     let s = &mut *c.settings;
                     (s.width, s.height) = punktfunk_core::resolutions::custom(w, n, &s.codec);
                     s.match_window = false;
-                    if c.device.platform == crate::platform::Platform::Android {
+                    if c.device.platform.facts().safe_area {
                         set_extra_bool(s, device_keys::SAFE_AREA_MODE, false);
                     }
                     true
@@ -138,17 +181,19 @@ impl SettingsScreen {
         pulse
     }
 
-    /// The catalog as the store has it now, on the Presets tab.
+    /// The catalog as the store has it now, on every tab: an edit on a preset's own screens
+    /// changes what the other tabs' rows mark.
     fn sync_presets(&mut self, ctx: &Ctx) {
-        if self.tab != PRESETS_TAB || (ctx.t - self.presets_at).abs() < 0.5 {
+        if (ctx.t - self.presets_at).abs() < 0.5 {
             return;
         }
         self.presets_at = ctx.t;
         let presets = ctx.store.presets();
         if presets != self.presets {
             self.presets = presets;
-            self.overrides = ctx.store.preset_overrides();
-            self.list.cursor = self.list.cursor.min(self.presets.len());
+            if self.tab == PRESETS_TAB {
+                self.list.cursor = self.list.cursor.min(self.presets.len());
+            }
         }
     }
 
@@ -187,7 +232,7 @@ impl SettingsScreen {
     /// [`row_spec`], with the facts a row cannot know alone: how many hidden rows changed, and
     /// the Advanced heading over the first advanced row the tab shows.
     fn spec(&self, id: RowId, ids: &[RowId], ctx: &Ctx) -> RowSpec {
-        let mut spec = row_spec(id, ctx, &self.presets, &self.overrides);
+        let mut spec = row_spec(id, ctx, &self.presets);
         if id == RowId::AdvancedChanged {
             let n = changed_advanced(self.tab, ctx).len();
             spec.label = client::prefs_advanced_changed(n as u64);
@@ -255,6 +300,17 @@ impl SettingsScreen {
         self.list.row_rect(i)
     }
 
+    #[cfg(test)]
+    pub(crate) fn section_for_test(&self) -> Section {
+        TABS[self.tab].0
+    }
+
+    /// Where row `id` stands in the section on show.
+    #[cfg(test)]
+    pub(crate) fn row_index_for_test(&self, ctx: &Ctx, id: RowId) -> Option<usize> {
+        self.row_ids(ctx).iter().position(|r| *r == id)
+    }
+
     fn switch_tab(&mut self, delta: i32, ctx: &Ctx) -> Option<MenuPulse> {
         let n = TABS.len() as i32;
         self.show_tab((self.tab as i32 + delta).rem_euclid(n) as usize, ctx)
@@ -299,7 +355,8 @@ impl SettingsScreen {
         }
     }
 
-    /// Shared by pad and pointer so a click and an A press cannot drift apart.
+    /// Shared by pad and pointer so a click and an A press cannot drift apart. An action row
+    /// acts on A and is a boundary to a step; any other row steps its value.
     fn apply_row(
         &mut self,
         msg: ListMsg,
@@ -312,140 +369,48 @@ impl SettingsScreen {
         let Some(&focused) = ids.get(self.list.cursor) else {
             return pulse;
         };
-        // Presets navigate; they must not hit the settings save path.
+        // An action row must not hit the settings save path.
+        if let Some(action) = focused.action() {
+            return match (msg, action) {
+                (ListMsg::None, _) => pulse,
+                (ListMsg::Adjust(_), _) | (ListMsg::Activate, RowAction::Info) => {
+                    Some(MenuPulse::Boundary)
+                }
+                (ListMsg::Activate, RowAction::Open(page)) => {
+                    let screen = page.screen(Scope::Global, &self.presets, ctx, fx);
+                    fx.push(screen);
+                    pulse
+                }
+                (ListMsg::Activate, RowAction::TypeSize) => {
+                    self.typing = Some((Typing::Width, String::new()));
+                    Some(MenuPulse::Confirm)
+                }
+                (ListMsg::Activate, RowAction::Jump(tab)) => {
+                    fx.tab = Some(tab);
+                    pulse
+                }
+                // Shows the advanced rows and lands on the first changed one.
+                (ListMsg::Activate, RowAction::Reveal) => {
+                    let first = changed_advanced(self.tab, ctx).first().copied();
+                    ctx.write(|c| {
+                        c.settings.show_advanced = true;
+                        true
+                    });
+                    let ids = self.row_ids(ctx);
+                    if let Some(i) = first.and_then(|id| ids.iter().position(|r| *r == id)) {
+                        self.list.jump_to(i);
+                    }
+                    pulse
+                }
+            };
+        }
         match focused {
-            RowId::Preset(i) => {
-                return match msg {
-                    ListMsg::Activate => {
-                        let (id, name) = self.presets[i].clone();
-                        fx.push(Screen::PresetMenu(super::preset::PresetMenu::new(id, name)));
-                        pulse
-                    }
-                    ListMsg::Adjust(_) => Some(MenuPulse::Boundary),
-                    ListMsg::None => pulse,
-                };
-            }
-            RowId::NewPreset => {
-                return match msg {
-                    ListMsg::Activate => {
-                        fx.push(Screen::PresetStarter(super::preset::PresetStarter::new()));
-                        pulse
-                    }
-                    ListMsg::Adjust(_) => Some(MenuPulse::Boundary),
-                    ListMsg::None => pulse,
-                };
-            }
-            RowId::Version => {
-                return match msg {
-                    ListMsg::Adjust(_) | ListMsg::Activate => Some(MenuPulse::Boundary),
-                    ListMsg::None => pulse,
-                };
-            }
-            RowId::LibrarySections => {
-                return match msg {
-                    ListMsg::Activate => {
-                        fx.push(Screen::Customize(super::library::CustomizeScreen::new()));
-                        pulse
-                    }
-                    ListMsg::Adjust(_) => Some(MenuPulse::Boundary),
-                    ListMsg::None => pulse,
-                };
-            }
-            RowId::Palette => {
-                return match msg {
-                    ListMsg::Activate => {
-                        fx.push(Screen::Palette(super::palette::PaletteScreen::new(
-                            &ctx.settings.ui_palette,
-                        )));
-                        pulse
-                    }
-                    ListMsg::Adjust(_) => Some(MenuPulse::Boundary),
-                    ListMsg::None => pulse,
-                };
-            }
-            // Action row: adjust is a boundary.
-            RowId::QuickActions => {
-                return match msg {
-                    ListMsg::Activate => {
-                        fx.push(Screen::RingEditor(Box::new(
-                            super::ring_editor::RingEditorScreen::new(ctx, Default::default()),
-                        )));
-                        pulse
-                    }
-                    ListMsg::Adjust(_) => Some(MenuPulse::Boundary),
-                    ListMsg::None => pulse,
-                };
-            }
-            RowId::ShortcutsPage => {
-                return match msg {
-                    ListMsg::Activate => {
-                        fx.push(Screen::Shortcuts(super::shortcuts::ShortcutsScreen::new(
-                            ctx,
-                            Default::default(),
-                        )));
-                        pulse
-                    }
-                    ListMsg::Adjust(_) => Some(MenuPulse::Boundary),
-                    ListMsg::None => pulse,
-                };
-            }
-            RowId::Controllers => {
-                return match msg {
-                    ListMsg::Activate => {
-                        fx.tab = Some(crate::shell::Tab::Players);
-                        pulse
-                    }
-                    ListMsg::Adjust(_) => Some(MenuPulse::Boundary),
-                    ListMsg::None => pulse,
-                };
-            }
-            // Shows the advanced rows and lands on the first changed one.
-            RowId::AdvancedChanged => {
-                return match msg {
-                    ListMsg::Activate => {
-                        let first = changed_advanced(self.tab, ctx).first().copied();
-                        ctx.write(|c| {
-                            c.settings.show_advanced = true;
-                            true
-                        });
-                        let ids = self.row_ids(ctx);
-                        if let Some(i) = first.and_then(|id| ids.iter().position(|r| *r == id)) {
-                            self.list.jump_to(i);
-                        }
-                        pulse
-                    }
-                    ListMsg::Adjust(_) => Some(MenuPulse::Boundary),
-                    ListMsg::None => pulse,
-                };
-            }
             RowId::Hdr if hdr_asks_first(ctx) => {
                 return match msg {
                     ListMsg::Activate | ListMsg::Adjust(1..) => {
                         fx.push(Screen::Prompt(
                             super::prompt::PromptScreen::hdr_without_headroom(Default::default()),
                         ));
-                        pulse
-                    }
-                    ListMsg::Adjust(_) => Some(MenuPulse::Boundary),
-                    ListMsg::None => pulse,
-                };
-            }
-            RowId::ResetSettings => {
-                return match msg {
-                    ListMsg::Activate => {
-                        fx.push(Screen::Prompt(super::prompt::PromptScreen::reset_settings()));
-                        pulse
-                    }
-                    ListMsg::Adjust(_) => Some(MenuPulse::Boundary),
-                    ListMsg::None => pulse,
-                };
-            }
-            // The console draws the licences with the host's sections.
-            RowId::Licenses => {
-                return match msg {
-                    ListMsg::Activate => {
-                        let screen = super::licenses::LicensesScreen::new(fx);
-                        fx.push(Screen::Licenses(screen));
                         pulse
                     }
                     ListMsg::Adjust(_) => Some(MenuPulse::Boundary),
@@ -530,11 +495,6 @@ impl SettingsScreen {
 }
 
 impl ScreenView for SettingsScreen {
-    /// True while the typed field is open; the run loop keeps SDL text input started.
-    fn editing(&self) -> bool {
-        self.typing.is_some()
-    }
-
     fn edit_field(&self) -> Option<crate::screens::EditField> {
         let (typing, text) = self.typing.as_ref()?;
         let label = match typing {
@@ -546,25 +506,14 @@ impl ScreenView for SettingsScreen {
         crate::screens::EditField::new(label, text, true)
     }
 
-    /// SDL text into the open field.
-    fn text_input(&mut self, typed: &str) {
-        if let Some((_, text)) = self.typing.as_mut() {
-            type_text(text, typed, Self::admits);
-        }
+    fn field(&mut self) -> Option<(&mut String, Admits)> {
+        let (_, text) = self.typing.as_mut()?;
+        Some((text, Self::admits))
     }
 
     /// Every way out of the field commits it: the typed number is the setting.
-    fn edit_key(&mut self, key: crate::input::Key, ctx: &mut Ctx) -> bool {
-        let Some((_, text)) = self.typing.as_mut() else {
-            return false;
-        };
-        let Some(entry) = field_key(key, text) else {
-            return false;
-        };
-        if entry != Entry::Stay {
-            self.commit_field(ctx);
-        }
-        true
+    fn closed(&mut self, ctx: &mut Ctx) {
+        self.commit_field(ctx);
     }
 
     /// OK went down on the focused row: it dips before the release acts.
@@ -598,10 +547,9 @@ impl ScreenView for SettingsScreen {
         }
         let ids = self.row_ids(ctx);
         self.clamp_cursor(ids.len());
-        let (msg, pulse) = self.list.pointer(p, ids.len());
-        if matches!(msg, ListMsg::None) && pulse.is_none() {
+        let Some((msg, pulse)) = self.list.taken(p, ids.len()) else {
             return false;
-        }
+        };
         self.apply_row(msg, pulse, &ids, ctx, fx);
         true
     }
@@ -678,36 +626,34 @@ impl ScreenView for SettingsScreen {
             ];
         }
         let ids = self.row_ids(ctx);
+        let focused = ids.get(self.list.cursor).copied();
         let mut hints = vec![Hint::new(
             HintKey::Shoulders,
             console::console_hint_section(),
         )];
-        hints.extend(match ids.get(self.list.cursor) {
-            Some(RowId::Preset(_)) => vec![
+        hints.extend(match (focused, focused.and_then(RowId::action)) {
+            (Some(RowId::Preset(_)), _) => vec![
                 Hint::new(HintKey::Confirm, console::console_hint_preset_options()),
                 done(),
             ],
-            Some(RowId::NewPreset) => vec![
+            (Some(RowId::NewPreset), _) => vec![
                 Hint::new(HintKey::Confirm, console::console_hint_create()),
                 done(),
             ],
-            Some(RowId::ResetSettings) => {
+            (Some(RowId::ResetSettings), _) => {
                 vec![
                     Hint::new(HintKey::Confirm, console::console_hint_reset()),
                     done(),
                 ]
             }
-            Some(RowId::Version) | None => vec![done()],
-            Some(
-                RowId::Controllers
-                | RowId::QuickActions
-                | RowId::ShortcutsPage
-                | RowId::Licenses
-                | RowId::LibrarySections
-                | RowId::Palette
-                | RowId::AdvancedChanged,
-            ) => vec![Hint::new(HintKey::Confirm, common::common_open()), done()],
-            Some(RowId::Bitrate) if !pyrowave_rate(ctx) => vec![
+            (Some(RowId::CustomSize), _) => vec![
+                Hint::new(HintKey::Confirm, console::console_resolution_type_action()),
+                done(),
+            ],
+            (None, _) | (_, Some(RowAction::Info)) => vec![done()],
+            // Every other action row opens what it names.
+            (_, Some(_)) => vec![Hint::new(HintKey::Confirm, common::common_open()), done()],
+            (Some(RowId::Bitrate), _) if !pyrowave_rate(ctx) => vec![
                 adjust(),
                 Hint::new(
                     HintKey::Confirm,
@@ -715,7 +661,7 @@ impl ScreenView for SettingsScreen {
                 ),
                 done(),
             ],
-            Some(RowId::Resolution) => vec![
+            (Some(RowId::Resolution), _) => vec![
                 adjust(),
                 Hint::new(
                     HintKey::Secondary,
@@ -723,7 +669,7 @@ impl ScreenView for SettingsScreen {
                 ),
                 done(),
             ],
-            Some(RowId::RenderScale) => vec![
+            (Some(RowId::RenderScale), _) => vec![
                 adjust(),
                 Hint::new(
                     HintKey::Secondary,
@@ -731,7 +677,7 @@ impl ScreenView for SettingsScreen {
                 ),
                 done(),
             ],
-            Some(_) => vec![
+            _ => vec![
                 adjust(),
                 Hint::new(HintKey::Confirm, common::common_change()),
                 done(),
@@ -758,6 +704,11 @@ impl ScreenView for SettingsScreen {
         let mut rows: Vec<RowSpec> = ids.iter().map(|id| self.spec(*id, &ids, ctx)).collect();
         // Field-open: the row being typed shows the digits so far and the caret.
         if let Some((typing, text)) = self.typing.as_ref() {
+            // The size types into Custom size when that row opened the field.
+            let size_row = match ids.get(self.list.cursor) {
+                Some(RowId::CustomSize) => RowId::CustomSize,
+                _ => RowId::Resolution,
+            };
             let (row, value) = match typing {
                 Typing::Bitrate if text.is_empty() => {
                     (RowId::Bitrate, common::common_unit_mbits().into())
@@ -766,14 +717,13 @@ impl ScreenView for SettingsScreen {
                 Typing::Scale if text.is_empty() => (RowId::RenderScale, "%".into()),
                 Typing::Scale => (RowId::RenderScale, common::common_percent(text)),
                 Typing::Width if text.is_empty() => {
-                    (RowId::Resolution, client::player_resolution_width().into())
+                    (size_row, client::player_resolution_width().into())
                 }
-                Typing::Width => (RowId::Resolution, format!("{text} × \u{2026}")),
-                Typing::Height(w) if text.is_empty() => (
-                    RowId::Resolution,
-                    console::console_resolution_typing_height(w),
-                ),
-                Typing::Height(w) => (RowId::Resolution, format!("{w} × {text}")),
+                Typing::Width => (size_row, format!("{text} × \u{2026}")),
+                Typing::Height(w) if text.is_empty() => {
+                    (size_row, console::console_resolution_typing_height(w))
+                }
+                Typing::Height(w) => (size_row, format!("{w} × {text}")),
             };
             if let Some(i) = ids.iter().position(|id| *id == row) {
                 rows[i].value = Some(value);
@@ -803,8 +753,8 @@ impl ScreenView for SettingsScreen {
         client::prefs_title().into()
     }
 
-    fn pan(&mut self, p: Pointer) -> bool {
-        self.list.pan(p)
+    fn list(&self) -> Option<&MenuList> {
+        Some(&self.list)
     }
 }
 

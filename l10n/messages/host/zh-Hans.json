@@ -236,7 +236,6 @@
 	"apierr_seat_supervisor_unexpected": "席位服务返回了意外结果。",
 	"apierr_seat_supervisor_unreachable": "无法连接席位服务，请稍后再试。",
 	"apierr_seat_supervisor_unreachable_restart": "无法连接席位服务，请重启 Punktfunk 服务后再试。",
-	"apierr_seats_full": "主机已配置 4 个席位，达到上限。",
 	"apierr_seats_key_off": "无法关闭席位。",
 	"apierr_seats_key_on": "无法开启席位。",
 	"apierr_seats_need_windows_server": "席位功能需要 Windows Server。",

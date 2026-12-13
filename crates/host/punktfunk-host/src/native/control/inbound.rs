@@ -87,8 +87,8 @@ impl ControlTask {
 
     /// A `Reconfigure`, as [`reconfigure_ask`] reads it: a codec ask goes on as one; a mode
     /// switch is acked at once with the mode the client now holds, then handed to the stream
-    /// thread with its view. A refused switch hands nothing on; a joiner's is refused while its
-    /// display is held.
+    /// thread with its view, after the size its picture has on the glass when that changed. A
+    /// refused switch hands nothing on; a joiner's is refused while its display is held.
     async fn on_reconfigure(&mut self, req: Reconfigure) -> Step {
         let now = std::time::Instant::now();
         let too_soon = self
@@ -126,6 +126,9 @@ impl ControlTask {
         };
         self.send(&ack).await?;
         if let Some(asked) = accepted {
+            if let Some(mm) = req.display_mm.held() {
+                self.task.ends.display_mm_tx.send(mm)?;
+            }
             self.task.ends.reconfig_tx.send(asked)?;
         }
         Ok(())
@@ -187,7 +190,7 @@ impl ControlTask {
         self.task.ends.bitrate_tx.send(want)?;
         if prev_live > 0 && want >= prev_live.saturating_add(prev_live / 5) {
             self.crisp_refresh_clean = None;
-            let _ = self.task.ends.keyframe_tx.send(());
+            let _ = self.task.ends.keyframe_tx.send(None);
         } else if prev_live > 0 && want < prev_live {
             self.crisp_refresh_clean = Some(0);
         }
@@ -355,10 +358,7 @@ impl ControlTask {
 
     /// The WRITE half of CLIPBOARD: a client selection to install on the host clipboard.
     fn on_clip_offer(&mut self, offer: ClipOffer) -> Step {
-        if clip_offer_permitted(
-            self.task.session_grants.load(Ordering::Relaxed),
-            self.task.clip_enabled.load(Ordering::SeqCst),
-        ) {
+        if pf_clipboard::sync_permitted(&self.task.session_grants, &self.task.clip_enabled) {
             tracing::debug!(
                 seq = offer.seq,
                 kinds = offer.kinds.len(),
@@ -485,7 +485,12 @@ pub(crate) mod tests {
         use crate::native::tests::Verdict::Wanted;
         let (hd, uhd) = (mode(1920, 1080, 60), mode(3840, 2160, 60));
         let viewed = (uhd, Some((1920, 1080)));
-        let req = |mode, view| Reconfigure { mode, exclude_codecs: 0, view };
+        let req = |mode, view| Reconfigure {
+            mode,
+            exclude_codecs: 0,
+            view,
+            ..Default::default()
+        };
         let row = |name, held, req, (exact, live), handed, held_after, verdict| AskRow {
             name, held, req, exact, live, handed, held_after, verdict,
         };
@@ -576,6 +581,7 @@ pub(crate) mod tests {
             mode,
             exclude_codecs,
             view,
+            ..Default::default()
         };
         let held = asked(mode, None);
         let ask = |req: Reconfigure| reconfigure_ask(&req, &held, H265, true, false);

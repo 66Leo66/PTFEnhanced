@@ -88,6 +88,59 @@ async fn host_actions_follow_the_power_grant() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// `host.update` follows the manage grant, not Power: a device without it is refused by name,
+/// one with it gets past the grant to the update's own refusal. No release is cached in a
+/// test, so nothing can start, and no row is listed.
+#[tokio::test]
+async fn the_update_action_follows_the_manage_grant() {
+    use punktfunk_core::quic::{GRANT_GAMEPAD, GRANT_MANAGE_GAMES, GRANT_POWER};
+    let np = Arc::new(
+        crate::native_pairing::NativePairing::load_with(
+            Some(crate::test_support::scratch().join("pf-mgmt-update-action.json")),
+            None,
+            false,
+        )
+        .unwrap(),
+    );
+    let (power_fp, manager_fp) = ("aaaa00000011", "bbbb00000012");
+    for (name, fp, grants) in [
+        ("power", power_fp, GRANT_GAMEPAD | GRANT_POWER),
+        ("manager", manager_fp, GRANT_GAMEPAD | GRANT_MANAGE_GAMES),
+    ] {
+        let access = crate::native_pairing::Access {
+            grants,
+            expires_unix: None,
+            until_disconnect: false,
+        };
+        np.add_with_access(name, fp, Some(access)).unwrap();
+    }
+    let app = test_app_native(test_state(), np);
+    let as_device = |mut req: axum::http::Request<Body>, fp: &str| {
+        req.extensions_mut()
+            .insert(PeerCertFingerprint(Some(fp.to_string())));
+        req
+    };
+    let update = || {
+        axum::http::Request::post("/api/v1/actions/host.update")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let (status, body) = send(&app, as_device(update(), power_fp)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "Power is not Manage: {body}");
+    assert_eq!(body["code"], "device_not_allowed_to_manage_host", "{body}");
+
+    let (status, body) = send(&app, as_device(update(), manager_fp)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "past the grant: {body}");
+
+    let (_, body) = send(&app, as_device(get_req("/api/v1/actions"), manager_fp)).await;
+    let listed = body["actions"].as_array().unwrap();
+    assert!(
+        listed.iter().all(|a| a["id"] != "host.update"),
+        "nothing on offer, no row: {body}"
+    );
+}
+
 /// Pause and remove need the manage-games bit on the cert lane; a stored pre-manage Full
 /// still carries it. `/status` tells each device its own grants and the operator none.
 #[tokio::test]
@@ -247,6 +300,71 @@ async fn display_next_needs_a_live_session_and_the_screen_grant() {
         !stop.load(Ordering::SeqCst) && !quit.load(Ordering::SeqCst),
         "a display action ends no session"
     );
+}
+
+/// A device whose pin moved to its ML-DSA-87 certificate is the same device on the certificate
+/// lane. Once a handshake confirmed the pin, the name's certificate is refused.
+#[tokio::test]
+async fn cert_auth_follows_a_moved_pin() {
+    let store = crate::test_support::scratch().join("pf-mgmt-cert-pin.json");
+    let _ = std::fs::remove_file(&store);
+    let np = Arc::new(
+        crate::native_pairing::NativePairing::load_with(Some(store), None, false).unwrap(),
+    );
+    let (name, pin) = ([0xa1; 32], [0xb2; 32]);
+    np.add("desk", &hex::encode(name)).unwrap();
+    assert!(np.hold_pin(&name, &pin));
+    let app = test_app_native(test_state(), np);
+    let (name, pin) = (hex::encode(name), hex::encode(pin));
+    let host = |fp| send_cert(&app, get_req("/api/v1/host"), fp);
+    assert_ne!(
+        host(&name).await,
+        StatusCode::UNAUTHORIZED,
+        "pending: the name admits"
+    );
+    assert_ne!(host(&pin).await, StatusCode::UNAUTHORIZED, "the pin admits");
+    assert_eq!(
+        host(&name).await,
+        StatusCode::UNAUTHORIZED,
+        "the name is retired"
+    );
+}
+
+/// Once P-256 is refused (1.0.0), a certificate whose key is not ML-DSA-87 (P-256, P-384, or a
+/// key of no device type) hears `client_update_required` on the HTTPS lane, which an app that
+/// doesn't know the code shows in English. The device's ML-DSA-87 certificate passes, and so
+/// does a tunnelled request, whose key the QUIC handshake judged.
+#[tokio::test]
+async fn a_refused_p256_certificate_is_told_to_update() {
+    use crate::https::{KeyAlgorithm, PeerCertKey};
+    let store = crate::test_support::scratch().join("pf-mgmt-cert-refuse.json");
+    let _ = std::fs::remove_file(&store);
+    let np = Arc::new(
+        crate::native_pairing::NativePairing::load_with(Some(store), None, false).unwrap(),
+    );
+    let (name, pin) = ([0xc1; 32], [0xd2; 32]);
+    np.add("desk", &hex::encode(name)).unwrap();
+    assert!(np.hold_pin(&name, &pin));
+    np.refuse_p256();
+    let app = test_app_native(test_state(), np);
+    let req = |fp: [u8; 32], key: Option<Option<KeyAlgorithm>>| {
+        let mut req = get_req("/api/v1/host");
+        req.extensions_mut()
+            .insert(PeerCertFingerprint(Some(hex::encode(fp))));
+        if let Some(key) = key {
+            req.extensions_mut().insert(PeerCertKey(key));
+        }
+        req
+    };
+    for key in [Some(KeyAlgorithm::P256), Some(KeyAlgorithm::P384), None] {
+        let (status, body) = send(&app, req(name, Some(key))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{key:?}");
+        assert_eq!(body["code"], "client_update_required", "{body}");
+    }
+    let (status, body) = send(&app, req(pin, Some(Some(KeyAlgorithm::MlDsa87)))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send(&app, req(pin, None)).await;
+    assert_eq!(status, StatusCode::OK, "a tunnelled request: {body}");
 }
 
 /// A paired streaming cert reaches only the read-only allowlist; PIN and mutating routes need the operator bearer.

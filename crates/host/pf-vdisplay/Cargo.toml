@@ -33,7 +33,7 @@ tracing = "0.1"
 # API), and the policy/preset types derive utoipa `ToSchema` for the OpenAPI document.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-utoipa = { version = "5", features = ["axum_extras"] }
+utoipa = { version = "6", features = ["axum_extras"] }
 sha2 = "0.11"
 hex = "0.4"
 
@@ -69,6 +69,8 @@ bitflags = "2"
 # Umbriel re-lights a returning head over `zwlr_output_manager_v1` (umbriel/output_mgmt.rs).
 # Already in the host's closure through pf-inject.
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+# The memfd behind the copy `render_request` sends. Already in the host's closure through pf-encode.
+rustix = { version = "1", features = ["fs"] }
 # The gamescope bare-spawn splash client (gamescope/splash.rs): pure-Rust X11 core protocol (the
 # same no-libxcb-link stance as pf-capture's XFixes cursor source), no extension features needed.
 x11rb = { version = "0.14", default-features = false }
@@ -86,6 +88,8 @@ objc2-core-foundation = { workspace = true }
 objc2-core-graphics = { workspace = true }
 # A screen's HDR headroom (`vdisplay/macos.rs`).
 objc2-app-kit = { workspace = true }
+# The user-activity assertion that lights a sleeping display (`vdisplay/macos.rs`).
+objc2-io-kit = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 pf-paths-win = { path = "../pf-paths-win" }

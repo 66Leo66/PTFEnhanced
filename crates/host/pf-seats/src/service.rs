@@ -1,29 +1,34 @@
-//! Serialized command dispatch over a validated ledger and platform backend.
+//! Carries out the supervisor's commands, one at a time, on the ledger and the platform.
 //!
-//! Each mutation is applied to a clone, persisted with a new generation, then
-//! published in memory. Provisioning precedes the create commit; a create that
-//! fails in either removes what it made through the backend's marker-checked
-//! remove, and only an explicit Delete removes a committed seat's account.
-//! Runtime observations, including backend failures, are persisted. Startup
-//! reconciliation starts autostart seats and refreshes the rest. One mutex
-//! serializes lifecycle calls because four seats do not need rollback races; the
-//! ledger's own lock is never held across a backend call that takes time (a
-//! create, start, stop, delete or Enable), only for the edit and its write, so
-//! `List` answers while a seat takes its tens of seconds to come up. A password check runs under
-//! the attempt limits of [`crate::attempts`]; a Linux one runs outside the mutex too. A person's
+//! A change to the ledger is applied to a copy, saved with a new generation number, and only
+//! then published in memory.
+//!
+//! - **Create**: the account is provisioned first, then the row is saved. If either step fails,
+//!   what was made is removed again through the backend's `remove`, which checks the account's
+//!   marker. Only an explicit `Delete` removes the account of a saved seat.
+//! - **Runtime state**: what the backend observes, failures included, is saved too.
+//! - **At startup**: seats marked autostart are started and the state of the others is read.
+//!
+//! Two locks. `ops` lets one lifecycle call run at a time: a few seats need nothing finer. The
+//! ledger's own lock is held only for an edit and its save, never across a slow backend call
+//! (create, start, stop, delete, Enable), so `List` still answers while a seat takes tens of
+//! seconds to start.
+//!
+//! A password check runs under the limits of [`crate::attempts`]. On Linux it also runs outside
+//! `ops`. The accounts' failures are kept in [`PASSWORD_FAILURES`] across a restart. A person's
 //! Linux row starts only through [`unlock`].
 
 mod pads;
 mod unlock;
 
-use crate::attempts::{Attempts, Outcome, Target};
-use crate::backend::{BackendError, PlatformBackend};
+use crate::attempts::{Attempts, Outcome, Saved, Target, Ticket, SAVED_BYTES};
+use crate::backend::{BackendError, PlatformBackend, HOST_CERT_FILE, HOST_MLDSA_CERT_FILE};
 use crate::ipc::{
     ApiError, Command, CommandResult, Diagnostic, DiagnosticLevel, DoctorReport, ErrorCode,
     SeatingStatus,
 };
 use crate::model::{CreateSeat, Ledger, RuntimeState, RuntimeStatus, Seat, SeatId};
-use crate::persistence::{LedgerStore, StoreError};
+use crate::persistence::{LedgerStore, SecretRoot, StoreError};
 use crate::secret::Secret;
 use crate::unlock::Challenges;
 use std::path::Path;
@@ -32,6 +37,8 @@ use std::time::Instant;
 
 /// The device a password typed in the console counts against.
 const CONSOLE: &str = "console";
+/// The file under the ledger's root that keeps each account's failed password checks.
+const PASSWORD_FAILURES: &str = "password-failures.json";
 
 pub struct SeatService<B> {
     backend: B,
@@ -43,12 +50,17 @@ pub struct SeatService<B> {
     ops: Mutex<()>,
     /// Failed password checks and key proofs, per device and per account.
     attempts: Mutex<Attempts>,
+    /// Held from a password check's count through the write of [`PASSWORD_FAILURES`], so the
+    /// file takes the counts in order. `attempts` is taken inside it and released before the write.
+    saving: Mutex<()>,
     /// The live challenge of each person's device with a key.
     challenges: Mutex<Challenges>,
     /// The start, stop or delete in flight; `List` reports its seat's published state meanwhile.
     changing: Mutex<Option<Change>>,
     /// Held by the one box-wide Flatpak change allowed at a time.
     flatpak: Mutex<()>,
+    /// Held by the one box-wide emulator change allowed at a time.
+    emulator: Mutex<()>,
 }
 
 /// A change to one seat's unit or account, and whether a stop has reached it as a start.
@@ -64,18 +76,21 @@ impl<B: PlatformBackend> SeatService<B> {
     }
 
     /// A service over `store`, already open: the caller may reshape its root's mode before the
-    /// ledger loads.
+    /// ledger loads. The accounts' failed password checks load from the same root.
     pub fn with_store(store: LedgerStore, backend: B) -> Result<Self, StoreError> {
         let ledger = store.load()?;
+        let attempts = saved_attempts(store.root());
         Ok(Self {
             backend,
             store,
             ledger: Mutex::new(ledger),
             ops: Mutex::new(()),
-            attempts: Mutex::new(Attempts::default()),
+            attempts: Mutex::new(attempts),
+            saving: Mutex::new(()),
             challenges: Mutex::new(Challenges::default()),
             changing: Mutex::new(None),
             flatpak: Mutex::new(()),
+            emulator: Mutex::new(()),
         })
     }
 
@@ -122,6 +137,12 @@ impl<B: PlatformBackend> SeatService<B> {
             Command::RemoveFlatpak { id, purge } => {
                 self.flatpak(&id, |b| b.remove_flatpak(&id, purge).map(|()| None))
             }
+            Command::InstallEmulator { id } => {
+                self.emulator(&id, |b| b.install_emulator(&id).map(Some))
+            }
+            Command::RemoveEmulator { id } => {
+                self.emulator(&id, |b| b.remove_emulator(&id).map(|()| None))
+            }
             Command::Unlock { id, device, proof } => self.unlock(&id, &device, proof),
             Command::UnlockState { id, fingerprint } => self.unlock_state(&id, &fingerprint),
             Command::Challenge { id, fingerprint } => self.challenge(&id, &fingerprint),
@@ -131,7 +152,43 @@ impl<B: PlatformBackend> SeatService<B> {
             Command::Pads => self.pads(),
             Command::Lend { id, key } => self.lend(&id, &key),
             Command::TakeBack { key } => self.take_back(&key),
+            // Neither the ledger nor `ops`: a seat's start never holds a library change back.
+            Command::SyncLibrary => self
+                .backend
+                .sync_library()
+                .map(|changed| CommandResult::Synced { changed })
+                .map_err(ApiError::from),
         }
+    }
+
+    /// A box-wide emulator change for `id`, checked before `run` sees it, one at a time as a
+    /// Flatpak change is ([`Self::flatpak`]). `run` answers hermir's row for the copy.
+    fn emulator(
+        &self,
+        id: &str,
+        run: impl FnOnce(&B) -> Result<Option<String>, BackendError>,
+    ) -> Result<CommandResult, ApiError> {
+        if !crate::ipc::valid_emulator_id(id) {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "not a catalog emulator id",
+            ));
+        }
+        let _one = match self.emulator.try_lock() {
+            Ok(one) => one,
+            Err(std::sync::TryLockError::Poisoned(one)) => one.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(ApiError::new(
+                    ErrorCode::Conflict,
+                    "another emulator change is running",
+                ));
+            }
+        };
+        let row = run(&self.backend)?;
+        Ok(CommandResult::Emulator {
+            id: id.to_owned(),
+            row,
+        })
     }
 
     /// A box-wide Flatpak change for `id`, checked before `run` sees it. It holds neither the
@@ -169,15 +226,20 @@ impl<B: PlatformBackend> SeatService<B> {
         &self.backend
     }
 
-    /// Records the pin of `seat`'s host while it runs. A host that hasn't written its identity
-    /// yet leaves the last pin known.
+    /// Records the pins of `seat`'s host while it runs, one per certificate. A host that hasn't
+    /// written an identity yet leaves the last pin known.
     fn learn_pin(&self, seat: &mut Seat) {
         if seat.runtime.state != RuntimeState::Running {
             return;
         }
-        let dir = self.backend.host_config_dir(seat);
-        if let Some(pin) = dir.and_then(|dir| host_fingerprint(&dir)) {
+        let Some(dir) = self.backend.host_config_dir(seat) else {
+            return;
+        };
+        if let Some(pin) = host_fingerprint(&dir, HOST_CERT_FILE) {
             seat.fingerprint = Some(pin);
+        }
+        if let Some(pin) = host_fingerprint(&dir, HOST_MLDSA_CERT_FILE) {
+            seat.pq_fingerprint = Some(pin);
         }
     }
 
@@ -277,11 +339,9 @@ impl<B: PlatformBackend> SeatService<B> {
     fn create(&self, request: CreateSeat) -> Result<CommandResult, ApiError> {
         let _op = self.op();
         // Allocated on a copy: provisioning takes minutes, and the ledger answers meanwhile.
-        let seat = self
-            .lock()
-            .clone()
-            .allocate(request)
-            .map_err(ApiError::from)?;
+        let mut next = self.lock().clone();
+        self.room(&next)?;
+        let seat = next.allocate(request).map_err(ApiError::from)?;
         if let Err(error) = self.backend.provision(&seat) {
             // A name the backend refused, or an account that is not the seat's, made nothing of
             // ours. Any other failure may have made the account, and no ledger row will name it.
@@ -291,6 +351,14 @@ impl<B: PlatformBackend> SeatService<B> {
             return Err(ApiError::from(error));
         }
         self.land(seat)
+    }
+
+    /// Refuses a new row on a box whose ledger holds its seat limit already. The backend may
+    /// read a file for the limit, so no caller holds the ledger lock.
+    fn room(&self, ledger: &Ledger) -> Result<(), ApiError> {
+        ledger
+            .room(self.backend.seat_limit())
+            .map_err(ApiError::from)
     }
 
     /// Puts `seat`, whose account the backend has readied, in the ledger. A row that no longer
@@ -310,6 +378,7 @@ impl<B: PlatformBackend> SeatService<B> {
     /// prepared it for, so a person's row on that uid under another name refuses it.
     fn adopt_owner(&self, account: &str) -> Result<CommandResult, ApiError> {
         let _op = self.op();
+        let limit = self.backend.seat_limit();
         let (stale, mut seat) = {
             let current = self.lock();
             let stale = current.owner().cloned();
@@ -322,6 +391,7 @@ impl<B: PlatformBackend> SeatService<B> {
             if let Some(owner) = &stale {
                 next.remove(&owner.id);
             }
+            next.room(limit).map_err(ApiError::from)?;
             let seat = next.allocate_owner(account).map_err(ApiError::from)?;
             (stale, seat)
         };
@@ -369,9 +439,9 @@ impl<B: PlatformBackend> SeatService<B> {
     ) -> Result<CommandResult, ApiError> {
         let account = format!("sid:{sid}");
         let _op = self.op();
-        let mut seat = self
-            .lock()
-            .clone()
+        let mut next = self.lock().clone();
+        self.room(&next)?;
+        let mut seat = next
             .allocate_adopted(request, sid)
             .map_err(ApiError::from)?;
         let target = Target {
@@ -420,6 +490,7 @@ impl<B: PlatformBackend> SeatService<B> {
     /// the account doesn't resolve, is the owner's or is another row's.
     fn person_row(&self, request: &CreateSeat) -> Result<Seat, ApiError> {
         let mut current = self.lock().clone();
+        self.room(&current)?;
         let uid = self
             .backend
             .account_uid(request.account.trim(), &current)
@@ -469,9 +540,32 @@ impl<B: PlatformBackend> SeatService<B> {
             Err(error) if unproven(&error.code) => Outcome::Failed,
             Err(_) => Outcome::Unjudged,
         };
-        self.attempts()
-            .settle(target, ticket, outcome, Instant::now());
+        self.count(target, ticket, outcome);
         answer.map_err(ApiError::from)
+    }
+
+    /// Counts `outcome` for `target`. A password judged right or wrong changes the accounts'
+    /// failures, which are then written to [`PASSWORD_FAILURES`] outside the `attempts` lock. A
+    /// write that fails is logged: the limit still holds in memory.
+    fn count(&self, target: Target<'_>, ticket: Ticket, outcome: Outcome) {
+        let now = Instant::now();
+        if outcome == Outcome::Unjudged || target.account.is_none() {
+            self.attempts().settle(target, ticket, outcome, now);
+            return;
+        }
+        let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = {
+            let mut attempts = self.attempts();
+            attempts.settle(target, ticket, outcome, now);
+            attempts.export(now, unix_now())
+        };
+        let Some(bytes) = saved.to_json() else {
+            tracing::warn!(cap = SAVED_BYTES, "password failures over the file's cap");
+            return;
+        };
+        if let Err(error) = self.store.root().write_atomic(PASSWORD_FAILURES, &bytes) {
+            tracing::warn!(%error, "password failures not saved");
+        }
     }
 
     fn start(&self, id: &SeatId) -> Result<CommandResult, ApiError> {
@@ -560,13 +654,15 @@ impl<B: PlatformBackend> SeatService<B> {
             }
             Err(error) => {
                 // The backend's own account of the failure, when it has one, is the sentence
-                // the console shows; the code and the operator's message go to the caller.
+                // the console shows; the code and the operator's message go to the caller. A
+                // start refused at the desk failed nothing: the row keeps the unit's state.
                 // What the failed change left running beside the unit is taken back now.
                 let observed = self.backend.status(&original);
                 if let Ok(status) = &observed {
                     self.backend.reconcile(&original, status);
                 }
                 seat.runtime = match observed {
+                    Ok(status) if error.code == "account_at_desk" => status,
                     Ok(status)
                         if status.state == RuntimeState::Failed && status.detail.is_some() =>
                     {
@@ -772,8 +868,19 @@ fn unproven(code: &str) -> bool {
 }
 
 impl From<crate::model::ValidationError> for ApiError {
+    /// A seat limit refusal is a sentence for the console, the English of the host message
+    /// `apierr_seat_limit_reached`.
     fn from(error: crate::model::ValidationError) -> Self {
-        use crate::model::ValidationError::{Duplicate, NoAllocation, TooManySeats};
+        use crate::model::ValidationError::{Duplicate, NoAllocation, SeatLimit, TooManySeats};
+        if let SeatLimit(limit) = error {
+            let seats = if limit == 1 { "seat" } else { "seats" };
+            let english = format!(
+                "This host already serves {limit} {seats}, the most its seat limit allows."
+            );
+            let mut refusal = Self::new(ErrorCode::Capacity, english).said("seat_limit_reached");
+            refusal.params.insert("count".into(), limit.to_string());
+            return refusal;
+        }
         let code = match &error {
             TooManySeats(_) | NoAllocation(_) => ErrorCode::Capacity,
             Duplicate { .. } => ErrorCode::Conflict,
@@ -787,6 +894,7 @@ impl From<BackendError> for ApiError {
     fn from(error: BackendError) -> Self {
         Self {
             message: error.to_string(),
+            refusal: Some(error.code),
             said: error.said,
             params: error.params,
             ..Self::new(ErrorCode::Backend, "")
@@ -804,11 +912,32 @@ fn not_found(id: &SeatId) -> ApiError {
     ApiError::new(ErrorCode::NotFound, format!("seat {id} does not exist"))
 }
 
-/// SHA-256 of the certificate DER in `dir`'s `native-cert.pem`, lowercase hex: the pin a client
-/// dials that host with.
-fn host_fingerprint(dir: &Path) -> Option<String> {
+/// The accounts' failed password checks the last run saved under `root`. A file that can't be
+/// read or parsed is logged and loads as none: the supervisor starts all the same.
+fn saved_attempts(root: &SecretRoot) -> Attempts {
+    let mut attempts = Attempts::default();
+    match root.read_current(PASSWORD_FAILURES, SAVED_BYTES) {
+        Ok(None) => {}
+        Ok(Some(bytes)) => match Saved::parse(&bytes) {
+            Some(saved) => attempts.import(saved, Instant::now(), unix_now()),
+            None => tracing::warn!("password failures file unreadable"),
+        },
+        Err(error) => tracing::warn!(%error, "password failures file not loaded"),
+    }
+    attempts
+}
+
+/// The wall clock in unix seconds.
+fn unix_now() -> i64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// SHA-256 of the certificate DER in `dir`'s `file`, lowercase hex: the pin a client dials that
+/// host with.
+fn host_fingerprint(dir: &Path, file: &str) -> Option<String> {
     use rustls::pki_types::{pem::PemObject as _, CertificateDer};
-    let der = CertificateDer::from_pem_file(dir.join("native-cert.pem")).ok()?;
+    let der = CertificateDer::from_pem_file(dir.join(file)).ok()?;
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der.as_ref());
     Some(hex::encode(digest.as_ref()))
 }

@@ -4,8 +4,9 @@
 //! the group as its filter rather than a filtered copy, so the art pump, fetch, and shared
 //! model never learn a collection exists. A tile is as wide as the home's host tile.
 
-use crate::collate::{collate, worth_browsing, GroupBy, GroupKey, SortKey};
+use crate::collate::{regroup, GroupBy, GroupKey};
 use crate::library::{initials, LibraryGame};
+use crate::screens::library::card::crop;
 use crate::theme::{art_sampling, fill, stroke, Fonts, Frame, PanelStroke, W};
 use skia_safe::{Canvas, Color4f, Image, Matrix, Point, RRect, Rect, TileMode};
 use std::collections::HashMap;
@@ -44,14 +45,18 @@ pub(crate) struct Collection {
     pub fan: Vec<usize>,
 }
 
-/// The row's tiles; none unless [`worth_browsing`]. Launchers keep their own row.
-pub(crate) fn collections(games: &[LibraryGame], sort: SortKey) -> Vec<Collection> {
-    if !worth_browsing(games) {
+/// The row's tiles, each group in the order of `sorted`, the whole shelf as sorted
+/// ([`regroup`]); none with fewer than two, as [`crate::collate::worth_browsing`] says.
+/// Launchers keep their own row.
+pub(crate) fn collections(games: &[LibraryGame], sorted: &[usize]) -> Vec<Collection> {
+    let groups: Vec<_> = (regroup(games, sorted, GroupBy::Platform).into_iter())
+        .filter(|g| g.key != GroupKey::Launchers)
+        .collect();
+    if groups.len() < 2 {
         return Vec::new();
     }
-    collate(games, sort, Some(GroupBy::Platform))
+    groups
         .into_iter()
-        .filter(|g| g.key != GroupKey::Launchers)
         .map(|g| Collection {
             count: g.games.len(),
             fan: g.games.iter().copied().take(FAN).collect(),
@@ -223,21 +228,13 @@ fn plate(canvas: &Canvas, ui: &Frame, rr: RRect, k: f64) {
     );
 }
 
-/// Centre-crop to the card's 2:3 and fill the round-rect with one shader.
+/// The cover cropped to the card's 2:3 ([`crop`]), filling the round-rect with one shader.
 ///
 /// Not `clip_rrect` + `draw_image_rect`: a rotated round-rect clip is no longer
 /// axis-aligned and falls back to a clip mask (three covers × five tiles = fifteen
 /// masks a frame). If this goes back to a clip, `FAN_ROT_DEG` must go to zero with it.
 fn draw_cover(canvas: &Canvas, img: &Image, front: Rect, rr: RRect) {
-    let (iw, ih) = (img.width() as f32, img.height() as f32);
-    let aspect = front.width() / front.height();
-    let src = if iw / ih > aspect {
-        let sw = ih * aspect;
-        Rect::from_xywh((iw - sw) / 2.0, 0.0, sw, ih)
-    } else {
-        let sh = iw / aspect;
-        Rect::from_xywh(0.0, (ih - sh) / 2.0, iw, sh)
-    };
+    let src = crop(img, front);
     let (sx, sy) = (front.width() / src.width(), front.height() / src.height());
     let mut local = Matrix::scale((sx, sy));
     local.post_translate((front.left - src.left * sx, front.top - src.top * sy));
@@ -290,6 +287,7 @@ fn draw_monogram(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collate::{filtered, SortKey};
     use crate::theme::{contrast, over};
 
     fn game(id: &str, launcher: bool, platform: Option<&str>) -> LibraryGame {
@@ -298,16 +296,8 @@ mod tests {
             title: id.into(),
             store: "steam".into(),
             launcher,
-            icon: String::new(),
             platform: platform.map(str::to_string),
-            developer: None,
-            year: None,
-            genres: Vec::new(),
-            stats: None,
-            running: false,
-            endable: false,
-            install: None,
-            overrides: None,
+            ..Default::default()
         }
     }
 
@@ -319,13 +309,14 @@ mod tests {
             game("a", false, None),
             game("b", false, None),
         ];
+        let sorted = |games: &[LibraryGame]| filtered(games, SortKey::HostOrder, None);
         assert!(
-            collections(&one, SortKey::HostOrder).is_empty(),
+            collections(&one, &sorted(&one)).is_empty(),
             "a launcher and one store made a row"
         );
         let mut two = one.to_vec();
         two.push(game("p", false, Some("PS2")));
-        let row = collections(&two, SortKey::HostOrder);
+        let row = collections(&two, &sorted(&two));
         let labels: Vec<&str> = row.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(labels, ["PS2", "Steam"]);
         assert_eq!(row[1].fan, [1, 2], "the deck fans the group's own titles");

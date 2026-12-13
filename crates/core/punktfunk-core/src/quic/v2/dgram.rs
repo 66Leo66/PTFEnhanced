@@ -62,9 +62,9 @@ pub fn kind_of(v1_datagram: &[u8]) -> Option<u64> {
     .find(|&k| inner_tags(k).contains(&tag))
 }
 
-/// `kind ‖ payload`.
+/// `kind ‖ payload`, reserved exactly: `Bytes::from` takes a full `Vec` without a new allocation.
 pub fn encode(kind: u64, payload: &[u8]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(payload.len() + 2);
+    let mut b = Vec::with_capacity(varint_len(kind) + payload.len());
     put_varint(&mut b, kind);
     b.extend_from_slice(payload);
     b
@@ -154,8 +154,9 @@ pub struct Feedback {
     pub loss_ppm: u32,
     /// What the window's dead frames add to `loss_ppm`: `loss_ppm + dead_ppm` is every data
     /// shard that never arrived. Dead-frame holes inform the report, link health and the
-    /// operator; the host's automatic responses read `loss_ppm` alone, parity-repairable
-    /// loss, until the FEC policy says otherwise. A client before it sends `0`.
+    /// operator, and keep the host's encoder on confirmed references; its rate and FEC read
+    /// `loss_ppm` alone, parity-repairable loss, until the FEC policy says otherwise. A
+    /// client before it sends `0`.
     pub dead_ppm: u32,
     /// Media packets received this session.
     pub packets_received: u64,
@@ -371,6 +372,7 @@ mod tests {
             (&rumble[..], DGRAM_RUMBLE),
         ] {
             let w = wrap(v1).unwrap();
+            assert_eq!(w.len(), w.capacity());
             assert_eq!(get_varint(&w).unwrap().0, kind);
             let back = decode(&w).unwrap();
             let inner = match back {

@@ -6,13 +6,14 @@
 //!    `swaymsg -t get_outputs`.
 //! 2. `swaymsg output <NAME> mode --custom WxH@HzHz` sets the client's mode. A fresh
 //!    headless output needs a real mode for a refresh clock or it produces no frames.
-//! 3. The ScreenCast portal yields the PipeWire node. There is no GUI picker, so a
-//!    managed `~/.config/xdg-desktop-portal-wlr/config` sets `chooser_type=simple` and a
+//! 3. The capture reads the output directly. Its fallback, the ScreenCast portal, waits
+//!    until the capture asks ([`crate::portal_cast::deferred`]). There is no GUI picker, so
+//!    a managed `~/.config/xdg-desktop-portal-wlr/config` sets `chooser_type=simple` and a
 //!    `chooser_cmd` that cats a per-session file (`Monitor: <NAME>` — xdpw 0.8 parses
 //!    that prefix strictly). Host shutdown puts the user's chooser back
 //!    ([`restore_chooser_on_shutdown`]); the portal restarts on each change.
-//! 4. Teardown is ordered: drop closes the ScreenCast session and waits for the portal
-//!    to confirm, then `swaymsg output <NAME> unplug` (sway ≥1.8). See [`Keepalive`].
+//! 4. Teardown is ordered: a fallback cast closes and the portal confirms, then
+//!    `swaymsg output <NAME> unplug` (sway ≥1.8). See [`OutputGuard`].
 //! 5. The output, and the heads `exclusive` disables, are journaled before the step
 //!    ([`crate::topology_journal`]): a host that dies leaves them for the next one.
 //!
@@ -22,10 +23,8 @@
 
 use super::{DisplayOwnership, Mode, VirtualDisplay, VirtualOutput};
 use crate::monitors::DISABLE_BUDGET;
-use crate::portal_cast::StopGuard;
 use crate::topology_journal::{self as journal, Head, Undo};
 use anyhow::{anyhow, bail, Context, Result};
-use std::os::fd::OwnedFd;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -87,40 +86,108 @@ pub struct WlrootsDisplay {
     /// before it: the owner key of this output once kept, and the budget's own-display exemption.
     last_slot: Option<u32>,
 
-    /// Out-of-band cursor request: prefer portal `CursorMode::Metadata` (`SPA_META_Cursor`
-    /// for the channel + blend). Off: prefer `Embedded` (compositor paints the pointer).
-    ///
-    /// Preference only: [`crate::portal_cursor`] matches what xdpw advertises — an
-    /// unadvertised mode closes the session. xdpw refuses metadata by construction, so
-    /// this backend always degrades to `Embedded`.
+    /// The session asked for an out-of-band cursor. Neither direct capture nor xdpw offers
+    /// one, so the pointer is always in the frames. Part of the output's reuse key only.
     hw_cursor: bool,
-    /// Last portal-negotiated cursor mode. The host must read this rather than infer
-    /// overlay absence from `hw_cursor`.
-    last_cursor_mode: Option<crate::portal_cursor::Mode>,
     /// Journal seqs of the heads `exclusive` disabled, across every `create` of this instance:
     /// one instance serves the host retry loop, and only attempt 1 finds heads to disable.
     /// The registry takes them after a pooled `create` and runs them when the group empties;
     /// [`Drop`] runs what a create that never reached the pool left.
     pending_undo: Vec<u64>,
-    /// ScreenCast from the `create` that just ran, until
-    /// [`session_cast_for`](VirtualDisplay::session_cast_for) hands it to the session. The
-    /// pooled output never holds the portal fd.
-    pending_cast: Option<PendingCast>,
-    /// The registry splits output and cast lifetimes around `create`. Direct callers keep
-    /// both on the returned output.
-    handoff_cast: bool,
     /// `mode_conflict: join` admitted this session.
     join_live: bool,
-    /// The last `create`'s head, which [`apply_position`](VirtualDisplay::apply_position) moves.
-    last_output: Option<String>,
+    /// The size the picture has on the client's glass ([`VirtualDisplay::set_display_mm`]).
+    display_mm: Option<(u16, u16)>,
 }
 
-/// A parked ScreenCast of `name`: node, portal fd, and the guard that closes it.
-struct PendingCast {
-    node_id: u32,
-    fd: OwnedFd,
-    name: String,
-    stop: StopGuard,
+/// Put `name` at `scale`, the one that fits the client's glass, when sway brought it up at
+/// scale 1. Any other scale is an `output` rule in the sway config and stays.
+fn fit_scale(name: &str, scale: f64) {
+    let heads = list_monitors().unwrap_or_default();
+    let unscaled = |m: &crate::monitors::PhysicalMonitor| {
+        m.connector == name && crate::panel_scale::same(m.scale, 1.0)
+    };
+    if !heads.iter().any(unscaled) {
+        return;
+    }
+    match swaymsg(&["output", name, "scale", &scale.to_string()]) {
+        Ok(_) => tracing::info!(output = %name, scale, "sway: output scaled to fit the client"),
+        Err(e) => tracing::warn!(
+            output = %name, scale, error = %format!("{e:#}"),
+            "sway kept the output at scale 1"
+        ),
+    }
+}
+
+/// Watch the compositor for config reloads, once per host, on its IPC socket. A reload drops
+/// what the host set at runtime, so the registry then puts it back. The watch connects again,
+/// after a pause, when the compositor or its socket goes away.
+fn watch_reloads() {
+    // Only sway and scroll have the socket; another wlroots compositor has nothing to watch.
+    if crate::session::sway_socket().is_none() {
+        return;
+    }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = thread::Builder::new()
+            .name("pf-sway-reloads".into())
+            .spawn(|| loop {
+                if let Err(e) = read_reloads() {
+                    tracing::debug!(error = %format!("{e:#}"), "sway reload watch reconnecting");
+                }
+                thread::sleep(Duration::from_secs(2));
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "sway reload watch not started");
+        }
+    });
+}
+
+/// i3-ipc frames: this magic, the payload length and the type as native u32s, the payload.
+const IPC_MAGIC: &[u8; 6] = b"i3-ipc";
+const IPC_SUBSCRIBE: u32 = 2;
+/// The event bit over the workspace event's type, 0.
+const IPC_EVENT_WORKSPACE: u32 = 0x8000_0000;
+
+fn read_reloads() -> Result<()> {
+    let path = crate::session::sway_socket().context("no sway socket")?;
+    let mut sock = std::os::unix::net::UnixStream::connect(&path)
+        .with_context(|| format!("connect {path}"))?;
+    ipc_send(&mut sock, IPC_SUBSCRIBE, br#"["workspace"]"#)?;
+    loop {
+        let (kind, payload) = ipc_recv(&mut sock)?;
+        if is_reload(kind, &payload) {
+            crate::registry::reloaded("wlroots");
+        }
+    }
+}
+
+fn ipc_send(w: &mut impl std::io::Write, kind: u32, payload: &[u8]) -> Result<()> {
+    let len = u32::try_from(payload.len()).context("sway message too long")?;
+    let mut frame = IPC_MAGIC.to_vec();
+    frame.extend_from_slice(&len.to_ne_bytes());
+    frame.extend_from_slice(&kind.to_ne_bytes());
+    frame.extend_from_slice(payload);
+    w.write_all(&frame).context("send to sway")
+}
+
+fn ipc_recv(r: &mut impl std::io::Read) -> Result<(u32, Vec<u8>)> {
+    let mut head = [0u8; 14];
+    r.read_exact(&mut head).context("read from sway")?;
+    anyhow::ensure!(&head[..6] == IPC_MAGIC, "not an i3-ipc frame");
+    let word = |at: usize| u32::from_ne_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    let (len, kind) = (word(6) as usize, word(10));
+    anyhow::ensure!(len <= 1 << 24, "sway frame of {len} bytes");
+    let mut payload = vec![0; len];
+    r.read_exact(&mut payload).context("read from sway")?;
+    Ok((kind, payload))
+}
+
+/// What sway sends once a config reload is in: a workspace event whose change is `reload`.
+fn is_reload(kind: u32, payload: &[u8]) -> bool {
+    kind == IPC_EVENT_WORKSPACE
+        && serde_json::from_slice::<serde_json::Value>(payload)
+            .is_ok_and(|v| v["change"] == "reload")
 }
 
 impl Drop for WlrootsDisplay {
@@ -137,20 +204,16 @@ impl WlrootsDisplay {
             topology: None,
             last_slot: None,
             hw_cursor: false,
-            last_cursor_mode: None,
             pending_undo: Vec::new(),
-            pending_cast: None,
-            handoff_cast: false,
             join_live: false,
-            last_output: None,
+            display_mm: None,
         })
     }
 
-    /// Another portal cast of `name`, beside any cast already on it.
-    fn cast_existing(&mut self, name: &str) -> Result<crate::backend::SessionCastParts> {
-        let stream = crate::portal_cast::stream_existing_output(&SELECTOR, name, self.hw_cursor)?;
-        self.last_cursor_mode = stream.cursor_mode;
-        Ok(stream.into_cast())
+    /// The xdpw cast of `name`, deferred until the capture asks for it. It runs beside any
+    /// cast already on the output.
+    fn deferred_cast(&self, name: &str) -> crate::DeferredCast {
+        crate::portal_cast::deferred(&SELECTOR, name)
     }
 }
 
@@ -165,13 +228,16 @@ pub fn is_available() -> bool {
 }
 
 impl VirtualDisplay for WlrootsDisplay {
-    fn apply_position(&mut self, x: i32, y: i32) {
-        let Some(name) = self.last_output.as_deref() else {
-            return;
-        };
-        if let Err(e) = swaymsg(&["output", name, "position", &x.to_string(), &y.to_string()]) {
-            tracing::warn!(output = %name, x, y, error = %format!("{e:#}"), "sway: head did not move");
+    fn placing(&self) -> crate::Placing {
+        crate::Placing::Registry
+    }
+
+    fn place_heads(&mut self, moves: &[(String, i32, i32)]) -> Result<()> {
+        for (name, x, y) in moves {
+            swaymsg(&["output", name, "position", &x.to_string(), &y.to_string()])
+                .with_context(|| format!("move output {name} to {x},{y}"))?;
         }
+        Ok(())
     }
 
     /// Called before every `create`, so the per-device topology resolves inside it (§6.1). Also
@@ -184,8 +250,20 @@ impl VirtualDisplay for WlrootsDisplay {
         self.last_slot = crate::identity::peek_slot(fingerprint, (0, 0), default);
     }
 
+    fn client_identity(&self) -> Option<[u8; 32]> {
+        self.client_fp
+    }
+
     fn set_topology(&mut self, topology: Option<crate::policy::Topology>) {
         self.topology = topology;
+    }
+
+    fn start_scale(&self, px: (u32, u32), mm: Option<(u16, u16)>) -> f64 {
+        crate::panel_scale::for_panel(px, mm).unwrap_or(1.0)
+    }
+
+    fn set_display_mm(&mut self, mm: Option<(u16, u16)>) {
+        self.display_mm = mm;
     }
 
     fn topology(&self) -> Option<crate::policy::Topology> {
@@ -200,6 +278,14 @@ impl VirtualDisplay for WlrootsDisplay {
         crate::identity::may_reuse(identity_slot, self.client_fp)
     }
 
+    /// Dead only when sway answers without the head. No cast runs before the capture asks, so
+    /// nothing else would notice.
+    fn kept_display_alive(&mut self, _node_id: u32, output_name: Option<&str>) -> bool {
+        output_name.is_none_or(
+            |name| !matches!(output_names(), Ok(names) if !names.iter().any(|n| n == name)),
+        )
+    }
+
     fn name(&self) -> &'static str {
         "wlroots"
     }
@@ -212,8 +298,10 @@ impl VirtualDisplay for WlrootsDisplay {
         self.hw_cursor
     }
 
+    /// Direct capture paints the pointer into the frames, and a fallback cast asks for
+    /// `Embedded` ([`crate::portal_cast::deferred`]).
     fn last_portal_cursor_mode(&self) -> Option<crate::PortalCursorMode> {
-        self.last_cursor_mode
+        Some(crate::PortalCursorMode::Embedded)
     }
 
     fn take_undo_seqs(&mut self) -> Vec<u64> {
@@ -222,6 +310,18 @@ impl VirtualDisplay for WlrootsDisplay {
 
     fn heads(&self) -> Result<Vec<crate::monitors::PhysicalMonitor>> {
         list_monitors()
+    }
+
+    fn disable_head(&mut self, name: &str) -> Result<()> {
+        disable_head(name)
+    }
+
+    fn scale_heads(&mut self, scales: &[(String, f64)]) -> Result<()> {
+        for (name, scale) in scales {
+            swaymsg(&["output", name, "scale", &scale.to_string()])
+                .with_context(|| format!("scale output {name}"))?;
+        }
+        Ok(())
     }
 
     /// Heads come back through `enable` and `dpms on`. The output goes only if this sway named
@@ -246,23 +346,11 @@ impl VirtualDisplay for WlrootsDisplay {
         }
     }
 
-    fn set_session_cast_handoff(&mut self, enabled: bool) {
-        self.handoff_cast = enabled;
-    }
-
-    /// The cast `create` parked, else a recast of a kept output, refocused as at create.
-    fn session_cast_for(&mut self, name: &str) -> Result<Option<crate::backend::SessionCastParts>> {
-        if let Some(pending) = self.pending_cast.take() {
-            if pending.name == name {
-                return Ok(Some((
-                    pending.node_id,
-                    Some(pending.fd),
-                    Box::new(pending.stop),
-                )));
-            }
-        }
+    /// The output refocused as at create, its cast deferred.
+    fn session_cast_for(&mut self, name: &str) -> Result<Option<crate::backend::SessionCast>> {
         focus_output(name);
-        self.cast_existing(name).map(Some)
+        let cast = self.deferred_cast(name);
+        Ok(Some(crate::backend::SessionCast::Deferred(cast)))
     }
 
     fn set_join_live(&mut self, on: bool) {
@@ -277,13 +365,13 @@ impl VirtualDisplay for WlrootsDisplay {
         &mut self,
         name: &str,
         _node_id: u32,
-    ) -> Result<Option<crate::backend::SessionCastParts>> {
-        self.cast_existing(name).map(Some)
+    ) -> Result<Option<crate::backend::SessionCast>> {
+        let cast = self.deferred_cast(name);
+        Ok(Some(crate::backend::SessionCast::Deferred(cast)))
     }
 
     fn create(&mut self, mode: Mode) -> Result<VirtualOutput> {
-        // A retry's parked cast from the last attempt closes before a new head exists.
-        self.pending_cast = None;
+        watch_reloads();
         // Sway names the output itself, so the slot never reaches the compositor.
         self.last_slot = crate::identity::resolve_slot(
             self.client_fp,
@@ -327,7 +415,6 @@ impl VirtualDisplay for WlrootsDisplay {
             }
         };
         let name = output.name.clone();
-        self.last_output = Some(name.clone());
 
         // Client mode is also the refresh clock; without it the output produces no frames.
         // sway reads the rate as a decimal, so a 59.94 Hz session gets a 59.94 Hz clock.
@@ -341,70 +428,43 @@ impl VirtualDisplay for WlrootsDisplay {
             .with_context(|| format!("swaymsg output {name} mode --custom {m}"))?;
         swaymsg(&["output", &name, "enable"])
             .with_context(|| format!("swaymsg output {name} enable"))?;
+        if let Some(scale) =
+            crate::panel_scale::for_panel((mode.width, mode.height), self.display_mm)
+        {
+            fit_scale(&name, scale);
+        }
 
         focus_output(&name);
-
-        let (fd, node_id, cursor_mode, stop) =
-            crate::portal_cast::cast(&SELECTOR, &name, self.hw_cursor)?;
-        // xdpw refuses metadata, so this is `embedded` regardless of `hw_cursor`.
-        self.last_cursor_mode = Some(cursor_mode);
         tracing::info!(
-            node_id,
             output = %name,
             w = mode.width,
             h = mode.height,
             hz = mode.refresh_hz,
-            cursor = cursor_mode.name(),
             "sway headless output ready"
         );
         // Last: nothing fails after this, so no path darkens heads and then unwinds.
         if crate::backend::exclusive_wanted("wlroots", self.topology, self.client_fp) {
             disable_other_heads(&name, &mut self.pending_undo);
         }
-        // The registry pools the output and hands the cast to the session; a direct
-        // caller keeps both.
-        let (remote_fd, keepalive): (Option<OwnedFd>, Box<dyn Send>) = if self.handoff_cast {
-            self.pending_cast = Some(PendingCast {
-                node_id,
-                fd,
-                name: name.clone(),
-                stop,
-            });
-            (None, Box::new(output))
-        } else {
-            (
-                Some(fd),
-                Box::new(Keepalive {
-                    _stop: stop,
-                    _output: output,
-                }),
-            )
-        };
         Ok(VirtualOutput {
-            node_id,
-            remote_fd,
+            node_id: 0,
+            remote_fd: None,
             preferred_mode: Some((mode.width, mode.height, mode.refresh_hz)),
             refresh_mhz: None,
-            keepalive,
+            keepalive: Box::new(output),
             ownership: DisplayOwnership::Owned,
             reused_gen: None,
             pool_gen: None,
             expect_exact_dims: false,
             // Absolute input aims at this `wl_output.name`; with real heads the
             // HEADLESS-* sits beside them.
-            output_name: Some(name),
+            output_name: Some(name.clone()),
             input_output: None,
             seat: None,
             pid: None,
+            deferred_cast: Some(self.deferred_cast(&name)),
         })
     }
-}
-
-/// [`StopGuard`] blocks until the ScreenCast session is closed; [`OutputGuard`] then
-/// unplugs. Fields drop in declaration order.
-struct Keepalive {
-    _stop: StopGuard,
-    _output: OutputGuard,
 }
 
 /// How long a failed `create_output` waits for the output sway may still add, before the strays
@@ -466,6 +526,33 @@ pub(crate) fn focus_output(name: &str) {
 /// shape logs rather than succeeding silently (`hyprctl` would exit 0).
 fn focus_argv(name: &str) -> [&str; 3] {
     ["focus", "output", name]
+}
+
+/// Maps the tablet `vendor:product` named `name` onto `head` with sway's `map_to_output`. sway
+/// keeps the rule for a device added later. River has no sway socket and no such rule.
+pub(crate) fn map_tablet(
+    vendor: u16,
+    product: u16,
+    name: &str,
+    head: &str,
+) -> Result<Option<String>> {
+    if crate::session::sway_socket().is_none() {
+        return Ok(None);
+    }
+    swaymsg(&map_tablet_argv(
+        &sway_identifier(vendor, product, name),
+        head,
+    ))?;
+    Ok(Some(head.to_owned()))
+}
+
+/// sway's input identifier: `vendor:product:name`, decimal ids, spaces as `_`.
+fn sway_identifier(vendor: u16, product: u16, name: &str) -> String {
+    format!("{vendor}:{product}:{}", name.replace(' ', "_"))
+}
+
+fn map_tablet_argv<'a>(identifier: &'a str, head: &'a str) -> [&'a str; 4] {
+    ["input", identifier, "map_to_output", head]
 }
 
 /// Windows on output `name`, or on every output when `name` is `None`.
@@ -973,6 +1060,8 @@ pub(crate) fn list_monitors() -> Result<Vec<crate::monitors::PhysicalMonitor>> {
                     .or_else(|| o.get("focused").and_then(|v| v.as_bool()))
                     .unwrap_or(false),
                 enabled: o.get("active").and_then(|v| v.as_bool()).unwrap_or(true),
+                extent: Some((rect("width") as i32, rect("height") as i32))
+                    .filter(|&(w, h)| w > 0 && h > 0),
                 managed: is_managed_output(&connector),
                 connector,
             })
@@ -1081,6 +1170,22 @@ fn restart_xdpw() {
 
 #[cfg(test)]
 mod tests {
+    /// A sway reload is the workspace event whose change is `reload`, framed as sway frames
+    /// it; other workspace events, an output event and a bad magic are not.
+    #[test]
+    fn a_sway_reload_is_the_workspace_event_with_change_reload() {
+        use super::{ipc_recv, ipc_send, is_reload, IPC_EVENT_WORKSPACE};
+        let (mut a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reload = br#"{"change":"reload","old":null,"current":null}"#;
+        ipc_send(&mut a, IPC_EVENT_WORKSPACE, reload).unwrap();
+        let (kind, payload) = ipc_recv(&mut b).unwrap();
+        assert!(is_reload(kind, &payload));
+        assert!(!is_reload(kind, br#"{"change":"focus"}"#));
+        assert!(!is_reload(0x8000_0001, reload));
+        std::io::Write::write_all(&mut a, b"i3-ipX\0\0\0\0\0\0\0\0").unwrap();
+        assert!(ipc_recv(&mut b).is_err());
+    }
+
     /// The slot the registry keys owner reuse and the budget on comes from the identity map
     /// here as on KWin: peeked at `set_client_identity`, none for a device with no identity.
     #[test]
@@ -1245,6 +1350,22 @@ mod tests {
         assert_eq!(focus_argv("HEADLESS-2"), ["focus", "output", "HEADLESS-2"]);
     }
 
+    /// sway names an input `vendor:product:name` in decimal, a space in the name as `_`.
+    #[test]
+    fn a_tablet_maps_by_its_sway_identifier() {
+        let id = sway_identifier(0x1209, 0x5046, "Punktfunk Pen");
+        assert_eq!(id, "4617:20550:Punktfunk_Pen");
+        assert_eq!(
+            map_tablet_argv(&id, "HEADLESS-2"),
+            [
+                "input",
+                "4617:20550:Punktfunk_Pen",
+                "map_to_output",
+                "HEADLESS-2"
+            ]
+        );
+    }
+
     /// Topology verbs are `output <name> <verb>` (noun first), unlike [`focus_argv`].
     /// Both orders are pinned because this file uses both.
     #[test]
@@ -1301,6 +1422,7 @@ mod tests {
             primary: false,
             enabled,
             // The rule the real `list_monitors` applies, so the fixture cannot drift from it.
+            extent: None,
             managed: is_managed_output(connector),
         }
     }

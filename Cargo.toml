@@ -93,9 +93,6 @@ exclude = [
     # what they can see. Neither belongs in `cargo build --workspace` or on a CI leg with no pad.
     "tools/hid-descriptor-dump",
     "tools/win-input-matrix",
-    # A Windows-only design spike: its ring states are the design it tested, not the shipped au
-    # ring's, so it builds on its own and no CI leg compiles it.
-    "tools/fence-ring-spike",
     # libFuzzer targets: nightly and `cargo fuzz` only, run weekly by audit.yml.
     "fuzz",
 ]
@@ -109,7 +106,7 @@ exclude = [
 ndk = { path = "clients/android/native/vendor/ndk" }
 
 [workspace.package]
-version = "0.48.0"
+version = "0.49.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
@@ -122,8 +119,8 @@ repository = "https://git.unom.io/unom/punktfunk"
 # The TLS stack runs on aws-lc-rs. rustls, quinn, rcgen and ureq each pick a backend on their own
 # and default to ring, so each entry turns defaults off and names aws-lc-rs. quinn's list is its
 # default set with `rustls-ring` swapped out; ureq takes `rustls-no-provider` because its `rustls`
-# feature pulls ring. `prefer-post-quantum` leads with the X25519MLKEM768 hybrid; ring has no
-# ML-KEM. `prebuilt-nasm` keeps aws-lc-sys building on Windows without NASM.
+# feature pulls ring. rustls 0.23.48 leads with the X25519MLKEM768 hybrid; ring has no ML-KEM.
+# `prebuilt-nasm` keeps aws-lc-sys building on Windows without NASM.
 aws-lc-rs = { version = "1.18", features = ["prebuilt-nasm"] }
 quinn = { version = "0.11", default-features = false, features = [
     "log",
@@ -133,20 +130,21 @@ quinn = { version = "0.11", default-features = false, features = [
     "bloom",
 ] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 # microsoft/windows-rs at verified commits: crates.io's windows-reactor (0.100.0) lacks the
-# ComponentCompletion and ComponentTimer the Windows client uses. Re-run punktfunk-setup-win's
-# tests/wizard_flow.rs on every reactor bump. Host crates declare crates.io `windows = "0.62"`
-# inline: cargo can't rename a workspace entry per member.
+# ComponentCompletion and ComponentTimer the Windows client uses. Reactor has no headless
+# harness: after a bump, open the client and walk the wizard on a Windows desktop. Host
+# crates declare crates.io `windows = "0.62"` inline: cargo can't rename a workspace entry
+# per member.
 #
 # Two revs on purpose. Past 58217a690 `windows` projects Win32 with pointer + count for a slice
 # and out-params for return values, which the D3D11 decode path would have to follow. No
 # `windows` COM object reaches reactor, so the two need no common `windows-core`.
 windows = { git = "https://github.com/microsoft/windows-rs", rev = "58217a690" }
-windows-reactor = { git = "https://github.com/microsoft/windows-rs", rev = "d19f6bbc0" }
-windows-reactor-setup = { git = "https://github.com/microsoft/windows-rs", rev = "d19f6bbc0" }
+windows-reactor = { git = "https://github.com/microsoft/windows-rs", rev = "bba0bd33e" }
+windows-reactor-setup = { git = "https://github.com/microsoft/windows-rs", rev = "bba0bd33e" }
 
 windows-sys = "0.61"
 
@@ -173,6 +171,9 @@ objc2-io-kit = "0.3"
 ash = "0.38"
 # The vendored parser snapshot the decode crates share.
 cros-codecs = { path = "crates/codec/pf-bitstream/vendor/cros-codecs" }
+# Managed emulators, for the host and the seat supervisor's box-wide installs. Pinned to a commit
+# until it is on crates.io.
+hermir = { git = "https://github.com/unom-io/hermir", rev = "3b32c2d82dd34ea511989252c69aa9ee93d6f1d8" }
 
 # The `unsafe` discipline the `packaging/windows/drivers/*` crates also run, extended to the
 # workspace. `unsafe fn` marks a CONTRACT the caller must uphold; it is not a licence for the whole

@@ -215,18 +215,10 @@ impl Tree {
 
     /// [`Self::paint`], with the focus plate advanced `dt` seconds toward this frame's
     /// rect of the focused node and drawn behind its whole focus group; with no focused
-    /// node it glides on and fades. `k` scales the plate's outset; `cheap` drops its
-    /// blurred shadow.
-    pub fn paint_focus(
-        &mut self,
-        canvas: &Canvas,
-        ui: &Ui,
-        frame: Frame<'_>,
-        k: f32,
-        dt: f64,
-        cheap: bool,
-    ) {
-        self.paint_inner(canvas, ui, frame, Some((k, dt, cheap)));
+    /// node it glides on and fades. `k` scales the plate's outset; the reduced interface
+    /// (`ui.reduced_ui`) drops its blurred shadow.
+    pub fn paint_focus(&mut self, canvas: &Canvas, ui: &Ui, frame: Frame<'_>, k: f32, dt: f64) {
+        self.paint_inner(canvas, ui, frame, Some((k, dt, ui.reduced_ui)));
     }
 
     /// A focus the caller did not hold and this frame lacks reseats on the target nearest
@@ -503,6 +495,13 @@ impl Tree {
         self.placed.iter().find(|p| p.id == id).map(|p| p.rect)
     }
 
+    /// What [`Self::hit`] can reach of `id`: its rect last frame inside every scroll viewport
+    /// around it. `None` where none of it shows.
+    pub fn visible(&self, id: Id) -> Option<Rect> {
+        let p = self.placed.iter().find(|p| p.id == id)?;
+        (!p.visible.is_empty()).then_some(p.visible)
+    }
+
     /// The innermost scroll on `axis` painted under `(x, y)` last frame.
     pub fn scroll_at(&self, x: f32, y: f32, axis: Axis) -> Option<Id> {
         self.placed
@@ -558,6 +557,15 @@ impl Tree {
     /// A follow is still gliding: keep drawing frames.
     pub fn following(&self, scroll: Id) -> bool {
         self.scrolls.get(&scroll).is_some_and(|s| s.goal.is_some())
+    }
+
+    /// Where `scroll` comes to rest: a gliding follow's goal, else its offset. A reveal that
+    /// starts from here keeps a glide's target; one that starts from the moving offset aims
+    /// at a past frame's position and never rests.
+    pub fn destination(&self, scroll: Id) -> f32 {
+        self.scrolls
+            .get(&scroll)
+            .map_or(0.0, |s| s.goal.map_or(s.offset, |(goal, _)| goal))
     }
 
     /// A finger moved the offset by `delta`. Past an end the content lags the finger,
@@ -753,8 +761,8 @@ impl<'a> Walk<'_, 'a> {
                 let id = id.expect("El::scroll sets an id");
                 let o = l.scrollable_overflow_rect;
                 let max = match axis {
-                    Axis::Vertical => o.bottom - l.size.height,
-                    Axis::Horizontal => o.right - l.size.width,
+                    Axis::Vertical => o.bottom() - l.size.height,
+                    Axis::Horizontal => o.right() - l.size.width,
                 }
                 .max(0.0);
                 let s = self.scrolls.entry(id).or_default();

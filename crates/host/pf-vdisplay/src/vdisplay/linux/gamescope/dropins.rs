@@ -101,6 +101,7 @@ pub(super) fn write_steamos_dropin(
     shim_dir: &std::path::Path,
     mode: Mode,
     hdr: bool,
+    mm: Option<(u16, u16)>,
 ) -> Result<()> {
     // Stale desktop DISPLAY/WAYLAND_DISPLAY in the manager env would make gamescope attach instead
     // of becoming the display server. The start timeout sits above the shim's ready wait.
@@ -123,7 +124,7 @@ pub(super) fn write_steamos_dropin(
         hz = game_hz(mode.refresh_hz),
         // Quoted: systemd `Environment=` with spaces otherwise keeps only the first flag.
         // SteamOS never reads `CUSTOM_REFRESH_RATES`; the shim only forwards `PF_HDR_ARGS`.
-        hdr_args = our_flags(hdr, game_hz(mode.refresh_hz))
+        hdr_args = our_flags(hdr, game_hz(mode.refresh_hz), mm)
             .into_iter()
             // Advertised set vs `-r` = `PF_HZ` (frame-limited) — same split as `launch_session`.
             .chain(refresh_rate_args(mode.refresh_hz.max(1)))
@@ -202,9 +203,10 @@ pub(super) fn install_idle_dropin() -> Result<()> {
 }
 
 /// Empty `ExecStart=` first: the directive is list-valued, so an add-only drop-in would run the
-/// real session *and* the sleep.
+/// real session *and* the sleep. SIGKILL is the stop signal of the restart that idles the unit
+/// ([`super::idle_unit`]), as in [`super::kill_unit`].
 fn idle_dropin_body(sleep_bin: &str) -> String {
-    format!("[Service]\nExecStart=\nExecStart={sleep_bin} infinity\n")
+    format!("[Service]\nKillSignal=SIGKILL\nExecStart=\nExecStart={sleep_bin} infinity\n")
 }
 
 /// Not gated on the armed flag: a drop-in that outlived a dead host still has to be swept.
@@ -223,6 +225,7 @@ pub(super) fn write_session_plus_dropin(
     wrapper: &std::path::Path,
     mode: Mode,
     hdr: bool,
+    mm: Option<(u16, u16)>,
     wsi: WsiPlan,
 ) -> Result<bool> {
     let Some(bind) = arm_session_bind(wrapper) else {
@@ -243,7 +246,7 @@ pub(super) fn write_session_plus_dropin(
         binds = bind.unit_lines(),
         xkb = xkb_unit_lines(),
         hz = game_hz(mode.refresh_hz),
-        hdr_args = our_flags(hdr, game_hz(mode.refresh_hz)).join(" "),
+        hdr_args = our_flags(hdr, game_hz(mode.refresh_hz), mm).join(" "),
         wsi = wsi.unit_lines(hdr),
     );
     tracing::info!(game_cap = %game_cap(game_hz(mode.refresh_hz)), "gamescope: managed session's game cap");
@@ -282,11 +285,11 @@ mod tests {
     fn idle_dropin_replaces_exec_start_rather_than_appending() {
         let body = idle_dropin_body("/usr/bin/sleep");
         assert_eq!(
-            body, "[Service]\nExecStart=\nExecStart=/usr/bin/sleep infinity\n",
+            body, "[Service]\nKillSignal=SIGKILL\nExecStart=\nExecStart=/usr/bin/sleep infinity\n",
             "{body}"
         );
         let lines: Vec<&str> = body.lines().collect();
-        assert_eq!(lines[1], "ExecStart=", "the reset must come first: {body}");
+        assert_eq!(lines[2], "ExecStart=", "the reset must come first: {body}");
         // The path is resolved per box ([`sleep_binary`]) and must reach the unit verbatim — a
         // bare `sleep` would depend on the unit's PATH, and an ExecStart that fails to execute is
         // the failing unit the display manager relogin-loops against.

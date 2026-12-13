@@ -12,7 +12,7 @@
   #define DriverDir "..\..\packaging\windows\prebuilt-vdisplay"
 #endif
 #ifndef AppVersion
-  #define AppVersion "0.48.0-custom"
+  #define AppVersion "0.49.0-custom"
 #endif
 
 [Setup]

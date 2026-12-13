@@ -76,7 +76,8 @@ struct LaunchHoldTarget: Equatable {
 }
 
 /// The values the views read for one session, each documented on its `SessionModel` property.
-/// `disconnect` assigns a fresh one, so the next session starts with no hold, hint or mute.
+/// `disconnect` assigns a fresh one, so the next session starts with no hold or hint. The mic
+/// mute is the exception: `beginStreaming` reads it back from `DefaultsKey.micMuted`.
 struct SessionUI {
     var phase: SessionPhase = .idle
     var launchHold: LaunchHoldTarget?
@@ -219,8 +220,9 @@ final class SessionModel: ObservableObject {
     /// HUD's "click to capture" / "⌘⎋ releases" hint).
     var mouseCaptured: Bool { get { ui.mouseCaptured } set { ui.mouseCaptured = newValue } }
     /// The USER's in-stream mic mute (the HUD button, the Stream menu's ⌃⌥⇧A, the captured-state
-    /// chord, the iOS mic disc) — session state, deliberately NOT persisted: a mute is for the
-    /// people in the room right now, so every new session starts live if the mic is on at all.
+    /// chord, the iOS mic disc). `setMicMuted` saves each change as `DefaultsKey.micMuted` and
+    /// `beginStreaming` starts the next session from it, so a player who muted stays muted on
+    /// this device until they unmute.
     /// One of the two inputs to the effective mute; `isBackgrounded` is the other, and
     /// `applyMicMute` composes them — a user mute survives a trip through the background, and the
     /// background's privacy mute never clears the user's choice. Local and instant: it gates
@@ -266,6 +268,9 @@ final class SessionModel: ObservableObject {
     var onRingNav: ((RingNav) -> Void)?
     /// A connect the host parked for its operator: the view shows the approval wait.
     var onAwaitingApproval: ((StoredHost) -> Void)?
+    /// Runs as `disconnect` ends a session. A backgrounded scene gets no view updates, so the
+    /// Live Activity ends from here, not from a watched phase.
+    var onEnded: (() -> Void)?
     /// The saved record for a host as it is now, which a redial dials. Unset, a redial dials the
     /// copy its first dial took.
     var currentRecord: (@MainActor (StoredHost.ID) -> StoredHost?)?
@@ -481,9 +486,23 @@ final class SessionModel: ObservableObject {
         let showsScreens = effective.screens == "all"
         let scale = (effective.renderScale, RenderScale.maxDimension(codec: effective.codec))
         let screenAsk = showsScreens ? ScreenAsk.ofThisMac(mode: mode, scale: scale) : .none
+        // The picture's size on this display, over the session's fullscreen or this window.
+        let displayMM = NSScreen.main.map {
+            $0.pictureSizeMM(
+                mode: (mode.width, mode.height), fit: VideoFit(name: effective.videoFit),
+                fullscreen: effective.fullscreenWhileStreaming, window: NSApp.keyWindow)
+        } ?? (0, 0)
         #else
         let showsScreens = false
         let screenAsk = ScreenAsk.none
+        #if os(iOS)
+        // The picture's size on this device's own screen. A monitor's is unknown.
+        let displayMM = DevicePanel.pictureSizeMM(
+            mode: (mode.width, mode.height), fit: VideoFit(name: effective.videoFit),
+            onExternal: ExternalDisplay.nativeMode != nil)
+        #else
+        let displayMM: (width: UInt16, height: UInt16) = (0, 0)
+        #endif
         #endif
         // Main actor: a screen read. HDR is advertised only to a display that presents it.
         let displayHDR = NativeDisplay.presentsHDR
@@ -494,6 +513,10 @@ final class SessionModel: ObservableObject {
             // host recognizes this Mac (nil = anonymous, fine for hosts without
             // --require-pairing; Keychain/generation failure must not block connecting).
             let identity = (try? ClientIdentityStore.shared.load())?.identity
+            // The ML-DSA-87 identity is offered on every connect, and the host's saved pin, if
+            // any, is dialed first.
+            let pq = ClientIdentityStore.pqTrust(for: host)
+            let pqState = pq?.hostPin.map { $0.confirmed ? "confirmed" : "pending" } ?? "-"
             // The decoder probes run here too: each is a one-off decode or shader compile.
             let offer = ConnectOffer.resolve(
                 effective, mode: mode, displayHDR: displayHDR,
@@ -502,19 +525,21 @@ final class SessionModel: ObservableObject {
                 hw444TenBit: Stage444Probe.hwDecode444_10bit)
             let connectLine = "connect \(host.displayName) \(host.address):\(host.port) "
                 + "mode=\(offer.width)x\(offer.height)@\(offer.hz) "
-                + "view=\(view.map { "\($0.width)x\($0.height)" } ?? "-") codec=\(effective.codec) "
+                + "view=\(view.map { "\($0.width)x\($0.height)" } ?? "-") "
+                + "mm=\(displayMM.width)x\(displayMM.height) codec=\(effective.codec) "
                 + "bitrate=\(offer.bitrateKbps)kbps "
                 + "hdr=\(offer.hdr) 10bit=\(offer.tenBit) 444=\(offer.want444) "
                 + "audio=\(offer.audioChannels)ch/\(offer.audioRateHz)Hz/\(offer.audioBits)bit "
-                + "pinned=\(pin != nil) tofu=\(allowTofu) launch=\(launchID ?? "-") "
+                + "pinned=\(pin != nil) pq=\(pqState) "
+                + "tofu=\(allowTofu) launch=\(launchID ?? "-") "
                 + "overrides=\(overrides.map { !$0.isEmpty } ?? false) "
                 + "unlock=\(unlock.map { "\($0.kind)" } ?? "-")"
             sessionLog.info("\(connectLine, privacy: .public)")
             let result = Result { try PunktfunkConnection(
                 host: host.address, port: host.port,
                 width: offer.width, height: offer.height, refreshHz: offer.hz,
-                refreshMilliHz: refreshMilliHz, view: view,
-                pinSHA256: pin, identity: identity, compositor: offer.compositor,
+                refreshMilliHz: refreshMilliHz, view: view, displayMM: displayMM,
+                pinSHA256: pin, identity: identity, pq: pq, compositor: offer.compositor,
                 gamepad: gamepad, bitrateKbps: offer.bitrateKbps, videoCaps: offer.videoCaps,
                 audioChannels: offer.audioChannels,
                 audioRateHz: offer.audioRateHz, audioBits: offer.audioBits,
@@ -616,6 +641,7 @@ final class SessionModel: ObservableObject {
     private func adopt(
         _ conn: PunktfunkConnection, host: StoredHost, trusted: Bool, allowTofu: Bool
     ) {
+        let learnedPQ = conn.pqPin.map { $0.confirmed ? "confirmed" : "pending" } ?? "-"
         let landed = "connected \(host.displayName) "
             + "mode=\(conn.width)x\(conn.height)@\(conn.refreshHz) "
             + "codec=\(conn.videoCodec) bitrate=\(conn.resolvedBitrateKbps)kbps "
@@ -623,6 +649,8 @@ final class SessionModel: ObservableObject {
             + "audio=\(conn.resolvedAudioChannels)ch/\(conn.resolvedAudioRateHz)Hz/\(conn.resolvedAudioBits)bit "
             + "shard=\(conn.shardPayload) compositor=\(conn.resolvedCompositor.rawValue) "
             + "gamepad=\(conn.resolvedGamepad.rawValue) mgmt=\(conn.hostMgmtPort)"
+            + " pen=\(conn.hostSupportsPen)"
+            + " pq=\(learnedPQ)"
         sessionLog.info("\(landed, privacy: .public)")
         redial = nil
         if trusted {
@@ -695,7 +723,7 @@ final class SessionModel: ObservableObject {
         }
     }
 
-    // MARK: - Microphone mute (in-stream, per session)
+    // MARK: - Microphone mute (in-stream, remembered)
 
     /// Whether this session has a mic uplink there is any point in muting (`SessionMic`): drives
     /// whether the mute control is offered.
@@ -706,17 +734,18 @@ final class SessionModel: ObservableObject {
     }
 
     /// Flip the user's mute. The in-stream surfaces (HUD button, Stream menu, ⌃⌥⇧A while
-    /// captured, the iOS mic disc, the dial) all land here.
+    /// captured, the iOS mic disc, the dial) all land here, and so reach `setMicMuted`'s save.
     func toggleMicMute() {
         setMicMuted(!micMuted)
     }
 
-    /// Set the user's mute, and say so for a moment in either direction. Ignored when the
-    /// session has no microphone, so a stale surface can't raise a "muted" notice over a
-    /// session that was never sending anything.
+    /// Set the user's mute, save it for the next session, and say so for a moment in either
+    /// direction. Ignored when the session has no microphone, so a stale surface can't raise a
+    /// "muted" notice over a session that was never sending anything, nor save a mute for it.
     func setMicMuted(_ muted: Bool) {
         guard micAvailable, micMuted != muted else { return }
         micMuted = muted
+        UserDefaults.standard.set(muted, forKey: DefaultsKey.micMuted)
         applyMicMute()
         flash(\.micMute, muted)
     }
@@ -919,7 +948,9 @@ final class SessionModel: ObservableObject {
         return fingerprint
     }
 
+    /// Drops the session the trust card asked about; a no-op once the choice is made.
     func rejectTrust() {
+        guard case .awaitingTrust = phase else { return }
         disconnect()
     }
 
@@ -974,6 +1005,7 @@ final class SessionModel: ObservableObject {
         resizeIndicator = ResizeIndicator() // no stale target/timer into the next session
         picture = nil
         pictureText = ""
+        onEnded?()
     }
 
     /// Called (via the main actor) when the pump hits end-of-session: reads why off the ended
@@ -1219,6 +1251,11 @@ final class SessionModel: ObservableObject {
         // Devices and the mic switch come from the session's resolved settings ("" = system
         // default), so a preset that turns the mic on applies to the uplink too.
         let audio = SessionAudio(connection: conn)
+        // The saved mute reaches the UI and the engine's latch before any engine exists, so no
+        // audio leaves ahead of it, and the mic permission prompt can answer whenever.
+        micMuted = micAvailable && UserDefaults.standard.bool(forKey: DefaultsKey.micMuted)
+        audio.setMicMuted(SessionMic.muted(user: micMuted, backgrounded: isBackgrounded))
+        if micMuted { flash(\.micMute, true) }
         audio.start(
             speakerUID: settings.speakerUID,
             micUID: settings.micUID,

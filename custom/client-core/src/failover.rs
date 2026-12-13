@@ -191,6 +191,13 @@ impl HostDialer for LiveNativeDialer {
                     message: msg,
                 }
             }
+            Err(PunktfunkError::Rejected(RejectReason::PairAgain, message)) => {
+                DialAttemptResult::AuthRequired {
+                    kind: AuthErrorKind::Unpaired,
+                    prefer_pin: true,
+                    message,
+                }
+            }
             Err(PunktfunkError::Rejected(RejectReason::Unpaired, msg))
             | Err(PunktfunkError::Rejected(RejectReason::Denied, msg)) => {
                 DialAttemptResult::AuthRequired {
@@ -498,13 +505,13 @@ impl FailoverOrchestrator {
         let (dial_host, dial_port, lease) = self.resolve_pair_endpoint(address, profiles)?;
 
         let outcome =
-            NativeClient::pair(&dial_host, dial_port, identity, pin, device_name, timeout);
+            NativeClient::pair(&dial_host, dial_port, identity, None, pin, device_name, timeout);
         if let Some(l) = lease {
             self.easytier.release_session(&l.et_net_id);
         }
 
         let host_fp = outcome.map_err(|e| anyhow!("{e}"))?;
-        let fp_hex = hex::encode(host_fp);
+        let fp_hex = hex::encode(host_fp.host);
         host.pinned_fingerprint = Some(fp_hex.clone());
         host.credential_expires_at = None;
 

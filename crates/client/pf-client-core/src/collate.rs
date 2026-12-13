@@ -30,6 +30,31 @@ pub trait Collatable {
     }
 }
 
+/// Borrowed titles collate as the titles do, so a band can collate only the ones it holds.
+impl<T: Collatable + ?Sized> Collatable for &T {
+    fn id(&self) -> &str {
+        T::id(self)
+    }
+    fn title(&self) -> &str {
+        T::title(self)
+    }
+    fn store(&self) -> &str {
+        T::store(self)
+    }
+    fn platform(&self) -> Option<&str> {
+        T::platform(self)
+    }
+    fn is_launcher(&self) -> bool {
+        T::is_launcher(self)
+    }
+    fn last_played_ms(&self) -> u64 {
+        T::last_played_ms(self)
+    }
+    fn play_time_ms(&self) -> u64 {
+        T::play_time_ms(self)
+    }
+}
+
 impl Collatable for crate::library::GameEntry {
     fn id(&self) -> &str {
         &self.id
@@ -209,8 +234,12 @@ fn sort_name(key: &GroupKey) -> &str {
     }
 }
 
-/// Launchers lead by construction; sort applies inside a group, never across.
-pub fn collate<T: Collatable>(games: &[T], sort: SortKey, group_by: Option<GroupBy>) -> Vec<Group> {
+/// The launchers in host order, and every other title in its `group_by` bucket, the buckets in
+/// first-seen order. Neither holds the desktop tile.
+fn buckets<T: Collatable>(
+    games: &[T],
+    group_by: Option<GroupBy>,
+) -> (Vec<usize>, Vec<(GroupKey, Vec<usize>)>) {
     let mut launchers: Vec<usize> = Vec::new();
     // Vec, not a map: first-seen order, so two runs over the same library agree.
     let mut buckets: Vec<(GroupKey, Vec<usize>)> = Vec::new();
@@ -226,42 +255,25 @@ pub fn collate<T: Collatable>(games: &[T], sort: SortKey, group_by: Option<Group
             launchers.push(i);
             continue;
         }
-        let key = match group_by {
-            Some(by) => bucket(g, by),
+        let Some(by) = group_by else {
             // Ungrouped: one bucket. The label is never drawn (no heading for a single group).
-            None => GroupKey::Platform("All".to_string()),
+            match buckets.first_mut() {
+                Some((_, v)) => v.push(i),
+                None => buckets.push((GroupKey::Platform("All".to_string()), vec![i])),
+            }
+            continue;
         };
+        let key = bucket(g, by);
         match buckets.iter_mut().find(|(k, _)| *k == key) {
             Some((_, v)) => v.push(i),
             None => buckets.push((key, vec![i])),
         }
     }
+    (launchers, buckets)
+}
 
-    let order = |a: usize, b: usize| -> std::cmp::Ordering {
-        let (ga, gb) = (&games[a], &games[b]);
-        match sort {
-            SortKey::HostOrder => a.cmp(&b),
-            SortKey::Title => sort_title(ga.title())
-                .cmp(&sort_title(gb.title()))
-                .then(a.cmp(&b)),
-            SortKey::Platform => ga
-                .platform()
-                .unwrap_or("")
-                .cmp(gb.platform().unwrap_or(""))
-                .then_with(|| sort_title(ga.title()).cmp(&sort_title(gb.title())))
-                .then(a.cmp(&b)),
-            SortKey::Store => store_key(ga.store())
-                .cmp(store_key(gb.store()))
-                .then_with(|| sort_title(ga.title()).cmp(&sort_title(gb.title())))
-                .then(a.cmp(&b)),
-            SortKey::Recent => gb
-                .last_played_ms()
-                .cmp(&ga.last_played_ms())
-                .then(a.cmp(&b)),
-            SortKey::PlayTime => gb.play_time_ms().cmp(&ga.play_time_ms()).then(a.cmp(&b)),
-        }
-    };
-
+/// The groups as shown: launchers first, the rest A–Z by name.
+fn groups(launchers: Vec<usize>, buckets: Vec<(GroupKey, Vec<usize>)>) -> Vec<Group> {
     let mut out: Vec<Group> = Vec::with_capacity(buckets.len() + 1);
     if !launchers.is_empty() {
         // Launchers stay in host order: two or three of them, and title-sort breaks muscle memory.
@@ -271,9 +283,7 @@ pub fn collate<T: Collatable>(games: &[T], sort: SortKey, group_by: Option<Group
             games: launchers,
         });
     }
-    for (key, mut idx) in buckets {
-        // Stable sort plus index fallback: equal keys keep host order.
-        idx.sort_by(|&a, &b| order(a, b));
+    for (key, idx) in buckets {
         out.push(Group {
             label: label_of(&key),
             key,
@@ -288,6 +298,63 @@ pub fn collate<T: Collatable>(games: &[T], sort: SortKey, group_by: Option<Group
             .then_with(|| sort_name(&a.key).cmp(sort_name(&b.key)))
     });
     out
+}
+
+/// Launchers lead by construction; sort applies inside a group, never across.
+pub fn collate<T: Collatable>(games: &[T], sort: SortKey, group_by: Option<GroupBy>) -> Vec<Group> {
+    let (launchers, mut buckets) = buckets(games, group_by);
+
+    // One folded title per game, not two per comparison: folding allocates.
+    let titles: Vec<String> = match sort {
+        SortKey::Title | SortKey::Platform | SortKey::Store => {
+            games.iter().map(|g| sort_title(g.title())).collect()
+        }
+        SortKey::HostOrder | SortKey::Recent | SortKey::PlayTime => Vec::new(),
+    };
+    let order = |a: usize, b: usize| -> std::cmp::Ordering {
+        let (ga, gb) = (&games[a], &games[b]);
+        match sort {
+            SortKey::HostOrder => a.cmp(&b),
+            SortKey::Title => titles[a].cmp(&titles[b]).then(a.cmp(&b)),
+            SortKey::Platform => ga
+                .platform()
+                .unwrap_or("")
+                .cmp(gb.platform().unwrap_or(""))
+                .then_with(|| titles[a].cmp(&titles[b]))
+                .then(a.cmp(&b)),
+            SortKey::Store => store_key(ga.store())
+                .cmp(store_key(gb.store()))
+                .then_with(|| titles[a].cmp(&titles[b]))
+                .then(a.cmp(&b)),
+            SortKey::Recent => gb
+                .last_played_ms()
+                .cmp(&ga.last_played_ms())
+                .then(a.cmp(&b)),
+            SortKey::PlayTime => gb.play_time_ms().cmp(&ga.play_time_ms()).then(a.cmp(&b)),
+        }
+    };
+
+    for (_, idx) in &mut buckets {
+        // Stable sort plus index fallback: equal keys keep host order.
+        idx.sort_by(|&a, &b| order(a, b));
+    }
+    groups(launchers, buckets)
+}
+
+/// [`collate`] grouped by `by`, without sorting again: each group keeps the order `sorted`
+/// gives its titles. `sorted` is an ungrouped [`collate`] or [`filtered`] of the same games in
+/// the sort wanted; the sort is a total order, so each group comes out as [`collate`] makes it.
+/// A title `sorted` lacks goes last in its group.
+pub fn regroup<T: Collatable>(games: &[T], sorted: &[usize], by: GroupBy) -> Vec<Group> {
+    let (launchers, mut buckets) = buckets(games, Some(by));
+    let mut rank = vec![usize::MAX; games.len()];
+    for (r, &i) in sorted.iter().enumerate() {
+        rank[i] = r;
+    }
+    for (_, idx) in &mut buckets {
+        idx.sort_by_key(|&i| rank[i]);
+    }
+    groups(launchers, buckets)
 }
 
 /// Indices for a group filter. `None` is the whole library, collated order.
@@ -330,7 +397,7 @@ pub fn worth_browsing<T: Collatable>(games: &[T]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::store_label;
+    use crate::library::{badge_label, store_label};
 
     const EVERY_SORT: [SortKey; 6] = SortKey::ALL;
 
@@ -388,6 +455,31 @@ mod tests {
         );
         let steam = groups.iter().find(|g| g.label == "Steam").unwrap();
         assert_eq!(steam.games, vec![0, 1]);
+    }
+
+    /// Grouping a sorted shelf gives what grouping and sorting together gives.
+    #[test]
+    fn regroup_matches_collate_for_every_sort() {
+        let games = [
+            game("l", "Steam", "steam", None, true),
+            game("a", "The Zed", "steam", Some("PC"), false),
+            game("b", "Aaa", "custom", Some("PS2"), false),
+            game("c", "Mmm", "steam", Some("PC"), false),
+            game("d", "aaa", "custom", Some("PS2"), false),
+            game("e", "Nope", "wat", None, false),
+            game("f", "Beta", "epic", None, false),
+        ];
+        for sort in EVERY_SORT {
+            for by in [GroupBy::Platform, GroupBy::Store] {
+                let sorted = filtered(&games, sort, None);
+                let regrouped = regroup(&games, &sorted, by);
+                let collated = collate(&games, sort, Some(by));
+                let keys = |g: &[Group]| -> Vec<(GroupKey, Vec<usize>)> {
+                    g.iter().map(|g| (g.key.clone(), g.games.clone())).collect()
+                };
+                assert_eq!(keys(&regrouped), keys(&collated), "{sort:?} {by:?}");
+            }
+        }
     }
 
     #[test]
@@ -560,6 +652,31 @@ mod tests {
                 store_label(store),
                 label.as_str().expect("label"),
                 "store_label({store:?})"
+            );
+        }
+        for case in file["badge_labels"].as_array().expect("badge_labels") {
+            let (store, platform) = (
+                case["store"].as_str().expect("store"),
+                case["platform"].as_str(),
+            );
+            assert_eq!(
+                badge_label(store, platform),
+                case["out"].as_str().expect("out"),
+                "badge_label({store:?}, {platform:?})"
+            );
+        }
+        for case in file["tile_meta"].as_array().expect("tile_meta") {
+            let g = game(
+                "x",
+                "X",
+                case["store"].as_str().expect("store"),
+                case["platform"].as_str(),
+                case["launcher"].as_bool().expect("launcher"),
+            );
+            assert_eq!(
+                crate::library_rows::tile_meta(&g, case["stat"].as_str()),
+                case["out"].as_str().expect("out"),
+                "tile_meta({case})"
             );
         }
         for case in file["sort_keys"].as_array().expect("sort_keys") {

@@ -10,7 +10,7 @@
       "name": "MIT OR Apache-2.0",
       "identifier": "MIT OR Apache-2.0"
     },
-    "version": "0.48.0"
+    "version": "0.49.0"
   },
   "paths": {
     "/api/v1/actions": {
@@ -19,7 +19,7 @@
           "actions"
         ],
         "summary": "List host actions",
-        "description": "Per-caller view: platform availability plus whether this caller may invoke each one.\nAdmin: everything permitted. Paired cert: power per the device's live Host-power grant,\n`display.next` while the device streams a session of its own and may choose its screen.\nUnknown ids still render with the server-supplied title.",
+        "description": "Per-caller view: platform availability plus whether this caller may invoke each one.\nAdmin: everything permitted. Paired cert: power per the device's live Host-power grant,\n`host.update` per its Manage-host grant, `display.next` while the device streams a session\nof its own and may choose its screen. `host.update` is listed only while a newer release is\nout and this install updates in one click. Unknown ids still render with the\nserver-supplied title.",
         "operationId": "listActions",
         "responses": {
           "200": {
@@ -52,13 +52,13 @@
           "actions"
         ],
         "summary": "Invoke a host action",
-        "description": "Id-only, empty body: nothing in the request reaches the privileged path. Power actions\nanswer `202`, end every session (typed HostPower close), wait ~1 s so this response\nflushes, then act; paired-cert callers need Host power and are `409` while another\ndevice's session is live or a seat host doesn't answer, the admin console never is. One\npower action at a time.\n`display.next` answers `200` with the monitor now streamed and ends nothing; a paired\ncert needs a live session of its own and the Choose-its-screen grant.",
+        "description": "Id-only, empty body: nothing in the request reaches the privileged path. Power actions\nanswer `202`, end every session (typed HostPower close), wait ~1 s so this response\nflushes, then act; paired-cert callers need Host power and are `409` while another\ndevice's session is live or a seat host doesn't answer, the admin console never is. One\npower action at a time.\n`host.update` answers `202` and starts the update the host's own check offers, which ends\nevery stream when the host restarts; a paired cert needs Manage host and is `409` while\nanother device's session is live. Progress and outcome are on `GET /update/status`.\n`display.next` answers `200` with the monitor now streamed and ends nothing; a paired\ncert needs a live session of its own and the Choose-its-screen grant.",
         "operationId": "invokeAction",
         "parameters": [
           {
             "name": "id",
             "in": "path",
-            "description": "Action id (`power.sleep`, `power.reboot`, `power.shutdown`, `host.restart`, `display.next`)",
+            "description": "Action id (`power.sleep`, `power.reboot`, `power.shutdown`, `host.restart`, `host.update`, `display.next`)",
             "required": true,
             "schema": {
               "type": "string"
@@ -77,7 +77,7 @@
             }
           },
           "202": {
-            "description": "Accepted — sessions are being ended and the action follows in about a second"
+            "description": "Accepted — sessions are being ended and the action follows in about a second; for `host.update`, the update has started"
           },
           "401": {
             "description": "Missing or invalid credentials",
@@ -90,7 +90,7 @@
             }
           },
           "403": {
-            "description": "This caller's access does not include this action (no Host power grant; for `display.next`, no live session of its own or no Choose-its-screen grant)",
+            "description": "This caller's access does not include this action (no Host power grant; for `host.update`, no Manage host grant; for `display.next`, no live session of its own or no Choose-its-screen grant)",
             "content": {
               "application/json": {
                 "schema": {
@@ -110,7 +110,7 @@
             }
           },
           "409": {
-            "description": "Refused: an action is already in flight, another device's session is live or a seat host doesn't answer (cert lane), or the platform said no (a foreign sleep inhibitor, a second local user, a single monitor, …)",
+            "description": "Refused: an action is already in flight, another device's session is live or a seat host doesn't answer (cert lane), the platform said no (a foreign sleep inhibitor, a second local user, a single monitor, …), or `host.update` has nothing to install or no one-click update on this install",
             "content": {
               "application/json": {
                 "schema": {
@@ -174,6 +174,7 @@
           "host"
         ],
         "summary": "Exchange a device signature for a token",
+        "description": "A device on an older key moves to a stronger one here: the exchange its current key signs\nregisters `next_key`.",
         "operationId": "postDeviceToken",
         "requestBody": {
           "content": {
@@ -197,7 +198,7 @@
             }
           },
           "401": {
-            "description": "Unknown device, stale nonce, or a bad signature",
+            "description": "Unknown device, stale nonce, or a bad signature. A key that signed correctly hears a `code`: `device_key_moved` when the device moved to a newer key, `device_access_expired` when its access ended. Any key of a kind this host no longer accepts hears `device_key_retired`, before its signature is checked.",
             "content": {
               "application/json": {
                 "schema": {
@@ -552,7 +553,7 @@
             }
           },
           "500": {
-            "description": "Couldn't store the log bundle",
+            "description": "Couldn't save the logs",
             "content": {
               "application/json": {
                 "schema": {
@@ -1176,7 +1177,7 @@
           "display"
         ],
         "summary": "Arrange virtual displays",
-        "description": "Persist per-identity-slot `(x, y)` offsets and switch the layout to manual. Applies on the next\nconnect (a live group re-applies on its next acquire). Locks current effective behavior into\nexplicit fields so arranging never silently changes keep-alive/topology/conflict/identity.\nSee `design/display-management.md`.",
+        "description": "Persist per-identity-slot `(x, y)` offsets and switch the layout to manual. Screens on a Linux\ndesktop move at once; on Windows the layout applies at the group's next change. Locks current\neffective behavior into explicit fields so arranging never silently changes\nkeep-alive/topology/conflict/identity. See `design/display-management.md`.",
         "operationId": "setDisplayLayout",
         "requestBody": {
           "content": {
@@ -1571,7 +1572,7 @@
           "display"
         ],
         "summary": "Set the display-management policy",
-        "description": "Persists (validated + clamped). Applies on the next connect/teardown; a running session keeps\nthe display it opened on. `keep_alive: forever` pins until `POST /display/release`.",
+        "description": "Persists (validated + clamped). Applies on the next connect/teardown; a running session keeps\nthe display it opened on. `keep_alive: forever` pins until `POST /display/release`. Switching\nthe layout from manual to automatic arranges the screens on a Linux desktop again at once.",
         "operationId": "setDisplaySettings",
         "requestBody": {
           "content": {
@@ -1856,10 +1857,10 @@
                 "schema": {
                   "oneOf": [
                     {
-                      "type": "null"
+                      "$ref": "#/components/schemas/EmulatorCopy"
                     },
                     {
-                      "$ref": "#/components/schemas/EmulatorCopy"
+                      "type": "null"
                     }
                   ]
                 }
@@ -2052,10 +2053,10 @@
                 "schema": {
                   "oneOf": [
                     {
-                      "type": "null"
+                      "$ref": "#/components/schemas/FirmwareStatusView"
                     },
                     {
-                      "$ref": "#/components/schemas/FirmwareStatusView"
+                      "type": "null"
                     }
                   ]
                 }
@@ -3647,7 +3648,7 @@
           "library"
         ],
         "summary": "Stream one cover-art image for a library entry.",
-        "description": "Resolves `kind` (`portrait` | `hero` | `logo` | `header`) for a catalog id and returns the\nbytes: a launcher's cover cache on the host disk, or a remote URL the host fetches once on\nthe first miss and then serves from its own store. Unknown id or kind is 404 so the client\ncan try the next candidate, and so is a URL the fetch refused — `GET /library` advertises\nthat one verbatim again. The response carries `Cache-Control` and an `ETag` of the bytes; a\nrequest whose `If-None-Match` names that tag gets 304 with no body. On a Linux door the\ncovers are in the owner's home, and the owner's host serves them while it runs. With `as`,\nthe art as that profile sees it: its own picks first.",
+        "description": "Resolves `kind` (`portrait` | `hero` | `logo` | `header`) for a catalog id and returns the\nbytes: a launcher's cover cache on the host disk, or a remote URL the host fetches once on\nthe first miss and then serves from its own store. Unknown id or kind is 404 so the client\ncan try the next candidate, and so is a URL the fetch refused — `GET /library` advertises\nthat one verbatim again. The response carries `Cache-Control` and an `ETag` of the bytes; a\nrequest whose `If-None-Match` names that tag gets 304 with no body. On a Linux door the\ncovers are in the owner's home, and the owner's host serves them while it runs. A cover of a\nprofile's own title on its seat's disk comes from that seat's host while it runs. With `as`,\nthe art as that profile sees it: its own picks first.\n\n`v` is the version `GET /library` listed the cover under. A host that lists another for the\nslot answers `Cache-Control: no-store`: the door's library copy trails the owner's, and its\ncover kept under the owner's newer URL would show for a day.",
         "operationId": "getLibraryArt",
         "parameters": [
           {
@@ -3672,6 +3673,15 @@
             "name": "as",
             "in": "query",
             "description": "Profile id: the art as that profile sees it",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "v",
+            "in": "query",
+            "description": "The cover's version, as `GET /library` listed it",
             "required": false,
             "schema": {
               "type": "string"
@@ -3722,6 +3732,72 @@
           }
         },
         "x-scope": "profile-data"
+      }
+    },
+    "/api/v1/library/changes": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Stream changes to this host's library (SSE)",
+        "description": "One `library.changed` frame per change to the library this host serves, each with its seq as\n`id:`. `event: live` follows the catch-up; `event: dropped` means the cursor is no longer\nusable and the library must be fetched again. Pass the first library page's `event_seq` as\n`since`. A paired device's stream ends when the device is unpaired or its access lapses.",
+        "operationId": "streamLibraryChanges",
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "description": "Resume cursor: the `event_seq` of a library page, or the `id:` of the last frame received. Changes after it are sent first",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SSE stream; each frame's `data:` is one LibraryChange",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryChange"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A lane that does not read library changes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The stream cap is reached — retry shortly",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "x-scope": "host"
       }
     },
     "/api/v1/library/custom": {
@@ -5213,7 +5289,7 @@
           "library"
         ],
         "summary": "A seat host's own titles, as the box may see them",
-        "description": "The custom entries this seat host keeps in its own config folder, each by its `own:` id,\ntitle, platform and `http(s)` art: never how it starts, and never a cover on its disk. The box\nasks when the seat's library changes and when the seat comes up, and lists them for the seat's\nprofile. A host that keeps none answers an empty list.",
+        "description": "The custom entries this seat host keeps in its own config folder, each by its `own:` id,\ntitle, platform and art: never how it starts. A cover on its disk goes as this host's art path\nfor it, never the file's. The box asks when the seat's library changes and when the seat comes\nup, and lists them for the seat's profile. A host that keeps none answers an empty list.",
         "operationId": "listOwnTitles",
         "responses": {
           "200": {
@@ -5247,7 +5323,7 @@
           "library"
         ],
         "summary": "Store a seat's own titles for its profile",
-        "description": "What a seat host's `GET /library/own` answered, for the profile `as` names, on the host that\nwrites the library: the door hands it here, and a Windows box stores its seats' itself. Rows\nare checked as an Art & Metadata source's are: a row with a bad id or title, a cover that isn't\n`http(s)` and a bad platform are dropped. An answer that isn't a list, lists more than 500 or\nnames an id twice is refused, and the stored titles stay. Emits `library.changed` on a change.",
+        "description": "What a seat host's `GET /library/own` answered, for the profile `as` names, on the host that\nwrites the library: the door hands it here, and a Windows box stores its seats' itself. Rows\nare checked as an Art & Metadata source's are: a row with a bad id or title, a cover that is\nneither `http(s)` nor the seat's art path for that slot, and a bad platform are dropped. An\nanswer that isn't a list, lists more than 500 or names an id twice is refused, and the stored\ntitles stay. Emits `library.changed` on a change.",
         "operationId": "storeOwnTitles",
         "parameters": [
           {
@@ -5347,7 +5423,7 @@
           "library"
         ],
         "summary": "One page of the library.",
-        "description": "Title order, `limit` titles a page (60 when absent, 200 at most). `next_cursor` names the\nlast title sent; pass it back as `cursor` for the next page. It is a place in the order, not\nan offset: a title added or removed between two pages neither repeats nor skips one.\n`q` matches inside the title, any case. `provider`, `platform`, `role` (`game`,\n`launcher`) and `install` (`installed`, `missing`) narrow, and `id` names one title, for a\ncaller that needs only that entry. Lanes see what `GET /library` shows them, `as`\nincluded. `hidden=true` lists only hidden titles: every one on the operator's lane, and to\na device that is the person of the profile `as` names, the titles that profile hides. Any\nother caller gets the page it would get without it.",
+        "description": "Title order, `limit` titles a page (60 when absent, 200 at most). `next_cursor` names the\nlast title sent; pass it back as `cursor` for the next page. It is a place in the order, not\nan offset: a title added or removed between two pages neither repeats nor skips one.\n`q` matches inside the title, any case. `provider`, `platform`, `role` (`game`,\n`launcher`) and `install` (`installed`, `missing`) narrow, and `id` names one title, for a\ncaller that needs only that entry. Lanes see what `GET /library` shows them, `as`\nincluded. `hidden=true` lists only hidden titles: every one on the operator's lane, and to\na device that is the person of the profile `as` names, the titles that profile hides. Any\nother caller gets the page it would get without it. `event_seq` is where\n`GET /library/changes` picks up after this page.",
         "operationId": "getLibraryPage",
         "parameters": [
           {
@@ -7017,6 +7093,417 @@
         "x-scope": "profile-exec"
       }
     },
+    "/api/v1/plugin-access/net/change": {
+      "post": {
+        "tags": [
+          "plugin-access"
+        ],
+        "summary": "Make, move or remove in a network folder",
+        "description": "`mkdir` makes the parents too. `remove` takes a file, or a folder with everything in it; a\nmissing path is fine. `rename` needs both ends in write grants. The grant's own folder is\nnever moved or removed.",
+        "operationId": "changePluginNet",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NetChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "400": {
+            "description": "An unknown `op`, a `rename` without `to`, or a path that isn't absolute",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The shared runner token, or a path outside the plugin's writable network grants (`net_not_granted`) or refused by the share (`net_denied`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Nothing to rename (`net_missing`); without a code, a host that serves no network folders",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Nobody is signed in on the host, or the share didn't answer: `params.reason` is `signed_out` or `offline`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "x-scope": "profile-exec"
+      }
+    },
+    "/api/v1/plugin-access/net/file": {
+      "get": {
+        "tags": [
+          "plugin-access"
+        ],
+        "summary": "Read a chunk of a file in a network folder",
+        "description": "At most 8 MiB from `offset`. `x-pf-size` carries the file's size on every answer; from the end\non, or with `length` 0, the body is empty.",
+        "operationId": "readPluginNetFile",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "description": "The file, absolute, in the plugin's own spelling.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Where the read starts.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "length",
+            "in": "query",
+            "description": "The most bytes it reads, at most and by default 8 MiB.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The bytes read",
+            "headers": {
+              "x-pf-size": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "description": "The file's size in bytes"
+              }
+            },
+            "content": {
+              "application/octet-stream": {}
+            }
+          },
+          "400": {
+            "description": "The path isn't absolute, or names a folder",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The shared runner token, or a path outside the plugin's network grants (`net_not_granted`) or refused by the share (`net_denied`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such file (`net_missing`); without a code, a host that serves no network folders",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Nobody is signed in on the host, or the share didn't answer: `params.reason` is `signed_out` or `offline`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "x-scope": "profile-exec"
+      },
+      "put": {
+        "tags": [
+          "plugin-access"
+        ],
+        "summary": "Write a chunk of a file in a network folder",
+        "description": "A body of at most 8 MiB. `offset` 0 creates the file or empties it first, an empty body\nincluded; any other offset must equal the file's size. A caller owns atomicity: write\n`x.part`, then rename it.",
+        "operationId": "writePluginNetFile",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "description": "The file, absolute, in the plugin's own spelling.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "0 creates the file or empties it; any other value is the file's size, and the body goes on\nits end.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The file's size after the write",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetWritten"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The path isn't absolute, or `offset` is missing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The shared runner token, or a path outside the plugin's writable network grants (`net_not_granted`) or refused by the share (`net_denied`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such folder, or no such file for a later chunk (`net_missing`); without a code, a host that serves no network folders",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`offset` isn't the file's size (`net_offset`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The body is over 8 MiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Nobody is signed in on the host, or the share didn't answer: `params.reason` is `signed_out` or `offline`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "x-scope": "profile-exec"
+      }
+    },
+    "/api/v1/plugin-access/net/tree": {
+      "get": {
+        "tags": [
+          "plugin-access"
+        ],
+        "summary": "List a network folder for the calling plugin",
+        "description": "`path` and what lies below it, depth first, as the person signed in on the host sees it.\nFiles and folders only: a link or reparse point is neither listed nor followed, and a folder\nthat can't be read lists nothing. At most 200 000 entries and 32 MiB of paths, then\n`truncated`.",
+        "operationId": "getPluginNetTree",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "description": "The folder or file, absolute, in the plugin's own spelling (`Z:\\roms` or UNC).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "depth",
+            "in": "query",
+            "description": "Levels below `path`: 0 lists nothing, 1 what the folder holds, at most 32.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The path and what lies below it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetTree"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The path isn't absolute",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The shared runner token, or a path outside the plugin's network grants (`net_not_granted`) or refused by the share (`net_denied`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such file or folder (`net_missing`); without a code, a host that serves no network folders",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Nobody is signed in on the host, or the share didn't answer: `params.reason` is `signed_out` or `offline`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "x-scope": "profile-exec"
+      }
+    },
     "/api/v1/plugin-access/requests": {
       "get": {
         "tags": [
@@ -7130,7 +7617,7 @@
           "plugin-access"
         ],
         "summary": "Grant, deny, or forget an access request",
-        "description": "`allow` turns a pending request into a grant (the platform ACL lands first, so a failed\ngrant stores nothing), or with `write` set grants a path the operator handed over, on\nbehalf of `form` when named; `deny` remembers the no; `forget` removes a grant or denial.\nA folder that takes longer answers 202 and lists its walk until the record lands. On a seat\nhost the grant is for its own runner: a folder the seat's account can't list is refused, and\non Windows that account places the folder's access. On a person's own account only that person\ndecides, and an emulator or core install is refused, as it is to a Windows seat's person.",
+        "description": "`allow` turns a pending request into a grant (the platform ACL lands first, so a failed\ngrant stores nothing), or with `write` set grants a path the operator handed over, on\nbehalf of `form` when named; `deny` remembers the no; `forget` removes a grant or denial.\nA folder that takes longer answers 202 and lists its walk until the record lands. On a seat\nhost the grant is for its own runner: a folder the seat's account can't list is refused, and\non Windows that account places the folder's access. On a person's own account only that person\ndecides, and an emulator or core install is refused, as it is to a Windows seat's person. A\nnetwork folder is checked as the person signed in on the host, and a share that stays silent\npast the wait answers 503, never 202.",
         "operationId": "decidePluginAccess",
         "parameters": [
           {
@@ -7216,6 +7703,16 @@
           },
           "500": {
             "description": "The decision could not be recorded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A network folder couldn't be checked: nobody is signed in on the host, or the share didn't answer",
             "content": {
               "application/json": {
                 "schema": {
@@ -7613,7 +8110,7 @@
           "profiles"
         ],
         "summary": "List the profiles with what the console manages",
-        "description": "On the plugin lane each row is `id`, `display_name` and `avatar` alone.",
+        "description": "On the plugin lane each row is `id`, `display_name`, `avatar`, `owner` (the box's own\nsession) and `shared` (plays on the owner's desktop, with no seat of its own) alone.",
         "operationId": "listProfiles",
         "responses": {
           "200": {
@@ -7711,7 +8208,7 @@
             }
           },
           "422": {
-            "description": "The box already has eight profiles, or four seats",
+            "description": "The box already has eight profiles, or as many seats as its seat limit allows",
             "content": {
               "application/json": {
                 "schema": {
@@ -9170,10 +9667,10 @@
               "schema": {
                 "oneOf": [
                   {
-                    "type": "null"
+                    "$ref": "#/components/schemas/LockProfile"
                   },
                   {
-                    "$ref": "#/components/schemas/LockProfile"
+                    "type": "null"
                   }
                 ]
               }
@@ -10492,6 +10989,19 @@
           "stats"
         ],
         "operationId": "statsCaptureLive",
+        "parameters": [
+          {
+            "name": "tail",
+            "in": "query",
+            "description": "Only the newest this many samples. `meta.sample_count` stays the whole count. Every sample when absent",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "The in-progress capture (meta + samples so far)",
@@ -11730,14 +12240,35 @@
   },
   "components": {
     "schemas": {
+      "AccessFailure": {
+        "type": "object",
+        "description": "An install a row asked for that did not land, until the row's next try.",
+        "required": [
+          "path",
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "What went wrong, as the installer said it."
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
       "AccessPathOutcome": {
         "type": "object",
-        "description": "One path's answer: `granted`, `pending`, `denied`, or `refused:<rule>`.",
+        "description": "One path's answer: `granted`, `pending`, `denied`, `refused:<rule>`, or `unreachable`: a\ndrive letter nobody is signed in on the host to resolve.",
         "required": [
           "path",
           "outcome"
         ],
         "properties": {
+          "network": {
+            "type": "boolean",
+            "description": "A network folder: the host reaches it as the person signed in on the host, and the\nplugin only through the host."
+          },
           "outcome": {
             "type": "string"
           },
@@ -11820,8 +12351,21 @@
           "seconds"
         ],
         "properties": {
+          "installing": {
+            "type": "boolean",
+            "description": "The emulator or cores the row asks for are installing; the grant follows."
+          },
           "path": {
             "type": "string"
+          },
+          "percent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How much of the install's download is in, once its size is known.",
+            "minimum": 0
           },
           "removing": {
             "type": "boolean",
@@ -11865,7 +12409,7 @@
           },
           "permitted": {
             "type": "boolean",
-            "description": "Whether THIS caller may invoke it. Admin: always. Cert: the live `GRANT_POWER` bit for\npower, its own live session for `display.next`."
+            "description": "Whether THIS caller may invoke it. Admin: always. Cert: the live `GRANT_POWER` bit for\npower, the manage grant for `host.update`, its own live session for `display.next`."
           },
           "title": {
             "type": "string",
@@ -11954,11 +12498,11 @@
           "outcome": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/GameOutcome",
                 "description": "On a `local` row that is `exited` because the launch was refused late or died at the\nstart, for a minute: why, as a host message."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -12068,6 +12612,7 @@
           "display_index",
           "x",
           "y",
+          "scale",
           "topology"
         ],
         "properties": {
@@ -12115,6 +12660,11 @@
             "type": "string",
             "description": "`WIDTHxHEIGHT@HZ`."
           },
+          "scale": {
+            "type": "number",
+            "format": "double",
+            "description": "The compositor's scale for it: its desktop size is `mode` over this. 1 where positions\nare pixels (Windows) or a point is a pixel (macOS)."
+          },
           "sessions": {
             "type": "integer",
             "format": "int32",
@@ -12137,7 +12687,7 @@
           "x": {
             "type": "integer",
             "format": "int32",
-            "description": "Desktop-space top-left (auto-row or manual layout)."
+            "description": "Desktop-space top-left. On Linux and macOS where the compositor has it, in\n`/display/monitors`' space; on Windows and gamescope where the host computes it, in the\ngroup's own space."
           },
           "y": {
             "type": "integer",
@@ -12757,11 +13307,11 @@
           "last_episode": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/CaptureEpisode",
                 "description": "The last closed recovery episode."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -13158,30 +13708,30 @@
           "game_session": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/GameSession"
               },
               {
-                "$ref": "#/components/schemas/GameSession"
+                "type": "null"
               }
             ]
           },
           "identity": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/Identity"
               },
               {
-                "$ref": "#/components/schemas/Identity"
+                "type": "null"
               }
             ]
           },
           "keep_alive": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/KeepAlive"
               },
               {
-                "$ref": "#/components/schemas/KeepAlive"
+                "type": "null"
               }
             ]
           },
@@ -13195,10 +13745,10 @@
           "mode_conflict": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/ModeConflict"
               },
               {
-                "$ref": "#/components/schemas/ModeConflict"
+                "type": "null"
               }
             ]
           },
@@ -13213,32 +13763,32 @@
           "screen": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/DisplayTarget",
                 "description": "What this device streams. `own` opts it out of a host-wide monitor; absent follows\nthe host. The device may write this field and `topology` on its own row."
+              },
+              {
+                "type": "null"
               }
             ]
           },
           "set_by": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/SetBy",
                 "description": "Who last wrote `screen` or `topology`. Absent when neither is set."
+              },
+              {
+                "type": "null"
               }
             ]
           },
           "topology": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/Topology"
               },
               {
-                "$ref": "#/components/schemas/Topology"
+                "type": "null"
               }
             ]
           }
@@ -13267,22 +13817,22 @@
           "preset": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/PresetRef",
                 "description": "The preset the client dialled with. Absent for plain settings and on GameStream."
+              },
+              {
+                "type": "null"
               }
             ]
           },
           "profile": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/ProfileRef",
                 "description": "The profile the session plays as. Absent on GameStream."
+              },
+              {
+                "type": "null"
               }
             ]
           }
@@ -13330,11 +13880,11 @@
               "audio": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/AudioPolicy",
                     "description": "Which sessions hear this title. Absent = every session."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -13373,21 +13923,21 @@
               "install": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/Install",
                     "description": "Whether the title's files are on this host. Set only by provider reconcile."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
               "launch": {
                 "oneOf": [
                   {
-                    "type": "null"
+                    "$ref": "#/components/schemas/LaunchSpec"
                   },
                   {
-                    "$ref": "#/components/schemas/LaunchSpec"
+                    "type": "null"
                   }
                 ]
               },
@@ -13450,22 +14000,22 @@
               "audio": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/AudioPolicy",
                     "description": "Absent on an update keeps the stored policy; `{\"sessions\":\"all\"}` clears it."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
               "detect": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/DetectHint",
                     "description": "Absent on an update keeps the stored hint, as with `prep`."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -13479,21 +14029,21 @@
               "launch": {
                 "oneOf": [
                   {
-                    "type": "null"
+                    "$ref": "#/components/schemas/LaunchSpec"
                   },
                   {
-                    "$ref": "#/components/schemas/LaunchSpec"
+                    "type": "null"
                   }
                 ]
               },
               "on_window": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OnWindow",
                     "description": "Absent on an update keeps the stored placement, as with `prep`."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -13737,10 +14287,10 @@
           "env_marker": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/EnvMarker"
               },
               {
-                "$ref": "#/components/schemas/EnvMarker"
+                "type": "null"
               }
             ]
           },
@@ -13854,11 +14404,11 @@
           "last_transaction": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/TopologyTransaction",
                 "description": "The most recent topology transaction, if any."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -13965,11 +14515,11 @@
           "screen": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/DisplayTarget",
                 "description": "What a device with no `screen` of its own streams; absent is its own screen.\nHost-wide, orthogonal to `preset`. `PUNKTFUNK_CAPTURE_MONITOR` overrides it so\n`host.env` can pin without a console write undoing it."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -14117,11 +14667,11 @@
           "role": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/ScreenRoles",
                 "description": "The roles a device's own screen takes on this desk. Absent on a contract seat, a host\nwith no mirror backend, a gamescope session, and a desktop that lists no physical\nmonitor."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -14134,11 +14684,11 @@
           "yours": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/DisplayTarget",
                 "description": "What the calling device is set to, before a taken or missing monitor falls back to its\nown screen. A screen it set itself counts only while `may_choose`. Null on the operator\nand plugin lanes."
+              },
+              {
+                "type": "null"
               }
             ]
           }
@@ -14419,10 +14969,10 @@
           "managed": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/ManagedEmulator"
               },
               {
-                "$ref": "#/components/schemas/ManagedEmulator"
+                "type": "null"
               }
             ]
           },
@@ -14516,10 +15066,10 @@
               "mine": {
                 "oneOf": [
                   {
-                    "type": "null"
+                    "$ref": "#/components/schemas/GameStats"
                   },
                   {
-                    "$ref": "#/components/schemas/GameStats"
+                    "type": "null"
                   }
                 ]
               }
@@ -14959,7 +15509,7 @@
               },
               "source": {
                 "type": "string",
-                "description": "`\"manual\"`, or a provider id."
+                "description": "`\"manual\"`, a provider id, or `\"box\"` when a door's copy of the owner's library moves."
               }
             }
           },
@@ -15132,11 +15682,11 @@
               "device": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/DeviceRef",
                     "description": "Cert-lane invoker; absent for the operator console (admin lane)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -15188,6 +15738,21 @@
                 "type": "string",
                 "enum": [
                   "host.stopping"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The machine is about to sleep. A hook that holds this kind finishes first, for as long\nas the OS waits: 5 s on Linux unless raised, about 2 s on Windows, 30 s on macOS.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "host.sleeping"
                 ]
               }
             }
@@ -15381,21 +15946,21 @@
               "install": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/Install",
                     "description": "Whether the title's files are on this host. Absent means they are."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
               "launch": {
                 "oneOf": [
                   {
-                    "type": "null"
+                    "$ref": "#/components/schemas/LaunchSpec"
                   },
                   {
-                    "$ref": "#/components/schemas/LaunchSpec"
+                    "type": "null"
                   }
                 ]
               },
@@ -15406,11 +15971,11 @@
               "overrides": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/GameOverrides",
                     "description": "The stream settings this host sets for the title (`overrides.rs`), resolved: its own, a\nshared override's with that one's `name`, or its source's. Joined at read time."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -15431,11 +15996,11 @@
               "stats": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/EntryStats",
                     "description": "Play stats, once this host has launched the title (`stats.rs`). Joined at read\ntime from `library-stats.json`, never stored on the entry."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -15641,22 +16206,22 @@
           "preset": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/PresetRef",
                 "description": "The preset of the session that launched it. See [`ClientRef::preset`]."
+              },
+              {
+                "type": "null"
               }
             ]
           },
           "profile": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/ProfileRef",
                 "description": "The profile of the session that launched it. See [`ClientRef::profile`]."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -15734,10 +16299,10 @@
           "active": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/ApiActiveGpu"
               },
               {
-                "$ref": "#/components/schemas/ApiActiveGpu"
+                "type": "null"
               }
             ]
           },
@@ -15785,10 +16350,10 @@
           "selected": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/ApiSelectedGpu"
               },
               {
-                "$ref": "#/components/schemas/ApiSelectedGpu"
+                "type": "null"
               }
             ]
           }
@@ -15820,6 +16385,10 @@
               "type": "string"
             },
             "description": "The plugin forms that handed this path over (`config`, `game:<entry id>`). A grant\nwith `by: \"form\"` goes when the last of them lets go."
+          },
+          "network": {
+            "type": "boolean",
+            "description": "A network folder, `path` its plain UNC spelling. Only the host reaches it, as the person\nsigned in on the host."
           },
           "path": {
             "type": "string"
@@ -16049,11 +16618,11 @@
           "filter": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/HookFilter",
                 "description": "Exact-match constraints; every present field must match."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -16066,7 +16635,7 @@
           },
           "hold": {
             "type": "boolean",
-            "description": "The launch waits for this hook, up to `timeout_s`. Only with `on: game.launching`."
+            "description": "What `on` names waits for this hook, up to `timeout_s`: the launch for `game.launching`,\nthe machine's sleep for `host.sleeping`. No other kind takes it."
           },
           "on": {
             "type": "string",
@@ -16121,10 +16690,10 @@
           "plane": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/Plane"
               },
               {
-                "$ref": "#/components/schemas/Plane"
+                "type": "null"
               }
             ]
           },
@@ -16197,10 +16766,10 @@
           "remedy": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/Remedy"
               },
               {
-                "$ref": "#/components/schemas/Remedy"
+                "type": "null"
               }
             ]
           },
@@ -16799,11 +17368,11 @@
           "walk": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/AccessWalk",
                 "description": "The oldest folder whose access is changing while the job runs, whoever it is for."
+              },
+              {
+                "type": "null"
               }
             ]
           }
@@ -16986,11 +17555,26 @@
       },
       "LayoutMode": {
         "type": "string",
-        "description": "Arrangement in desktop space. Computed only in `layout::arrange`: `/display/state`, the\nWindows manager and Linux position apply (KWin, Hyprland, sway, niri) consume it.",
+        "description": "Arrangement in desktop space. On Linux the registry's pass places each display and\n`/display/state` reads where it put them; the Windows manager applies `layout::arrange`.",
         "enum": [
           "auto-row",
           "manual"
         ]
+      },
+      "LibraryChange": {
+        "type": "object",
+        "description": "One frame's payload: the seq it carries in `id:` too.",
+        "required": [
+          "seq"
+        ],
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The event's seq. Hand back the last one seen as `since`.",
+            "minimum": 0
+          }
+        }
       },
       "LibraryPage": {
         "type": "object",
@@ -17001,6 +17585,12 @@
           "platforms"
         ],
         "properties": {
+          "event_seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The newest event seq when this page was built: pass it as `since` to\n`GET /library/changes` to hear every later change. Absent from an older host.",
+            "minimum": 0
+          },
           "items": {
             "type": "array",
             "items": {
@@ -17309,13 +17899,20 @@
           "session": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/SessionInfo",
                 "description": "GameStream launch if present, else the first live native session. `null` when idle."
+              },
+              {
+                "type": "null"
               }
             ]
+          },
+          "update_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The newer host version the last update check offers this install. Absent when current,\nunchecked, or checks are off."
           },
           "version": {
             "type": "string",
@@ -17725,9 +18322,30 @@
             "example": 1,
             "minimum": 0
           },
+          "key_algorithm": {
+            "type": "string",
+            "description": "The algorithm of the key the device proves itself with: `p256`, `p384` or `mldsa87`. A\ndevice on `p256` moves off it on its next connect from an app or page of 0.49 or newer;\none that has not moved by 1.0.0 pairs again. Always sent; a host before 0.49 sends none.",
+            "example": "mldsa87"
+          },
+          "last_seen_unix": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the device last opened a session, unix seconds. `null` until its first session\non a host that records it."
+          },
           "name": {
             "type": "string",
             "example": "Living Room iPad"
+          },
+          "platform": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The OS the device last said it runs, such as `macos`, `ios`, `android`, `windows`,\n`linux`, or `web` for a browser. `null` until a client that states it connects.",
+            "example": "android"
           },
           "preferred_pad_slot": {
             "type": "integer",
@@ -17780,6 +18398,167 @@
           }
         }
       },
+      "NetChange": {
+        "type": "object",
+        "required": [
+          "op",
+          "path"
+        ],
+        "properties": {
+          "op": {
+            "$ref": "#/components/schemas/NetChangeOp",
+            "description": "`mkdir` makes the parents too; `remove` takes a file or a folder with everything in it, and\na missing path is fine; `rename` moves `path` to `to`, replacing a file there."
+          },
+          "path": {
+            "type": "string",
+            "description": "Absolute, in the plugin's own spelling."
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where `rename` moves `path`. Both ends need a write grant."
+          }
+        }
+      },
+      "NetChangeOp": {
+        "type": "string",
+        "enum": [
+          "mkdir",
+          "rename",
+          "remove"
+        ]
+      },
+      "NetEntry": {
+        "type": "object",
+        "description": "One file or folder below the listed one.",
+        "required": [
+          "path",
+          "dir",
+          "size",
+          "mtime_ms"
+        ],
+        "properties": {
+          "dir": {
+            "type": "boolean"
+          },
+          "mtime_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Last written, in milliseconds since 1970.",
+            "minimum": 0
+          },
+          "path": {
+            "type": "string",
+            "description": "Relative to the listed folder, `/`-separated."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes; 0 for a folder.",
+            "minimum": 0
+          }
+        }
+      },
+      "NetKind": {
+        "type": "string",
+        "enum": [
+          "file",
+          "dir"
+        ]
+      },
+      "NetStat": {
+        "type": "object",
+        "description": "What the listed path is itself.",
+        "required": [
+          "kind",
+          "size",
+          "mtime_ms"
+        ],
+        "properties": {
+          "free_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes the desk user may still write on the share: a folder's, when the share tells.",
+            "minimum": 0
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NetKind"
+          },
+          "mtime_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Last written, in milliseconds since 1970.",
+            "minimum": 0
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes; 0 for a folder.",
+            "minimum": 0
+          }
+        }
+      },
+      "NetTree": {
+        "type": "object",
+        "description": "The listed path, and what lies below it, depth first.",
+        "required": [
+          "root",
+          "entries",
+          "truncated"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NetEntry"
+            }
+          },
+          "root": {
+            "$ref": "#/components/schemas/NetStat"
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "The listing stopped at 200 000 entries or 32 MiB of paths."
+          }
+        }
+      },
+      "NetWritten": {
+        "type": "object",
+        "required": [
+          "size"
+        ],
+        "properties": {
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The file's size after the write.",
+            "minimum": 0
+          }
+        }
+      },
+      "NextKey": {
+        "type": "object",
+        "description": "A device's next key, proven by its own signature over the exchange's message.",
+        "required": [
+          "device_key",
+          "signature"
+        ],
+        "properties": {
+          "device_key": {
+            "type": "string",
+            "description": "Base64 SPKI of a P-384 or ML-DSA-87 public key."
+          },
+          "signature": {
+            "type": "string",
+            "description": "Base64 signature by that key over the same message as the request's `signature`."
+          }
+        }
+      },
       "OnWindow": {
         "type": "object",
         "description": "Per-entry window placement, applied once when the game's own window first\nreaches the screen. Absent keys take the defaults below; `workspace` alone\nfalls back to the host's `launch_workspace` display policy.",
@@ -17808,10 +18587,10 @@
           "workspace": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/WorkspacePlacement"
               },
               {
-                "$ref": "#/components/schemas/WorkspacePlacement"
+                "type": "null"
               }
             ]
           }
@@ -17832,11 +18611,11 @@
               "profile": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/ProfileValues",
                     "description": "With a profile in view, the values on this row that are the profile's own."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               }
@@ -18057,7 +18836,7 @@
         "properties": {
           "art": {
             "$ref": "#/components/schemas/Artwork",
-            "description": "`http(s)` URLs alone: a cover on the seat's disk stays there."
+            "description": "An `http(s)` URL, or for a cover on the seat's disk the seat's own art path: the box asks\nthe seat's host for that one."
           },
           "id": {
             "type": "string",
@@ -18326,11 +19105,11 @@
           "profile": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/ProfileRef",
                 "description": "The profile the device asked to play as. Absent when it named none this host knows."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -18391,6 +19170,10 @@
             "type": "boolean",
             "description": "For a port row the operator lists: whether a program listens on that port right now.\nRead at listing ([`with_listeners`]), never stored, and never told to the plugin."
           },
+          "network": {
+            "type": "boolean",
+            "description": "A network folder. See [`Grant::network`]."
+          },
           "path": {
             "type": "string"
           },
@@ -18415,7 +19198,7 @@
               "string",
               "null"
             ],
-            "description": "How the plugin spelled `path` when that goes through a link. An allow records it in\n[`PluginAccess::links`]: on Windows the link itself needs the runner's ACE."
+            "description": "How the plugin spelled `path` when that goes through a link, through a mapped drive for a\nnetwork folder, or through a share name that leads to `path`. An allow records it in\n[`PluginAccess::links`]: on Windows a local link itself needs the runner's ACE."
           },
           "write": {
             "type": "boolean"
@@ -18614,6 +19397,13 @@
             },
             "description": "Denied ports on this computer."
           },
+          "failed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccessFailure"
+            },
+            "description": "Pending rows whose install failed, each until its next try."
+          },
           "grants": {
             "type": "array",
             "items": {
@@ -18723,11 +19513,11 @@
           "ui": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/PluginUi",
                 "description": "Absent `ui` is a live listing with no nav entry — not an error."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -18762,10 +19552,10 @@
           "ui": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/PluginUiPublic"
               },
               {
-                "$ref": "#/components/schemas/PluginUiPublic"
+                "type": "null"
               }
             ]
           },
@@ -19111,11 +19901,11 @@
               "lock": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/LockSummary",
                     "description": "Its lock. Absent for a profile on a person's own account, which opens with its password."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -19148,11 +19938,11 @@
           "home": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/Home",
                 "description": "Defaults to `desktop`."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -19287,22 +20077,22 @@
           "seat": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/SeatPublic",
                 "description": "Its own seat; absent when it plays on the box's own session."
+              },
+              {
+                "type": "null"
               }
             ]
           },
           "unlock": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/UnlockNeed",
                 "description": "What the asking device sends to open it. Every row of `enumerate` has it."
+              },
+              {
+                "type": "null"
               }
             ]
           }
@@ -19344,10 +20134,10 @@
           "home": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/Home"
               },
               {
-                "$ref": "#/components/schemas/Home"
+                "type": "null"
               }
             ]
           },
@@ -19392,10 +20182,10 @@
               "audio": {
                 "oneOf": [
                   {
-                    "type": "null"
+                    "$ref": "#/components/schemas/AudioPolicy"
                   },
                   {
-                    "$ref": "#/components/schemas/AudioPolicy"
+                    "type": "null"
                   }
                 ]
               },
@@ -19426,21 +20216,21 @@
               "install": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/Install",
                     "description": "Whether the title's files are on this host, for a plugin that serves `/__install`.\nAbsent means they are."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
               "launch": {
                 "oneOf": [
                   {
-                    "type": "null"
+                    "$ref": "#/components/schemas/LaunchSpec"
                   },
                   {
-                    "$ref": "#/components/schemas/LaunchSpec"
+                    "type": "null"
                   }
                 ]
               },
@@ -19693,11 +20483,11 @@
           "audio": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/AudioWiring",
                 "description": "Windows audio-wiring verdict; absent off-Windows and before the first pass. Present while idle."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -19707,11 +20497,11 @@
           "display": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/DisplayHealth",
                 "description": "Windows display state: topology transactions and outstanding device leases. Absent off-Windows."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -19754,11 +20544,11 @@
           "session": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/SessionInfo",
                 "description": "GameStream launch if present, else the first live native session. `null` when idle.\n`session_id` says which row of `sessions` this is."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -19778,11 +20568,11 @@
           "stream": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/StreamInfo",
                 "description": "Active stream parameters of that same session. `null` when idle."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -19908,11 +20698,11 @@
           "off_by": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/Layer",
                 "description": "With a profile in view (`as`), who turned the source off. Only the box turns on what the\nbox turned off."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -19971,11 +20761,11 @@
           "yours": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/ScreenRole",
                 "description": "The role of the calling device's own pick while it counts and its screen is its own.\nNull with no pick, a monitor pick, no `GRANT_DISPLAY`, and on the operator lane."
+              },
+              {
+                "type": "null"
               }
             ]
           }
@@ -20339,11 +21129,11 @@
           "capture": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/CaptureHealth",
                 "description": "Live capture health (Windows IDD-push, native plane). Absent on GameStream, on Linux,\nand until the video loop's first publish."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -20454,22 +21244,22 @@
           "preset": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/PresetRef",
                 "description": "See [`ClientRef::preset`]."
+              },
+              {
+                "type": "null"
               }
             ]
           },
           "profile": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/ProfileRef",
                 "description": "See [`ClientRef::profile`]."
+              },
+              {
+                "type": "null"
               }
             ]
           }
@@ -20524,11 +21314,11 @@
           "link": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/LinkMinute",
                 "description": "The last closed minute of link health: loss, the recovery frames it cost, and the FEC\nand bitrate bands. `null` in a session's first minute, and on the compat plane."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -20573,11 +21363,11 @@
           "profile": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/ProfileRef",
                 "description": "The profile the session plays as. Blank, like `client_name`, for another device's\nsession on the cert lane."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -20689,11 +21479,11 @@
           "audio": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/AudioEgress",
                 "description": "Absent when the session ran no audio plane (synthetic source, or the thread never started)."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -20706,11 +21496,11 @@
           "bitrate": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/BitrateSpan",
                 "description": "What the encoder's target did. Absent on a session that opened no encoder."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -20768,11 +21558,11 @@
           "gyro": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/GyroCadence",
                 "description": "Absent when no pad sent motion — most sessions."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -21571,22 +22361,22 @@
           "preset": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/PresetRef",
                 "description": "See [`ClientRef::preset`]."
+              },
+              {
+                "type": "null"
               }
             ]
           },
           "profile": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/ProfileRef",
                 "description": "See [`ClientRef::profile`]."
+              },
+              {
+                "type": "null"
               }
             ]
           }
@@ -21640,7 +22430,11 @@
           },
           "fingerprint": {
             "type": "string",
-            "description": "The device's own fingerprint, so a client can show which identity it is using."
+            "description": "The device's own fingerprint, so a client can show which identity it is using. It stays\nthe fingerprint of the key the device paired with after the device moves to a next key."
+          },
+          "next_key": {
+            "type": "boolean",
+            "description": "The host took the request's `next_key`: the device signs with that key from now on.\nAlways sent; a host before 0.49 sends none."
           },
           "token": {
             "type": "string",
@@ -21659,7 +22453,18 @@
         "properties": {
           "device_key": {
             "type": "string",
-            "description": "Base64 SPKI of the device's P-256 public key — the same bytes it paired with, whose\nSHA-256 the host stored."
+            "description": "Base64 SPKI of the device's public key: P-256, P-384 or ML-DSA-87. The key it paired\nwith, or the one it moved to with `next_key`."
+          },
+          "next_key": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NextKey",
+                "description": "A P-384 or ML-DSA-87 key to move this device to. Its first exchange makes it the\ndevice's key, and the key it replaces proves nothing from then on."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "nonce": {
             "type": "string",
@@ -21667,7 +22472,7 @@
           },
           "signature": {
             "type": "string",
-            "description": "Base64 ECDSA-P256-SHA256 signature, ASN.1 DER, over the same message the control stream\nuses: context, the host's identity fingerprint, then the nonce."
+            "description": "Base64 signature over the same message the control stream uses: context, the host's\nidentity fingerprint, then the nonce. ECDSA is ASN.1 DER, P-256 with SHA-256 and P-384\nwith SHA-384. ML-DSA-87 has an empty context."
           }
         }
       },
@@ -22017,15 +22822,15 @@
           },
           "install_kind": {
             "type": "string",
-            "description": "`windows-installer` | `mac-app` | `sysext` | `rpm-ostree` | `apt` | `dnf` | `pacman` |\n`steamos-source` | `nix` | `source`."
+            "description": "`windows-installer` | `mac-app` | `sysext` | `rpm-ostree` | `apt` | `dnf` | `zypper` |\n`pacman` | `steamos-source` | `nix` | `source`."
           },
           "job": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/UpdateJobInfo"
               },
               {
-                "$ref": "#/components/schemas/UpdateJobInfo"
+                "type": "null"
               }
             ]
           },
@@ -22048,20 +22853,20 @@
           "last_result": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/UpdateResultInfo"
               },
               {
-                "$ref": "#/components/schemas/UpdateResultInfo"
+                "type": "null"
               }
             ]
           },
           "manifest": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/UpdateManifestInfo"
               },
               {
-                "$ref": "#/components/schemas/UpdateManifestInfo"
+                "type": "null"
               }
             ]
           },
@@ -22092,16 +22897,24 @@
             "type": "boolean",
             "description": "`allowPooling: true` is a `TypeError` when combined with `serverCertificateHashes`, so a\nclient must pass this. Stated here because a browser that ignores it fails at Web PKI\nvalidation with no useful error."
           },
+          "browser_cert_der": {
+            "type": "string",
+            "description": "The browser key's certificate — the key that verifies `browser_sig`."
+          },
+          "browser_sig": {
+            "type": "string",
+            "description": "The ECDSA-P384-SHA384 signature (ASN.1 DER) by the host's browser key. This field and the\nfour after it are always sent; a host before 0.49 sends none of them."
+          },
           "cert_hash_sha256": {
             "type": "string",
-            "description": "Lowercase hex SHA-256 of the leaf certificate DER — the bytes that go in\n`serverCertificateHashes[0].value`."
+            "description": "Lowercase hex SHA-256 of the leaf certificate DER — the bytes that go in\n`serverCertificateHashes[0].value`. The certificate is ECDSA P-384."
           },
           "cert_hash_sig": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Hex ECDSA-P256-SHA256 signature (ASN.1 DER) by the host's long-lived native identity over\n`\"punktfunk-wt-cert-v1:\" + cert_hash_sha256`. Absent when that identity is not a P-256\nkey. A browser that has paired MUST check this; one that has not cannot, and does not."
+            "description": "The ECDSA-P256-SHA256 signature (ASN.1 DER) by the host's P-256 identity. A browser that\npins that identity MUST check this; one that has not paired cannot, and does not."
           },
           "expires_at": {
             "type": "integer",
@@ -22114,13 +22927,25 @@
               "string",
               "null"
             ],
-            "description": "Base64 DER of the native identity's leaf certificate — the key that verifies\n`cert_hash_sig`. A browser hashes it and compares with the fingerprint it stored at\npairing; trusting it without that check would defeat the whole exercise."
+            "description": "The P-256 identity's certificate — the key that verifies `cert_hash_sig`."
+          },
+          "mldsa_cert_der": {
+            "type": "string",
+            "description": "The ML-DSA-87 identity's certificate — the key that verifies `mldsa_sig`."
+          },
+          "mldsa_sig": {
+            "type": "string",
+            "description": "The ML-DSA-87 signature by the host's ML-DSA-87 identity."
           },
           "port": {
             "type": "integer",
             "format": "int32",
             "description": "UDP port the plane listens on. Not the management port, and not the native plane's.",
             "minimum": 0
+          },
+          "rollover_sig": {
+            "type": "string",
+            "description": "The P-256 identity's ECDSA-P256-SHA256 signature (ASN.1 DER) over\n`\"punktfunk-wt-pin-v1:\"` + the lowercase hex SHA-256 of `browser_cert_der` + that of\n`mldsa_cert_der`. A browser that pins the P-256 identity moves its pin to those two keys\non it."
           }
         }
       },

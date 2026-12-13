@@ -203,8 +203,8 @@ jobs:
           path: |
             /usr/local/cargo/registry
             /usr/local/cargo/git
-          # `-ci-`, never the release builds' `cargo-home-` pool: extracted crate sources compile
-          # without a re-checksum, so an entry here must never reach a signed build.
+          # deb.yml's `cargo-home-` prefix restores this key into a release build too, so only a
+          # push saves it. Cargo never re-checksums extracted crate sources.
           key: cargo-home-ci-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-home-ci-
       - name: Restore target
@@ -300,6 +300,15 @@ jobs:
 
       - name: Test (unit + loopback + proptest + C ABI harness)
         run: cargo test --workspace --locked
+
+      # The seat lifecycle tests marked #[ignore] check which programs a seat's start, stop and
+      # delete run. They need root and the supervisor binary that Build leaves in target/debug,
+      # so this step runs after it. The three that log in through PAM stay out: `chpasswd`
+      # can't set a password in this job's container.
+      - name: Seat lifecycle tests that need root
+        run: >
+          cargo test --locked -p pf-seats --lib -- --ignored
+          --skip the_login_stack --skip the_helper_opens_one_session
 
       # The message files in l10n/: one line per problem (a key in two parts, a lost
       # placeholder, a missing plural category, over budget, a retired term).
@@ -486,8 +495,8 @@ jobs:
           path: |
             /usr/local/cargo/registry
             /usr/local/cargo/git
-          # `-ci-`, never the release builds' `cargo-home-` pool: extracted crate sources compile
-          # without a re-checksum, so an entry here must never reach a signed build.
+          # deb.yml's `cargo-home-` prefix restores this key into a release build too, so only a
+          # push saves it. Cargo never re-checksums extracted crate sources.
           key: cargo-home-ci-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-home-ci-
       - name: Restore target
@@ -734,13 +743,13 @@ jobs:
       # oven/bun ships neither git nor a real node, and the slim base has no CA bundle —
       # actions/checkout needs all three (see the web job).
       - name: Install git + node + CA certs
-        run: sed -i 's|http://deb.debian.org/|http://192.168.1.58:8090/deb.debian.org/|' /etc/apt/sources.list.d/debian.sources && apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git nodejs python3
+        run: sed -i 's|http://deb.debian.org/|http://192.168.1.58:8090/deb.debian.org/|' /etc/apt/sources.list.d/debian.sources && apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git libnss3-tools nodejs openssl python3
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       # OpenAPI snapshot in sync, PUNKTFUNK_* vars in docs still exist, undocumented-var
       # ratchet (baseline: scripts/ci/docs-undocumented-env-baseline.txt), host-cli.md commands
-      # still exist, data/platforms.json parses; the script header lists the rest.
+      # still exist, packaging/platforms.json parses; the script header lists the rest.
       - name: Docs drift gates
         run: sh scripts/ci/check-docs-drift.sh
       # Internal links only: /docs/* page links and their #anchors, relative file links in

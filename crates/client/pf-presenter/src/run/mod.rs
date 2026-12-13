@@ -283,8 +283,8 @@ enum ModeCtl<'a> {
     Browse(OnAction<'a>),
 }
 
-/// Custom SDL event pushed when a decoded frame lands (see [`StreamState::new`]) and when a
-/// present completes. Pure wake-up: the loop drains the frame channel regardless of why it
+/// Custom SDL event pushed when a decoded frame lands ([`stream::FrameQueue`]) and when a
+/// present completes. Pure wake-up: the loop drains the frame channels regardless of why it
 /// woke.
 struct FrameWake;
 
@@ -331,14 +331,21 @@ struct Shell {
     /// This launch's shortcuts, for the hints; the keyboard's engine over them.
     shortcuts: std::rc::Rc<pf_client_core::shortcuts::Shortcuts>,
     keys: shortcuts::Keys,
+    /// The capture hint as last built: for a pad or not, over which shortcuts.
+    capture_hint: Option<(
+        bool,
+        std::rc::Rc<pf_client_core::shortcuts::Shortcuts>,
+        std::rc::Rc<str>,
+    )>,
     /// End game or a dangerous host action fired once, and when: a second fire within
     /// `shortcuts::ARM` runs it.
     armed: Option<(pf_client_core::overlay_actions::SlotId, Instant)>,
     /// Last audio-mute mask drawn and when it changed: a local mute's badge is timed off it.
     audio_mute_at: Instant,
     audio_mute_seen: u8,
-    /// The microphone's mute as last drawn, and when the player switched it in this stream.
-    /// `None` until they do: a stream starts unmuted and says nothing.
+    /// The microphone's mute as last drawn, and when it last changed in this stream. `None`
+    /// until it does: a stream that starts live says nothing, and one that starts muted (the
+    /// player's saved mute) says so once its uplink runs.
     mic_muted_seen: bool,
     mic_muted_at: Option<Instant>,
     /// The pad whose shortcut opened the ring; `None` for a keyboard, touch or closed ring.
@@ -388,10 +395,9 @@ struct Paced {
 /// several per process.
 struct StreamState {
     handle: SessionHandle,
-    /// Decoded frames, re-queued by the wake forwarder (newest-wins, like the pump).
-    /// The loop drains this, never `handle.frames` — the forwarder is that channel's
-    /// one consumer.
-    frames: async_channel::Receiver<DecodedFrame>,
+    /// Decoded frames from `handle.frames`. A send into the empty queue wakes the loop
+    /// ([`stream::FrameQueue`]).
+    frames: stream::FrameQueue,
     connector: Option<Arc<NativeClient>>,
     capture: Option<Capture>,
     force_software: Arc<AtomicBool>,
@@ -424,12 +430,9 @@ struct StreamState {
     /// Glass-gate force-opens in the last window. The VRR probe trusts only healthy windows.
     last_forced: u32,
     /// Newest-wins under latency, smoothing FIFO under smoothness. A smoothing store
-    /// holds decoder-pool frames up to `buffer` deep on top of the depth-2 wake
-    /// channels — headroom for 1..=3; deeper must revisit pool sizing.
+    /// holds decoder-pool frames up to `buffer` deep on top of the depth-2 frame
+    /// channel — headroom for 1..=3; deeper must revisit pool sizing.
     store: FrameStore<Paced>,
-    /// Frames the wake forwarder displaced (three arrivals between two intakes: the loop
-    /// stalled two frame intervals). Drained into `skipped` once a second.
-    forwarder_drops: Arc<std::sync::atomic::AtomicU32>,
     /// Panel latch grid (present-wait glass stamps; submit-anchored fallback). Smoothness
     /// slot clock.
     clock: LatchClock,
@@ -449,8 +452,9 @@ struct StreamState {
     mode_period_ns: u64,
     /// Smoothing: one present per latch slot, aimed a measured margin ahead.
     slots: crate::slot_pick::SlotPick,
-    /// `(pts, aimed latch)` of presents awaiting their glass stamp; 0 = not slot-aimed.
-    aimed: std::collections::VecDeque<(u64, u64)>,
+    /// `(pts, aimed latch, sent)` of presents awaiting their glass stamp; an aimed latch of
+    /// 0 = not slot-aimed.
+    aimed: std::collections::VecDeque<(u64, u64, u64)>,
     /// The pace step's memory: the slot mark and what holds the front frame.
     pace: pace_step::PaceState,
     last_displayed_ns: u64,
@@ -497,6 +501,8 @@ struct StreamState {
     /// it went up — cleared after [`ACCESS_NOTICE_S`](shell::ACCESS_NOTICE_S). An access
     /// change outranks "click to capture" for a few seconds.
     session_notice: Option<(String, Instant)>,
+    /// The last launch verdict handed to the overlay: each one is told once.
+    launch_told: Option<punktfunk_core::quic::LaunchOutcome>,
     /// The ring's End game in flight: the title, and the host's answer once it lands.
     ending_game: Option<(
         String,
@@ -556,12 +562,12 @@ fn run_inner(opts: SessionOpts, mut mode: ModeCtl) -> Result<Outcome> {
                 force_software.clone(),
                 sh.presenter.vulkan_decode(),
             );
-            sh.size_to_stream(
+            let asked = sh.size_to_stream(
                 params
                     .view
                     .unwrap_or((params.mode.width, params.mode.height)),
             );
-            Some(sh.start_stream(params, force_software))
+            Some(sh.start_stream(params, force_software, asked))
         }
         ModeCtl::Browse(_) => None,
     };
@@ -570,6 +576,8 @@ fn run_inner(opts: SessionOpts, mut mode: ModeCtl) -> Result<Outcome> {
     // reaches the teardown, which stops a dial already running.
     let outcome = (|| -> Result<Outcome> {
         sh.finish_open()?;
+        // One pass's SDL events, the buffer kept across passes.
+        let mut queued: Vec<Event> = Vec::new();
         Ok('main: loop {
             // Block in SDL's wait: input/window events and decoded frames (FrameWake) all
             // land in this queue. The timeout only bounds stop-flag/pump-tick latency.
@@ -578,10 +586,7 @@ fn run_inner(opts: SessionOpts, mut mode: ModeCtl) -> Result<Outcome> {
                 .as_ref()
                 .map_or(Duration::from_millis(15), |st| st.wake_timeout());
             let first = wait_event(&mut sh.event_pump, timeout);
-            let mut queued: Vec<Event> = Vec::new();
-            if let Some(e) = first {
-                queued.push(e);
-            }
+            queued.extend(first);
             while let Some(e) = sh.event_pump.poll_event() {
                 queued.push(e);
             }
@@ -589,7 +594,7 @@ fn run_inner(opts: SessionOpts, mut mode: ModeCtl) -> Result<Outcome> {
                 stream.as_ref().and_then(|s| s.capture.as_ref()),
                 sh.overlay.as_deref(),
             );
-            for event in queued {
+            for event in queued.drain(..) {
                 if let ControlFlow::Break(outcome) = sh.on_event(&mut stream, event)? {
                     break 'main outcome;
                 }
@@ -686,6 +691,30 @@ fn window_display_hdr(window: &sdl3::video::Window) -> Option<HdrMeta> {
     {
         let _ = window;
         None
+    }
+}
+
+/// The size in millimetres of the panel the window is on, from its EDID. `None` when the panel
+/// states none, or no single connector is the window's.
+fn window_panel_mm(window: &sdl3::video::Window) -> Option<(u32, u32)> {
+    #[cfg(windows)]
+    return crate::display_size::edid_size_mm(&crate::win32::window_edid(window)?);
+    #[cfg(target_os = "linux")]
+    {
+        let display = window.get_display().and_then(|d| d.get_name()).ok()?;
+        crate::display_size::panel_mm(&display, &crate::display_size::connected_edids())
+    }
+}
+
+/// The size in millimetres of display `display`'s panel, from its EDID. `None` when the panel
+/// states none, or no single connector is the display's.
+fn display_panel_mm(display: &sdl3::video::Display) -> Option<(u32, u32)> {
+    #[cfg(windows)]
+    return crate::display_size::edid_size_mm(&crate::win32::display_edid(display)?);
+    #[cfg(target_os = "linux")]
+    {
+        let name = display.get_name().ok()?;
+        crate::display_size::panel_mm(&name, &crate::display_size::connected_edids())
     }
 }
 

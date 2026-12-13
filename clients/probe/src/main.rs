@@ -59,9 +59,12 @@ struct Args {
     /// `--pads N` — how many pads `--pad-audio-test` declares, 1 to 4.
     pads: u8,
     /// `--pad-soak SECS` — drive pad 0 with moving snapshots for SECS; RT carries a frame counter.
+    /// A and B are pressed in turn, one press a second.
     pad_soak: Option<u64>,
     /// `--pad-hz N` — `--pad-soak` send rate, default 125.
     pad_hz: u32,
+    /// `--pad-kind NAME` — `--pad-soak` declares pad 0 this kind first, as a client's arrival does.
+    pad_kind: Option<GamepadPref>,
     /// `--quit` — close the connection with the deliberate-quit code (`QUIT_CLOSE_CODE`) at end of
     /// stream, so the host tears its virtual display down immediately (skips keep-alive linger). A
     /// bare exit closes with code 0 → the host lingers for a reconnect.
@@ -177,6 +180,10 @@ struct Args {
     /// reads it scales the picture down before encoding. A `--remode` step carries it too,
     /// unless it says `noview`.
     view: Option<(u32, u32)>,
+    /// `--display-mm WxH` — the size the picture has on the client's glass, in millimetres.
+    /// The host declares it as the virtual display's panel; without it the host sizes the
+    /// panel at 96 DPI.
+    display_mm: Option<(u16, u16)>,
     /// `--configs` — say this client takes a `StreamConfig` per epoch, as the shipped clients
     /// do. Without it the host answers as to an older client: one config at connect, then a
     /// second `Reconfigured` where it corrects a mode.
@@ -184,18 +191,31 @@ struct Args {
 }
 
 /// The screens `--screens` asks for: `--mode` each at `--view`, left to right; empty for one.
+/// Each further screen names its area and, with `--display-mm`, its panel, as a client does.
 fn screens_ask(args: &Args) -> Vec<punktfunk_core::quic::v2::msg::Screen> {
     if args.screens < 2 {
         return Vec::new();
     }
+    let (w, h) = (args.mode.width, args.mode.height);
     (0..args.screens)
-        .map(|i| punktfunk_core::quic::v2::msg::Screen {
-            index: i,
-            mode: args.mode,
-            x: i32::from(i) * args.mode.width as i32,
-            primary: i == 0,
-            view: args.view,
-            ..Default::default()
+        .map(|i| {
+            let x = i32::from(i) * w as i32;
+            let further = i > 0;
+            punktfunk_core::quic::v2::msg::Screen {
+                index: i,
+                mode: args.mode,
+                x,
+                primary: i == 0,
+                view: args.view,
+                area: further.then_some(punktfunk_core::quic::v2::msg::ScreenArea {
+                    x,
+                    y: 0,
+                    width: w,
+                    height: h,
+                }),
+                panel_mm: args.display_mm.filter(|_| further),
+                ..Default::default()
+            }
         })
         .collect()
 }
@@ -339,6 +359,12 @@ fn parse_argv(argv: Vec<String>) -> Args {
             .and_then(|s| s.parse().ok())
             .unwrap_or(125)
             .clamp(1, 1000),
+        pad_kind: get("--pad-kind").map(|s| {
+            GamepadPref::from_name(s).unwrap_or_else(|| {
+                eprintln!("--pad-kind takes a --gamepad name");
+                std::process::exit(2);
+            })
+        }),
         quit: argv.iter().any(|a| a == "--quit"),
         seconds: get("--seconds").and_then(|s| s.parse().ok()),
         pin,
@@ -435,6 +461,15 @@ fn parse_argv(argv: Vec<String>) -> Args {
             let (w, h) = v.split_once('x')?;
             Some((w.parse().ok()?, h.parse().ok()?))
         }),
+        display_mm: get("--display-mm").map(|v| {
+            v.split_once('x')
+                .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+                .filter(|&(w, h): &(u16, u16)| w > 0 && h > 0)
+                .unwrap_or_else(|| {
+                    eprintln!("--display-mm takes WxH in millimetres, both above 0");
+                    std::process::exit(2);
+                })
+        }),
         configs: argv.iter().any(|a| a == "--configs"),
     }
 }
@@ -483,11 +518,13 @@ fn run(args: Args) -> Result<()> {
             host,
             port.parse().context("port")?,
             (&identity.0, &identity.1),
+            None,
             pin,
             &args.name,
             std::time::Duration::from_secs(90),
         )
-        .map_err(|e| anyhow!("pairing failed: {e:?} (wrong PIN?)"))?;
+        .map_err(|e| anyhow!("pairing failed: {e:?} (wrong PIN?)"))?
+        .host;
         tracing::info!(
             fingerprint = %hex(&fp),
             "PAIRED — connect with --pin {} from now on",
@@ -738,7 +775,7 @@ async fn session(mut args: Args) -> Result<()> {
         spawn_pad_audio_test(&conn, args.pads);
     }
     if let Some(secs) = args.pad_soak {
-        spawn_pad_soak(&conn, secs, args.pad_hz);
+        spawn_pad_soak(&conn, secs, args.pad_hz, args.pad_kind);
     }
     // Closed-flag for the blocking receive loop.
     {
@@ -970,6 +1007,7 @@ async fn handshake(
             audio_bits: args.audio_format.map(|(_, b)| b).unwrap_or(0),
         },
         client_label: None,
+        platform: Some(punktfunk_core::quic::PLATFORM.into()),
         abr_features: 0,
         preset: args.preset.clone(),
         link: Default::default(),
@@ -1000,6 +1038,9 @@ async fn handshake(
         screens: screens_ask(args),
         view: args.view,
         screen_wish: None,
+        display_mm: args.display_mm,
+        // A measurement tool keeps its pin; it offers no ML-DSA-87 one.
+        rollover: None,
     };
     v2io::send(send, &hello).await?;
     // `Pending` repeats while the host asks its console about this probe.
@@ -1739,11 +1780,27 @@ fn spawn_touch_test(conn: &Wire, mode: Mode) {
 
 /// Pad 0 as a player holds it: every stick and trigger moves each frame and A taps once a
 /// second, as `GamepadState` snapshots. RT counts frames, so a reader can tell lost from late.
-fn spawn_pad_soak(conn: &Wire, secs: u64, hz: u32) {
+fn spawn_pad_soak(conn: &Wire, secs: u64, hz: u32, kind: Option<GamepadPref>) {
     let conn2 = conn.clone();
     tokio::spawn(async move {
-        use punktfunk_core::input::{gamepad::BTN_A, GamepadSnapshot};
+        use punktfunk_core::input::gamepad::{BTN_A, BTN_B};
+        use punktfunk_core::input::{encode_gamepad_arrival, GamepadSnapshot};
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        // A client's arrival leads its first frame, and repeats.
+        for _ in 0..3 {
+            if let Some(kind) = kind {
+                let arrival = InputEvent {
+                    kind: InputKind::GamepadArrival,
+                    _pad: [0; 3],
+                    code: u32::from(kind.to_u8()),
+                    x: 0,
+                    y: 0,
+                    flags: encode_gamepad_arrival(0, 0),
+                };
+                let _ = conn2.send_datagram(arrival.encode().to_vec());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
         tracing::info!(secs, hz, "pad-soak: driving pad 0");
         let mut tick =
             tokio::time::interval(std::time::Duration::from_micros(1_000_000 / u64::from(hz)));
@@ -1758,7 +1815,12 @@ fn spawn_pad_soak(conn: &Wire, secs: u64, hz: u32) {
             let snap = GamepadSnapshot {
                 pad: 0,
                 seq,
-                buttons: if t % 1.0 < 0.1 { BTN_A } else { 0 },
+                // A Nintendo binding by position puts its A on B, so both get pressed.
+                buttons: match (t % 1.0 < 0.1, t % 2.0 < 1.0) {
+                    (false, _) => 0,
+                    (true, true) => BTN_A,
+                    (true, false) => BTN_B,
+                },
                 left_trigger: (127.0 + 127.0 * (w / 0.7).sin()) as u8,
                 right_trigger: sent as u8,
                 ls_x: stick((w / 2.0).sin()),
@@ -2501,8 +2563,12 @@ fn data_plane(
         }
         let frame = match session.poll_frame() {
             Ok(frame) => frame,
+            // Blocks for up to 1 ms and wakes when a datagram lands, so the receive instant below
+            // is not a poll late.
             Err(PunktfunkError::NoFrame) => {
-                std::thread::sleep(std::time::Duration::from_micros(300));
+                session
+                    .wait_packets(std::time::Duration::from_millis(1))
+                    .map_err(|e| anyhow!("wait for packets: {e:?}"))?;
                 continue;
             }
             Err(e) => return Err(anyhow!("poll_frame: {e:?}")),
@@ -2636,6 +2702,15 @@ mod tests {
     }
 
     #[test]
+    fn display_mm_is_width_then_height() {
+        assert_eq!(
+            args(&["--display-mm", "598x336"]).display_mm,
+            Some((598, 336))
+        );
+        assert_eq!(args(&[]).display_mm, None);
+    }
+
+    #[test]
     fn a_redirect_is_followed_once_pinned_to_the_seat() {
         let mut a = args(&["--connect", "192.168.1.213:9777", "--as", "ada"]);
         let to = punktfunk_core::quic::v2::msg::Redirect {
@@ -2694,6 +2769,7 @@ mod tests {
             pts_ns: 7,
             host_us: 300,
             stages: None,
+            ready_us: None,
         };
         assert!(matches!(
             classify_side_datagram(&q::encode_host_timing_datagram(&t), false),
@@ -2749,11 +2825,13 @@ mod tests {
             pts_ns: 20,
             host_us: 2_000,
             stages: None,
+            ready_us: None,
         });
         split.host_timing(HostTiming {
             pts_ns: 99,
             host_us: 1,
             stages: None,
+            ready_us: None,
         });
         split.host_timing(HostTiming {
             pts_ns: 10,
@@ -2763,6 +2841,7 @@ mod tests {
                 encode_us: 2_000,
                 pace_us: 500,
             }),
+            ready_us: None,
         });
         assert_eq!(split.host_us, [2_000, 9_000]);
         assert_eq!(split.net_us, [4_000, 0], "the network never goes negative");

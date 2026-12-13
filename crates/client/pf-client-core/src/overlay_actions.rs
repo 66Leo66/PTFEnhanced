@@ -1,11 +1,13 @@
 //! In-stream quick-action ring: the `overlay_actions` JSON blob (schema `v: 2`).
-//! Six slots clockwise from 12 o'clock, key combinations (`shortcut:`), and the
-//! virtual pad preset. Design: `design/touch-client-overlay.md`.
+//! Six slots clockwise from 12 o'clock, key combinations (`shortcut:`), the
+//! virtual pad preset, and the keyboard row ([`RowSlot`]). Design:
+//! `design/touch-client-overlay.md`.
 //!
 //! [`OverlayConfig::parse`] never fails. Short rings pad empty, long ones
-//! truncate; unknown ids and dangling `shortcut:` refs become empty slots;
-//! absent fields take defaults; unparseable blobs take the platform default.
-//! Presets sync across client versions, so a newer ring must degrade quietly.
+//! truncate; unknown ids and dangling `shortcut:` refs become empty slots, and
+//! leave the row; absent fields take defaults; unparseable blobs take the
+//! platform default. Presets sync across client versions, so a newer ring must
+//! degrade quietly.
 //!
 //! Swift (`OverlayActions.swift`) and Kotlin (`OverlayActions.kt`) mirror this
 //! file. All three replay `clients/shared/overlay-actions-vectors.json`; a new
@@ -120,6 +122,34 @@ impl SlotId {
                 }
             }
         })
+    }
+}
+
+/// One button of the keyboard row, the strip a touch client shows above its
+/// on-screen keyboard. `Key` is one key by a [`key_vk`] name, kept as written;
+/// its id is `key:<name>`, which only the row reads. No Rust shell draws a row:
+/// this is the reference parser for the Kotlin and Swift ones.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowSlot {
+    Key(String),
+    Action(SlotId),
+}
+
+impl RowSlot {
+    /// Inverse of [`RowSlot::parse`].
+    pub fn id(&self) -> String {
+        match self {
+            RowSlot::Key(name) => format!("key:{name}"),
+            RowSlot::Action(slot) => slot.id(),
+        }
+    }
+
+    /// `None` leaves the row: an id or a key name unknown to this build.
+    pub fn parse(s: &str) -> Option<RowSlot> {
+        match s.strip_prefix("key:") {
+            Some(name) => key_vk(name).map(|_| RowSlot::Key(name.into())),
+            None => SlotId::parse(s).map(RowSlot::Action),
+        }
     }
 }
 
@@ -258,6 +288,26 @@ impl Chord {
     }
 }
 
+/// A key combination as the desktop editors hold it while it is edited. `id` is `None` for a
+/// new one; [`OverlayConfig::upsert_shortcut`] saves it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShortcutDraft {
+    pub id: Option<String>,
+    pub label: String,
+    pub chord: Chord,
+}
+
+impl ShortcutDraft {
+    /// `sc` read back the way the editor wrote it.
+    pub fn of(sc: &Shortcut) -> ShortcutDraft {
+        ShortcutDraft {
+            id: Some(sc.id.clone()),
+            label: sc.label.clone(),
+            chord: Chord::parse(&sc.keys),
+        }
+    }
+}
+
 /// Scale a blob may claim for one pad control; ports clamp to this range.
 pub const PAD_TWEAK_SCALE_MIN: f32 = 0.5;
 pub const PAD_TWEAK_SCALE_MAX: f32 = 2.0;
@@ -319,6 +369,9 @@ pub struct OverlayConfig {
     pub ring: [Option<SlotId>; RING_SLOTS],
     pub shortcuts: Vec<Shortcut>,
     pub pad: PadConfig,
+    /// The keyboard row in order. `None` is a row the player never edited, which
+    /// follows the client's default set; an empty list is no row.
+    pub row: Option<Vec<RowSlot>>,
 }
 
 /// On-disk blob. Every field defaults so parse stays lenient.
@@ -329,6 +382,8 @@ struct Raw {
     ring: Vec<Option<String>>,
     shortcuts: Vec<Shortcut>,
     pad: PadConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row: Option<Vec<Option<String>>>,
 }
 
 impl OverlayConfig {
@@ -357,6 +412,7 @@ impl OverlayConfig {
             ring,
             shortcuts: Vec::new(),
             pad: PadConfig::default(),
+            row: None,
         }
     }
 
@@ -374,17 +430,26 @@ impl OverlayConfig {
             .into_iter()
             .filter(|s| !s.id.is_empty())
             .collect();
+        let known = |s: &SlotId| match s {
+            SlotId::Shortcut(id) => shortcuts.iter().any(|sc| &sc.id == id),
+            _ => true,
+        };
         let mut ring: [Option<SlotId>; RING_SLOTS] = Default::default();
         for (slot, id) in ring.iter_mut().zip(raw.ring) {
-            *slot = id.as_deref().and_then(SlotId::parse).filter(|s| match s {
-                SlotId::Shortcut(id) => shortcuts.iter().any(|sc| &sc.id == id),
-                _ => true,
-            });
+            *slot = id.as_deref().and_then(SlotId::parse).filter(known);
         }
+        let row = raw.row.map(|ids| {
+            ids.iter()
+                .flatten()
+                .filter_map(|id| RowSlot::parse(id))
+                .filter(|b| !matches!(b, RowSlot::Action(s) if !known(s)))
+                .collect()
+        });
         OverlayConfig {
             ring,
             shortcuts,
             pad: raw.pad,
+            row,
         }
     }
 
@@ -398,6 +463,10 @@ impl OverlayConfig {
                 .collect(),
             shortcuts: self.shortcuts.clone(),
             pad: self.pad.clone(),
+            row: self
+                .row
+                .as_ref()
+                .map(|row| row.iter().map(|b| Some(b.id())).collect()),
         };
         serde_json::to_string(&raw).expect("plain data serializes")
     }
@@ -434,14 +503,17 @@ impl OverlayConfig {
         id
     }
 
-    /// Drop the shortcut and empty the ring slot that pointed at it (`parse`
-    /// would on the next read; doing it here shows it at once).
+    /// Drop the shortcut, empty the ring slot that pointed at it and take it out
+    /// of the row (`parse` would on the next read; doing it here shows it at once).
     pub fn remove_shortcut(&mut self, id: &str) {
         self.shortcuts.retain(|s| s.id != id);
         for slot in self.ring.iter_mut() {
             if matches!(slot, Some(SlotId::Shortcut(s)) if s == id) {
                 *slot = None;
             }
+        }
+        if let Some(row) = &mut self.row {
+            row.retain(|b| !matches!(b, RowSlot::Action(SlotId::Shortcut(s)) if s == id));
         }
     }
 }
@@ -610,6 +682,51 @@ pub fn catalogue(cfg: &OverlayConfig, platform: RingPlatform) -> Vec<CatalogueGr
     g
 }
 
+/// A slot's full name and its [`catalogue`] note on `platform`. A slot the catalogue does not
+/// list reads as its id, with no note.
+pub fn describe(cfg: &OverlayConfig, platform: RingPlatform, slot: &SlotId) -> (String, String) {
+    let id = slot.id();
+    catalogue(cfg, platform)
+        .into_iter()
+        .flat_map(|g| g.entries)
+        .find(|e| e.id == id)
+        .map(|e| (e.label, e.note))
+        .unwrap_or((id, String::new()))
+}
+
+/// The word a disc carries in the desktop editors: the slot's short label, which the console's
+/// ring draws too, or a shortcut's chord. A shortcut the blob does not hold reads empty.
+pub fn short_label(cfg: &OverlayConfig, slot: &SlotId) -> String {
+    use pf_l10n::client as c;
+    match slot {
+        SlotId::EndStream => c::ring_end_stream_short().into(),
+        SlotId::EndGame => c::ring_end_game_short().into(),
+        SlotId::DisconnectLinger => c::ring_disconnect_linger_short().into(),
+        SlotId::TouchMode => c::ring_touch_mode_short().into(),
+        SlotId::Keyboard => c::ring_keyboard_short().into(),
+        SlotId::Stats => c::ring_stats_short().into(),
+        SlotId::Mic => c::ring_mic_short().into(),
+        SlotId::Pad => c::ring_pad_short().into(),
+        SlotId::SendText => c::ring_send_text_short().into(),
+        SlotId::Guide => c::ring_guide_short().into(),
+        SlotId::Qam => c::ring_qam_short().into(),
+        SlotId::PadMouse => c::ring_pad_mouse_short().into(),
+        SlotId::PadType => c::ring_pad_type_short().into(),
+        SlotId::StreamMute => c::ring_stream_mute_short().into(),
+        SlotId::SwapScreens => c::ring_swap_screens_short().into(),
+        SlotId::ReleaseInput => c::ring_release_input_short().into(),
+        SlotId::MouseMode => c::ring_mouse_mode_short().into(),
+        SlotId::Fullscreen => c::ring_fullscreen_short().into(),
+        SlotId::Minimize => c::ring_minimize_short().into(),
+        SlotId::Clipboard => c::ring_clipboard_short().into(),
+        SlotId::Host(_) => c::ring_host_short().into(),
+        SlotId::Shortcut(id) => cfg
+            .shortcut(id)
+            .map(|s| chord_chip(&s.keys))
+            .unwrap_or_default(),
+    }
+}
+
 /// Lucide name for a wire id. `mic` swaps to `mic-off` while `muted`; `more` is
 /// the ring centre. `None` for a shortcut (the chord is the face) and any host
 /// action beyond the three powers. One table so stream and editor cannot
@@ -701,7 +818,7 @@ mod tests {
                 GroupId::Empty
             ]
         );
-        assert_eq!((groups[0].title, groups[6].title), ("Session", "Empty"));
+        assert_eq!((groups[0].title, groups[6].title), ("Stream", "Empty"));
         let pad = &groups[1].entries[2];
         assert_eq!(
             (pad.id.as_str(), pad.note.as_str()),
@@ -726,6 +843,53 @@ mod tests {
         assert!(none.iter().all(|g| g.id != GroupId::Shortcuts));
     }
 
+    /// A slot reads as its catalogue name and its platform's note; a host action the
+    /// catalogue does not list reads as its id.
+    #[test]
+    fn a_slot_is_described_by_the_catalogue() {
+        let cfg = OverlayConfig::platform_default(RingPlatform::Desktop);
+        let (label, note) = describe(&cfg, RingPlatform::Desktop, &SlotId::Pad);
+        assert_eq!(
+            (label.as_str(), note.as_str()),
+            ("Virtual controller", "Phones and tablets only")
+        );
+        assert_eq!(describe(&cfg, RingPlatform::Touch, &SlotId::Pad).1, "");
+        let odd = SlotId::Host("lights.off".into());
+        let unlisted = describe(&cfg, RingPlatform::Desktop, &odd);
+        assert_eq!(unlisted, ("host:lights.off".to_string(), String::new()));
+    }
+
+    /// A draft reads a shortcut back the way the editor wrote it.
+    #[test]
+    fn a_draft_reads_a_shortcut_back() {
+        let sc = Shortcut {
+            id: "s1".into(),
+            label: "Tasks".into(),
+            keys: vec!["ctrl".into(), "shift".into(), "escape".into()],
+        };
+        let d = ShortcutDraft::of(&sc);
+        assert_eq!((d.id.as_deref(), d.label.as_str()), (Some("s1"), "Tasks"));
+        assert_eq!(d.chord.mods, [true, false, true, false]);
+        assert_eq!(d.chord.key.as_deref(), Some("escape"));
+        assert_eq!(d.chord.keys(), sc.keys);
+    }
+
+    /// A disc carries the slot's short word, a shortcut its chord, and a shortcut the blob
+    /// lost nothing.
+    #[test]
+    fn a_disc_carries_its_short_word_or_its_chord() {
+        let blob = r#"{"v":2,"ring":[],"shortcuts":[{"id":"s1","label":"Tasks","keys":["ctrl","shift","escape"]}]}"#;
+        let cfg = OverlayConfig::parse(blob, RingPlatform::Desktop);
+        assert_eq!(short_label(&cfg, &SlotId::EndStream), "End");
+        assert_eq!(
+            short_label(&cfg, &SlotId::Host("power.sleep".into())),
+            "Power"
+        );
+        let chord = short_label(&cfg, &SlotId::Shortcut("s1".into()));
+        assert_eq!(chord, "Ctrl+Shift+Esc");
+        assert_eq!(short_label(&cfg, &SlotId::Shortcut("gone".into())), "");
+    }
+
     #[test]
     fn a_shortcut_is_upserted_by_id_and_takes_the_first_empty_slot() {
         let mut cfg = OverlayConfig::parse(
@@ -747,10 +911,13 @@ mod tests {
         let second = cfg.upsert_shortcut(None, "", vec!["alt".into(), "f4".into()]);
         assert_eq!(second, "s2");
         assert_eq!(cfg.ring[2], Some(SlotId::Shortcut("s2".into())));
+        let combo = |id: &str| RowSlot::Action(SlotId::Shortcut(id.into()));
+        cfg.row = Some(vec![combo("s1"), RowSlot::Key("tab".into()), combo("s2")]);
         cfg.remove_shortcut("s1");
         assert_eq!(cfg.shortcuts.len(), 1);
         assert_eq!(cfg.ring[1], None);
         assert_eq!(cfg.ring[2], Some(SlotId::Shortcut("s2".into())));
+        assert_eq!(cfg.row, Some(vec![RowSlot::Key("tab".into()), combo("s2")]));
     }
 
     /// `clients/shared/overlay-actions-vectors.json`, which the Swift and Kotlin twins replay.
@@ -784,6 +951,12 @@ mod tests {
             let id = id.as_str().unwrap();
             assert_eq!(SlotId::parse(id).map(|s| s.id()).as_deref(), Some(id));
         }
+        let default_row = file["default_row"].as_array().expect("default_row");
+        assert_eq!(default_row.len(), 27);
+        for id in default_row {
+            let id = id.as_str().unwrap();
+            assert_eq!(RowSlot::parse(id).map(|b| b.id()).as_deref(), Some(id));
+        }
         let cases = file["cases"].as_array().expect("cases");
         assert!(cases.len() >= 10, "the vector file is the contract");
         for case in cases {
@@ -801,6 +974,14 @@ mod tests {
                 .collect();
             let want: Vec<Option<String>> = serde_json::from_value(case["ring"].clone()).unwrap();
             assert_eq!(ring, want, "{name}: ring");
+            // A case with no `row` expects a row the player never edited.
+            let row: Option<Vec<String>> = cfg
+                .row
+                .as_ref()
+                .map(|r| r.iter().map(RowSlot::id).collect());
+            let want_row: Option<Vec<String>> =
+                serde_json::from_value(case["row"].clone()).unwrap();
+            assert_eq!(row, want_row, "{name}: row");
             let stored: serde_json::Value = serde_json::from_str(&cfg.to_json()).unwrap();
             assert!(
                 same_json(&stored, &case["round_trip"]),

@@ -82,7 +82,7 @@ pub(crate) fn host_error(what: &str, e: &dyn std::fmt::Display) -> Response {
     api_error_coded(
         StatusCode::INTERNAL_SERVER_ERROR,
         "host_error",
-        "The host hit an error",
+        "Something went wrong on the host. The host log has the details.",
     )
 }
 
@@ -121,27 +121,36 @@ where
 
 /// The 500 for the management worker `worker` that never finished.
 pub(super) fn worker_stopped(worker: &str) -> Response {
-    let text = match worker {
-        "action_check" => "The action check stopped responding.",
-        "emulator_manager" => "The emulator manager stopped responding.",
-        "install" => "The install stopped responding.",
-        "monitor_list" => "The monitor list stopped responding.",
-        "monitor_switch" => "The monitor switch stopped responding.",
-        "plugin_access" => "The plugin access worker stopped responding.",
-        "plugin_store" => "The plugin store stopped responding.",
-        "power_check" => "The power check stopped responding.",
-        "profile_store" => "The profile store stopped responding.",
-        "seat" => "The seat stopped responding.",
-        "seat_check" => "The seat check stopped responding.",
-        "seat_ledger" => "The seat ledger stopped responding.",
-        "seat_supervisor" => "The seat supervisor stopped responding.",
-        "seats" => "The seats stopped responding.",
-        "switch" => "The switch stopped responding.",
-        "windows_accounts" => "The Windows accounts stopped responding.",
-        _ => return host_error("management worker has no sentence", &worker),
+    let Some(text) = worker_sentence(worker) else {
+        return host_error("management worker has no sentence", &worker);
     };
     let code = format!("worker_{worker}_stopped");
     api_error_coded(StatusCode::INTERNAL_SERVER_ERROR, &code, text)
+}
+
+/// The English of `apierr_worker_<worker>_stopped`, word for word as `en.json` has it.
+pub(crate) fn worker_sentence(worker: &str) -> Option<&'static str> {
+    Some(match worker {
+        "action_check" => "Couldn't check which actions this host can run",
+        "emulator_manager" => "Couldn't finish the emulator request",
+        "install" => "Couldn't finish that request for the game",
+        "library_list" => "Couldn't load the game library",
+        "monitor_list" => "Couldn't list the host's monitors",
+        "monitor_switch" => "Couldn't switch to the next monitor",
+        "plugin_access" => "Couldn't read or change a plugin's access",
+        "plugin_store" => "Couldn't finish the plugin request",
+        "power_check" => "Couldn't check whether the host can do that",
+        "profile_store" => "Couldn't save the profile change",
+        "recording_list" => "Couldn't load the saved recordings",
+        "seat" => "Couldn't reach this profile's seat",
+        "seat_check" => "Couldn't check the seats",
+        "seat_ledger" => "Couldn't read the list of seats",
+        "seat_supervisor" => "The seat service stopped responding.",
+        "seats" => "Couldn't look up this profile's seat",
+        "switch" => "Couldn't turn Reachable without logging in on or off",
+        "windows_accounts" => "Couldn't create the profile for that Windows account",
+        _ => return None,
+    })
 }
 
 /// `axum::Json` that rewraps rejections (400/422/415) in [`ApiError`].

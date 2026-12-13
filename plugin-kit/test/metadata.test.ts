@@ -160,6 +160,10 @@ describe("defineMetadataPlugin", () => {
 			request: async (method: string, p: string, body?: unknown) => {
 				calls.push({ method, path: p, body });
 				if (method === "GET" && p === "/library") return library;
+				if (method === "GET" && p.startsWith("/library/page?")) {
+					const id = new URLSearchParams(p.split("?")[1]).get("id");
+					return { items: library.filter((e) => e.id === id).slice(0, 1) };
+				}
 				if (method === "GET" && p === "/library/metadata") {
 					return [{ id: "fake", replace: false }];
 				}
@@ -257,6 +261,13 @@ describe("defineMetadataPlugin", () => {
 				searchable: true,
 			});
 
+			// One entry asks for itself; only a round lists the whole library.
+			expect(
+				calls.some(
+					(c) => c.path === "/library/page?id=steam%3A1145360&limit=1",
+				),
+			).toBe(true);
+
 			const images = (await (await at(`images?${q}&kind=logo`)).json()) as {
 				images: { url: string }[];
 			};
@@ -272,8 +283,13 @@ describe("defineMetadataPlugin", () => {
 			).json()) as {
 				candidates: { key: string; label: string; thumb: string | null }[];
 			};
+			// A thumb that is no http(s) URL is dropped, and the candidate's own portrait stands in.
 			expect(search.candidates).toEqual([
-				{ key: "m-other", label: "Hades!", thumb: null },
+				{
+					key: "m-other",
+					label: "Hades!",
+					thumb: "https://cdn/m-other/p.png",
+				},
 			]);
 
 			const pinned = (await (

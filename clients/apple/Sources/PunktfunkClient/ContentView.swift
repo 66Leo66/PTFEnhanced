@@ -104,9 +104,16 @@ struct ContentView: View {
     @State private var flowLife = ConnectFlow.Life()
     @State private var speedTestTarget: StoredHost?
     @State private var libraryTarget: LibraryTarget?
+    /// The start screen's stream, once the touch or Mac UI took it. A pad arriving while that
+    /// connect still waits on who plays hands it to the console (`handStartToConsole`).
+    @State private var startStream: LibraryTarget?
     #if os(iOS) || os(visionOS) || os(tvOS)
     /// The touch and TV UIs' tab. A written `libraryTarget` lands on the Library tab.
     @State private var touchTab: TouchTab = .hosts
+    #endif
+    #if os(iOS) || os(visionOS)
+    /// What the search tab is looking for.
+    @State private var librarySearch = ""
     #endif
     @AppStorage(DefaultsKey.libraryShelf) private var libraryShelfID = ""
     #if os(macOS)
@@ -137,9 +144,6 @@ struct ContentView: View {
     /// on all three (§2.5, §2.6).
     @StateObject private var ring = RingState()
 
-    #if !os(macOS)
-    @State private var showSettings = false
-    #endif
     // A connected controller (+ the Settings toggle) swaps the whole home screen for the console
     // (ConsoleHomeView) instead of retrofitting HomeView's touch/desktop UI — see `home` below.
     // On tvOS the same screens are focus-engine-driven, so the Siri Remote keeps working;
@@ -369,6 +373,7 @@ struct ContentView: View {
             applyStartScreen()
             #if os(iOS)
             SessionActivityController.sweepOrphans() // end any Activity a prior killed launch left
+            model.onEnded = { [liveActivity] in liveActivity.end() }
             #endif
         }
         // Deep links (widget quick-launch, Siri/Shortcuts): route into the SAME connect path a card
@@ -474,9 +479,16 @@ struct ContentView: View {
             case .leave: break
             }
         }
+        .onChange(of: flowLife.asking == nil && profileAsk == nil) { _, idle in
+            // The start screen's stream stopped asking who plays (the player cancelled): a pad
+            // arriving later must not hand a later connect to the console.
+            if idle { startStream = nil }
+        }
         .onChange(of: model.phase) { _, phase in
             // A parked dial that streamed, failed or was cancelled has nothing left to wait for.
             if awaitingApproval?.viaDial == true, phase != .connecting { awaitingApproval = nil }
+            // The start screen's stream dialed: no pad can take it over now.
+            if phase != .idle { startStream = nil }
             switch phase {
             case .streaming:
                 #if os(iOS) || os(visionOS)
@@ -502,11 +514,13 @@ struct ContentView: View {
                 // The session's Welcome names the library's port without an mDNS advert, so a
                 // host reached by address over a VPN has one too. 0 is not advertised.
                 let liveMgmtPort = model.connection?.hostMgmtPort
+                // The host's ML-DSA-87 pin this connect learned, kept on the record.
+                let learnedPQ = model.connection?.pqPin
                 let store = store
                 // On the next run-loop turn: a store write inside `.onChange` publishes from
                 // within a view update.
                 DispatchQueue.main.async {
-                    store.markConnected(host.id, mgmtPort: liveMgmtPort)
+                    store.markConnected(host.id, mgmtPort: liveMgmtPort, pqPin: learnedPQ)
                 }
             default:
                 break
@@ -582,7 +596,7 @@ struct ContentView: View {
         // The touch UI's pairing sheet. The console pairs on its own screen, so the sheet hides
         // while the console owns the screen (see `touchPairingTarget`).
         .sheet(item: touchPairingTarget) { host in
-            PairSheet(host: host) { fingerprint in handlePaired(host, fingerprint: fingerprint) }
+            PairSheet(host: host) { paired in handlePaired(host, paired) }
         }
         #endif
     }
@@ -608,12 +622,16 @@ struct ContentView: View {
     /// In the touch and TV UIs a shelf is a tab, not a presentation: a written `libraryTarget`
     /// becomes the Library tab's shelf and clears, so the gamepad shell never inherits it as an
     /// open layer. A stream shelf connects over it, so cancelling leaves the shelf underneath.
+    /// The search tab, now off screen, starts empty next time.
     private func showShelfInTab() {
         guard !gamepadUIActive, let shelf = libraryTarget else { return }
         libraryShelfID = shelf.id
         touchTab = .library
         libraryTarget = nil
-        if shelf.stream { flow.connect(shelf.host) }
+        #if os(iOS) || os(visionOS)
+        librarySearch = ""
+        #endif
+        if shelf.stream { connectStart(shelf) }
     }
     #endif
 
@@ -626,9 +644,32 @@ struct ContentView: View {
         libraryShelfID = shelf.id
         macDestination = .library
         libraryTarget = nil
-        if shelf.stream { flow.connect(shelf.host) }
+        if shelf.stream { connectStart(shelf) }
+    }
+    #endif
+
+    /// The start screen's stream, on this app's UI. It runs at the first appear, before
+    /// GameController reports a pad that was connected at launch, so `handStartToConsole` may
+    /// still give it to the console.
+    private func connectStart(_ shelf: LibraryTarget) {
+        startStream = shelf
+        flow.connect(shelf.host)
     }
 
+    /// A pad took the screen. While the start screen's stream still waits on who plays, the
+    /// console asks instead: the same route as a connect from the gamepad UI. Once it dials, or
+    /// once the player cancelled, there is nothing to hand over.
+    private func handStartToConsole() {
+        guard let shelf = startStream else { return }
+        startStream = nil
+        let waiting = flowLife.asking?.hostID == shelf.host.id || profileAsk?.host.id == shelf.host.id
+        guard waiting, model.phase == .idle else { return }
+        flowLife.asking = nil
+        profileAsk = nil
+        libraryTarget = shelf
+    }
+
+    #if os(macOS)
     /// Run a host window's pending request here, unless another main window took it first. A
     /// window `LinkArbiter` sends away leaves it to an idle one, then opens a window of its own
     /// for it.
@@ -760,7 +801,7 @@ struct ContentView: View {
         DeepLinkRouter.SessionState(
             isIdle: LinkIdle.isIdle(
                 phase: model.phase, redialPending: model.redial != nil,
-                waking: wakeToConnect != nil, preDialFetch: flowLife.fetching),
+                waking: wakeToConnect != nil, preDialFetch: flowLife.asking != nil),
             activeHostID: model.activeHost?.id ?? model.redial?.host.id ?? wakeToConnect?.hostID,
             activeHostName: model.activeHost?.displayName)
     }
@@ -874,23 +915,23 @@ struct ContentView: View {
                     ConnectOverlay(
                         connectingHostName: connectingOverlayName,
                         waker: waker,
-                        onCancelConnect: { model.disconnect() })
+                        onCancelConnect: { flow.cancelConnect() })
+                        // The overlay's own fade needs a driver to run on.
+                        .animation(
+                            .easeOut(duration: 0.2),
+                            value: connectingOverlayName != nil || waker.waking != nil)
                 }
             }
+            .onChange(of: gamepadUIActive) { _, up in if up { handStartToConsole() } }
     }
 
-    /// The host label for the connect takeover's "Connecting…" phase — a plain dial in flight. Nil
-    /// during the delegated-approval wait (that has its own "Waiting for approval" prompt, so the
-    /// takeover must not stack over it) and, of course, when idle or streaming.
+    /// The host label for the connect takeover's "Connecting…" phase (`ConnectPlan.takeover`).
     private var connectingOverlayName: String? {
-        // A lost session waiting out its redial keeps the takeover between its dials.
-        if model.phase == .idle, let redial = model.redial { return redial.host.displayName }
-        // A launch dial has the launch hold instead — that says which GAME is coming, and stacking
-        // "Connecting to <host>" on top of it would be two takeovers for one act.
-        guard awaitingApproval == nil, model.launchHold == nil,
-              model.phase == .connecting, let host = model.activeHost
-        else { return nil }
-        return host.displayName
+        ConnectPlan.takeover(
+            phase: model.phase, dialing: model.activeHost?.displayName,
+            asking: flowLife.asking.flatMap { $0.late ? $0.hostName : nil },
+            redialing: model.redial?.host.displayName,
+            approvalWait: awaitingApproval != nil, launchHold: model.launchHold != nil)
     }
 
     @ViewBuilder private var homeBase: some View {
@@ -944,8 +985,6 @@ struct ContentView: View {
             onFailed: { consoleFailed = true }, onPaired: handlePaired,
             connect: { flow.connect($0, preset: $1, profile: $2) },
             connectDiscovered: flow.connectDiscovered,
-            requestAccess: flow.consoleRequestAccess,
-            requestAccessDiscovered: flow.requestAccessDiscovered,
             launchTitle: { launch($0, $1, profile: $2) }, connectShelf: connectFromShelf,
             wakeOnly: { flow.wakeOnly($0) }, onQuit: quitApp,
             awaitingApproval: awaitingApproval != nil)
@@ -966,7 +1005,6 @@ struct ContentView: View {
             store: store, model: model, discovery: discovery,
             showAddHost: $showAddHost, pairingTarget: pairingBinding,
             speedTestTarget: $speedTestTarget, libraryTarget: $libraryTarget,
-            showSettings: $showSettings,
             connect: { flow.connect($0, preset: $1) }, connectDiscovered: flow.connectDiscovered,
             onPaired: handlePaired, onLaunchTitle: launchTitle,
             onConnectShelf: connectFromShelf, wake: { flow.wakeOnly($0) })
@@ -975,8 +1013,9 @@ struct ContentView: View {
 
     #if os(iOS) || os(visionOS) || os(tvOS)
     #if os(iOS) || os(visionOS)
-    /// Hosts and Library. On iPadOS 18 the tab bar turns into a sidebar at a tap, as iPad apps do;
-    /// iOS 17 keeps the plain tab bar.
+    /// Hosts, Library and Settings. iOS 18+ and visionOS add the search tab, whose field iOS 26
+    /// keeps in the tab bar; on iPadOS 18 the tab bar turns into a sidebar at a tap, as iPad apps
+    /// do. iOS 17 keeps the plain tab bar. Settings brings its own split view.
     @ViewBuilder private var touchTabs: some View {
         if #available(iOS 18, *) {
             TabView(selection: $touchTab) {
@@ -987,17 +1026,26 @@ struct ContentView: View {
                 Tab(
                     String(localized: L10n.hostsTabLibrary), systemImage: "square.grid.2x2",
                     value: TouchTab.library
-                ) { libraryTab }
+                ) { libraryTab() }
+                Tab(
+                    String(localized: L10n.hostsTabSettings), systemImage: "gearshape",
+                    value: TouchTab.settings
+                ) { SettingsView() }
+                Tab(value: TouchTab.search, role: .search) { libraryTab(search: $librarySearch) }
             }
             .tabViewStyle(.sidebarAdaptable)
+            .modifier(TabBarSearch())
         } else {
             TabView(selection: $touchTab) {
                 touchHome
                     .tabItem { Label(L10n.hostsTab, systemImage: "desktopcomputer") }
                     .tag(TouchTab.hosts)
-                libraryTab
+                libraryTab()
                     .tabItem { Label(L10n.hostsTabLibrary, systemImage: "square.grid.2x2") }
                     .tag(TouchTab.library)
+                SettingsView()
+                    .tabItem { Label(L10n.hostsTabSettings, systemImage: "gearshape") }
+                    .tag(TouchTab.settings)
             }
         }
     }
@@ -1009,7 +1057,7 @@ struct ContentView: View {
             touchHome
                 .tabItem { TouchTab.hostsLabel }
                 .tag(TouchTab.hosts)
-            libraryTab
+            libraryTab()
                 .tabItem { Label(L10n.hostsTabLibrary, systemImage: "square.grid.2x2") }
                 .tag(TouchTab.library)
             NavigationStack { SettingsView() }
@@ -1020,11 +1068,13 @@ struct ContentView: View {
     }
     #endif
 
-    private var libraryTab: some View {
+    /// The Library tab, or with `search` the search tab over the same shelf.
+    private func libraryTab(search: Binding<String>? = nil) -> some View {
         LibraryTabView(
             store: store, onLaunch: launchTitle, onConnectShelf: connectFromShelf,
             onConnectHost: { flow.connect($0, preset: .inherit, fromLibrary: true) },
-            showHosts: { touchTab = .hosts }, wake: { flow.wakeOnly($0, onOnline: $1) })
+            showHosts: { touchTab = .hosts }, wake: { flow.wakeOnly($0, onOnline: $1) },
+            search: search)
     }
     #endif
 
@@ -1063,22 +1113,26 @@ struct ContentView: View {
                     }
                 }
                 .animation(.easeInOut(duration: 0.22), value: model.resizing)
-            if let fp = pendingFingerprint {
-                TrustCardView(
-                    fingerprint: fp,
-                    onCancel: { model.rejectTrust() },
-                    onTrust: {
-                        if let fp = model.confirmTrust(), let host = model.activeHost {
-                            store.pin(host.id, fingerprint: fp)
-                        }
-                    },
-                    onPairInstead: {
-                        let host = model.activeHost
-                        model.rejectTrust()
-                        pairingTarget = host
-                    })
-                    .overFlatPicture()
+            // Its own animation scope: the blur above must not animate.
+            Group {
+                if let fp = pendingFingerprint {
+                    TrustCardView(
+                        fingerprint: fp,
+                        onCancel: { model.rejectTrust() },
+                        onTrust: {
+                            if let fp = model.confirmTrust(), let host = model.activeHost {
+                                store.pin(host.id, fingerprint: fp)
+                            }
+                        },
+                        onPairInstead: {
+                            let host = model.activeHost
+                            model.rejectTrust()
+                            pairingTarget = host
+                        })
+                        .overFlatPicture()
+                }
             }
+            .animation(.easeOut(duration: 0.2), value: pendingFingerprint != nil)
         }
         #if os(macOS)
         .frame(minWidth: 640, minHeight: 360)
@@ -1142,13 +1196,13 @@ struct ContentView: View {
     /// Pairing ceremony succeeded — pin the host. Only a link's pairing goes on to stream;
     /// otherwise the next tap does. The guard backstops a stale ceremony surfacing after
     /// dismissal (PairSheet also self-discards those).
-    private func handlePaired(_ host: StoredHost, fingerprint: Data) {
+    private func handlePaired(_ host: StoredHost, _ paired: PairedHost) {
         guard pairingTarget?.id == host.id else { return }
-        store.pin(host.id, fingerprint: fingerprint)
+        store.pin(host.id, fingerprint: paired.fingerprint, pqPin: paired.pqPin)
         guard let then = pairThen else { return }
         pairThen = nil
         var pinned = host
-        pinned.pinnedSHA256 = fingerprint
+        (pinned.pinnedSHA256, pinned.pqPin) = (paired.fingerprint, paired.pqPin)
         then(pinned)
     }
 

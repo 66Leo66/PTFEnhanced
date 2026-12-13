@@ -64,9 +64,10 @@ impl MgmtTunnel {
     ) -> Result<MgmtTunnel> {
         runtime()?.block_on(async {
             let addr = super::dial_addr(host, port).await?;
+            // A plain endpoint: the shared one starts a media reader that a tunnel never uses.
             let (made, observed) =
-                endpoint::client_shared(pin, Some(identity), &[registry::ALPN], addr.ip(), false);
-            let (ep, _media) = made.map_err(|e| io_err(&e))?;
+                endpoint::client_pinned_offering(pin, Some(identity), &[registry::ALPN], addr.ip());
+            let ep = made.map_err(|e| io_err(&e))?;
             let connecting = ep.connect(addr, "punktfunk").map_err(|e| io_err(&e))?;
             match tokio::time::timeout(timeout, connecting).await {
                 Err(_) => Err(PunktfunkError::Timeout),
@@ -83,25 +84,19 @@ impl MgmtTunnel {
         })
     }
 
+    /// Opens a management stream and sends `req` on it, whole.
+    async fn send(&self, req: &Request<'_>) -> Result<quinn::RecvStream> {
+        let (mut tx, rx) = self.conn.open_bi().await.map_err(|e| io_err(&e))?;
+        io::write_stream_type(&mut tx, registry::STREAM_MANAGEMENT).await?;
+        tx.write_all(&frame(req)).await.map_err(|e| io_err(&e))?;
+        tx.finish().map_err(|e| io_err(&e))?;
+        Ok(rx)
+    }
+
     /// `method` `path` with `body`, sent as `content_type` when there is one.
     fn request(&self, req: &Request) -> Result<MgmtReply> {
-        let mut head = format!(
-            r#"{{"m":{},"p":{}"#,
-            json_str(req.method),
-            json_str(req.path)
-        );
-        if let Some(ct) = req.content_type {
-            head.push_str(&format!(r#","h":[["content-type",{}]]"#, json_str(ct)));
-        }
-        head.push('}');
-        let mut frame = (head.len() as u32).to_be_bytes().to_vec();
-        frame.extend_from_slice(head.as_bytes());
-        frame.extend_from_slice(req.body);
         let exchange = async {
-            let (mut tx, mut rx) = self.conn.open_bi().await.map_err(|e| io_err(&e))?;
-            io::write_stream_type(&mut tx, registry::STREAM_MANAGEMENT).await?;
-            tx.write_all(&frame).await.map_err(|e| io_err(&e))?;
-            tx.finish().map_err(|e| io_err(&e))?;
+            let mut rx = self.send(req).await?;
             let all = rx.read_to_end(MAX_REPLY).await.map_err(|e| io_err(&e))?;
             parse_reply(&all).ok_or_else(|| io_err(&"a reply that is not one"))
         };
@@ -111,6 +106,90 @@ impl MgmtTunnel {
                 .map_err(|_| PunktfunkError::Timeout)?
         })
     }
+
+    /// `GET path`, answered with its status once the reply's head is in, and its body as it
+    /// arrives. [`REQUEST_TIMEOUT`] covers the head alone.
+    fn open_stream(
+        self: &Arc<Self>,
+        path: &str,
+        closed: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(u16, Body)> {
+        let req = Request {
+            method: "GET",
+            path,
+            content_type: None,
+            body: &[],
+        };
+        let exchange = async {
+            let mut rx = self.send(&req).await?;
+            let mut len = [0u8; 4];
+            rx.read_exact(&mut len).await.map_err(|e| io_err(&e))?;
+            let len = u32::from_be_bytes(len) as usize;
+            if len > MAX_HEAD {
+                return Err(io_err(&"a reply head past its bound"));
+            }
+            let mut head = vec![0; len];
+            rx.read_exact(&mut head).await.map_err(|e| io_err(&e))?;
+            let status = std::str::from_utf8(&head).ok().and_then(parse_status);
+            let status = status.ok_or_else(|| io_err(&"a reply that is not one"))?;
+            let body = Body {
+                rx,
+                closed,
+                _tunnel: self.clone(),
+            };
+            Ok((status, body))
+        };
+        runtime()?.block_on(async {
+            tokio::time::timeout(REQUEST_TIMEOUT, exchange)
+                .await
+                .map_err(|_| PunktfunkError::Timeout)?
+        })
+    }
+}
+
+/// A reply head is a status and a few headers.
+const MAX_HEAD: usize = 64 << 10;
+
+/// A streamed reply's body, read as it arrives on the shell's own thread. It ends with the
+/// stream, or at once when its `closed` watch turns true or its sender goes. Holds the
+/// connection open while it lasts.
+pub(crate) struct Body {
+    rx: quinn::RecvStream,
+    closed: tokio::sync::watch::Receiver<bool>,
+    _tunnel: Arc<MgmtTunnel>,
+}
+
+impl std::io::Read for Body {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let rt = runtime().map_err(|e| std::io::Error::other(e.to_string()))?;
+        let Body { rx, closed, .. } = self;
+        rt.block_on(async {
+            tokio::select! {
+                read = rx.read(buf) => match read {
+                    Ok(n) => Ok(n.unwrap_or(0)),
+                    Err(e) => Err(std::io::Error::other(e)),
+                },
+                _ = closed.wait_for(|c| *c) => Ok(0),
+            }
+        })
+    }
+}
+
+/// `req` as the tunnel reads it: four bytes of length, the JSON head, the body.
+fn frame(req: &Request) -> Vec<u8> {
+    let mut head = format!(
+        r#"{{"m":{},"p":{}"#,
+        json_str(req.method),
+        json_str(req.path)
+    );
+    if let Some(ct) = req.content_type {
+        head.push_str(&format!(r#","h":[["content-type",{}]]"#, json_str(ct)));
+    }
+    head.push('}');
+    let mut frame = (head.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(head.as_bytes());
+    frame.extend_from_slice(req.body);
+    frame
 }
 
 /// One management request: `method` (`GET`, `POST` or `DELETE`) `path` (`/api/v1/…` with its
@@ -146,6 +225,35 @@ pub fn request(
     dial: Duration,
     req: &Request,
 ) -> Result<MgmtReply> {
+    with_tunnel(host, port, identity, pin, dial, |t| t.request(req))
+}
+
+/// [`request`]'s `GET path` on the same connection, answered once the reply's head is in: its
+/// status, and its body to read as it arrives. The body ends when `closed` turns true.
+pub(crate) fn open_stream(
+    host: &str,
+    port: u16,
+    identity: (&str, &str),
+    pin: Option<[u8; 32]>,
+    dial: Duration,
+    path: &str,
+    closed: &tokio::sync::watch::Receiver<bool>,
+) -> Result<(u16, Body)> {
+    with_tunnel(host, port, identity, pin, dial, |t| {
+        t.open_stream(path, closed.clone())
+    })
+}
+
+/// `exchange` on the host's kept connection, else on one dialled within `dial`. A kept one that
+/// fails is dialled once more: the host may have closed it idle.
+fn with_tunnel<R>(
+    host: &str,
+    port: u16,
+    identity: (&str, &str),
+    pin: Option<[u8; 32]>,
+    dial: Duration,
+    exchange: impl Fn(&Arc<MgmtTunnel>) -> Result<R>,
+) -> Result<R> {
     let key = (host.to_string(), port, pin, identity.0.to_string());
     let slot = TUNNELS
         .lock()
@@ -153,7 +261,6 @@ pub fn request(
         .entry(key)
         .or_insert_with(|| Arc::new(Mutex::new(Slot::Empty)))
         .clone();
-    // A kept connection that fails gets one fresh dial: the host may have closed it idle.
     for _ in 0..2 {
         let (tunnel, fresh) = {
             let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -178,7 +285,7 @@ pub fn request(
                 },
             }
         };
-        match tunnel.request(req) {
+        match exchange(&tunnel) {
             Ok(reply) => return Ok(reply),
             Err(e) if fresh => return Err(e),
             Err(_) => {
@@ -212,21 +319,213 @@ fn json_str(s: &str) -> String {
 fn parse_reply(all: &[u8]) -> Option<MgmtReply> {
     let len = u32::from_be_bytes(all.get(..4)?.try_into().ok()?) as usize;
     let head = std::str::from_utf8(all.get(4..4 + len)?).ok()?;
+    Some(MgmtReply {
+        status: parse_status(head)?,
+        body: all[4 + len..].to_vec(),
+    })
+}
+
+/// The status in a reply head, `{"s":status,"h":[…]}`.
+fn parse_status(head: &str) -> Option<u16> {
     let at = head.find("\"s\":")? + 4;
     let digits: String = head[at..]
         .trim_start()
         .chars()
         .take_while(char::is_ascii_digit)
         .collect();
-    Some(MgmtReply {
-        status: digits.parse().ok()?,
-        body: all[4 + len..].to_vec(),
-    })
+    digits.parse().ok()
+}
+
+/// Requests to one host over HTTPS that run at once; the rest wait. The host takes 32
+/// connections per address, and a library grid asks for every poster together.
+#[cfg(feature = "ureq-tls")]
+const HTTPS_PER_HOST: usize = 4;
+/// A kept HTTPS connection idle this long is dropped: the host closes one idle for 30 s.
+#[cfg(feature = "ureq-tls")]
+const HTTPS_IDLE: Duration = Duration::from_secs(20);
+
+/// One host's HTTPS agent, which keeps its connections, and its requests in flight.
+#[cfg(feature = "ureq-tls")]
+struct HttpsHost {
+    agent: ureq::Agent,
+    busy: Mutex<usize>,
+    freed: std::sync::Condvar,
+}
+
+/// A request's place in [`HTTPS_PER_HOST`], given back on drop.
+#[cfg(feature = "ureq-tls")]
+struct InFlight<'a>(&'a HttpsHost);
+
+#[cfg(feature = "ureq-tls")]
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.freed.notify_one();
+    }
+}
+
+#[cfg(feature = "ureq-tls")]
+impl HttpsHost {
+    fn new(identity: (&str, &str), pin: [u8; 32], dial: Duration) -> Result<HttpsHost> {
+        let verify = crate::tls::PinVerify::new(Some(pin));
+        let tls = crate::tls::client_auth_config(verify, identity)
+            .map_err(|_| PunktfunkError::InvalidArg("client identity"))?;
+        let config = ureq::Agent::config_builder()
+            .timeout_connect(Some(dial))
+            .timeout_global(Some(REQUEST_TIMEOUT))
+            .http_status_as_error(false)
+            .max_idle_connections_per_host(HTTPS_PER_HOST)
+            .max_idle_age(HTTPS_IDLE)
+            .build();
+        Ok(HttpsHost {
+            agent: crate::tls::ureq_agent::agent(Arc::new(tls), config),
+            busy: Mutex::new(0),
+            freed: std::sync::Condvar::new(),
+        })
+    }
+
+    fn enter(&self) -> InFlight<'_> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        while *busy >= HTTPS_PER_HOST {
+            busy = self.freed.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        *busy += 1;
+        InFlight(self)
+    }
+}
+
+#[cfg(feature = "ureq-tls")]
+static HTTPS: LazyLock<Mutex<HashMap<Key, Arc<HttpsHost>>>> = LazyLock::new(Default::default);
+
+/// [`request`] over HTTPS to `host:port`, the management port, as `identity`, refusing any host
+/// but `pin`. Connections are kept per host and identity, and at most [`HTTPS_PER_HOST`]
+/// requests to one host run at once. `Crypto`: the host is not the pinned one. `Timeout`: no
+/// connection within `dial`, or no whole reply within [`REQUEST_TIMEOUT`].
+#[cfg(feature = "ureq-tls")]
+pub fn https(
+    host: &str,
+    port: u16,
+    identity: (&str, &str),
+    pin: [u8; 32],
+    dial: Duration,
+    req: &Request,
+) -> Result<MgmtReply> {
+    let key = (host.to_string(), port, Some(pin), identity.0.to_string());
+    let agent = {
+        let mut hosts = HTTPS.lock().unwrap_or_else(|e| e.into_inner());
+        match hosts.get(&key) {
+            Some(h) => h.clone(),
+            None => {
+                let h = Arc::new(HttpsHost::new(identity, pin, dial)?);
+                hosts.insert(key, h.clone());
+                h
+            }
+        }
+    };
+    let _slot = agent.enter();
+    let authority = match host.contains(':') {
+        true => format!("[{host}]:{port}"),
+        false => format!("{host}:{port}"),
+    };
+    let mut ask = ureq::http::Request::builder()
+        .method(req.method)
+        .uri(format!("https://{authority}{}", req.path));
+    if let Some(ct) = req.content_type {
+        ask = ask.header("content-type", ct);
+    }
+    let ask = ask
+        .body(req.body)
+        .map_err(|_| PunktfunkError::InvalidArg("management request"))?;
+    let mut reply = agent.agent.run(ask).map_err(https_error)?;
+    let status = reply.status().as_u16();
+    let body = reply.body_mut().with_config().limit(MAX_REPLY as u64);
+    let body = body.read_to_vec().map_err(https_error)?;
+    Ok(MgmtReply { status, body })
+}
+
+/// `PinVerify`'s refusal is `Crypto`, whether ureq hands it back bare or inside an io error.
+#[cfg(feature = "ureq-tls")]
+fn https_error(e: ureq::Error) -> PunktfunkError {
+    let refused = |r: &rustls::Error| {
+        matches!(
+            r,
+            rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure
+            )
+        )
+    };
+    match e {
+        ureq::Error::Rustls(ref r) if refused(r) => PunktfunkError::Crypto,
+        ureq::Error::Io(ref io)
+            if io
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+                .is_some_and(refused) =>
+        {
+            PunktfunkError::Crypto
+        }
+        ureq::Error::Timeout(_) => PunktfunkError::Timeout,
+        other => io_err(&other),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::parse_reply;
+    #[cfg(feature = "ureq-tls")]
+    use {super::Request, crate::error::PunktfunkError, std::sync::Arc, std::time::Duration};
+
+    /// Over HTTPS the pinned host's status and body come back; any other certificate is
+    /// `Crypto`, and nothing is read from it.
+    #[cfg(feature = "ureq-tls")]
+    #[test]
+    fn https_reads_the_pinned_host_and_no_other() {
+        use std::io::{Read as _, Write as _};
+        crate::tls::install_default_provider();
+        let (cert, key) = crate::quic::endpoint::generate_identity().unwrap();
+        use rustls::pki_types::pem::PemObject as _;
+        let leaf = rustls::pki_types::CertificateDer::from_pem_slice(cert.as_bytes()).unwrap();
+        let secret = rustls::pki_types::PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
+        let server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf], secret)
+            .unwrap();
+        let server = Arc::new(server);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for tcp in listener.incoming().take(2) {
+                let conn = rustls::ServerConnection::new(server.clone()).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, tcp.unwrap());
+                // A client that refuses the certificate ends the handshake, and this read fails.
+                if tls.read(&mut [0u8; 1024]).is_ok() {
+                    let reply =
+                        b"HTTP/1.1 201 Created\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+                    let _ = tls.write_all(reply);
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                }
+            }
+        });
+        let pin = crate::quic::endpoint::fingerprint_of_pem(&cert).unwrap();
+        let (me, my_key) = crate::quic::endpoint::generate_identity().unwrap();
+        let req = Request {
+            method: "GET",
+            path: "/api/v1/host",
+            content_type: None,
+            body: &[],
+        };
+        let wait = Duration::from_secs(5);
+        let call = |pin| super::https("127.0.0.1", port, (&me, &my_key), pin, wait, &req);
+        let reply = call(pin).unwrap();
+        assert_eq!(
+            (reply.status, reply.body.as_slice()),
+            (201, b"ok".as_slice())
+        );
+        let mut wrong = pin;
+        wrong[0] ^= 0xff;
+        assert!(matches!(call(wrong), Err(PunktfunkError::Crypto)));
+    }
 
     #[test]
     fn a_reply_parses_and_a_short_one_does_not() {

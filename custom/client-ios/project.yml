@@ -40,7 +40,7 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         PRODUCT_BUNDLE_IDENTIFIER: io.unom.punktfunk.enhanced
         PRODUCT_NAME: PtfEnhancedIOS
-        MARKETING_VERSION: "0.48.0"
+        MARKETING_VERSION: "0.49.0"
         CURRENT_PROJECT_VERSION: "1"
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.9"

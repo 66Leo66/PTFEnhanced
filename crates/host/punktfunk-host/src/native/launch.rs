@@ -196,8 +196,13 @@ pub(super) async fn launch_session(
         profile: Some(who.profile_ref.clone()),
         pads: crate::session_launch::Pads::Session {
             kind: n.welcome.gamepad,
-            slots: Some(controls.pad_slots.clone()),
+            roster: Some(controls.pads.clone()),
+            device: controls.fingerprint.clone(),
         },
+        screen: Some(hermir::Size {
+            width: n.welcome.mode.width,
+            height: n.welcome.mode.height,
+        }),
     };
     #[cfg(test)]
     super::tests::fail_at_launch(&conn, scope.life())?;

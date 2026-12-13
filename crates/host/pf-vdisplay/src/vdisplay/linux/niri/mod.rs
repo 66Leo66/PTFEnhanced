@@ -5,17 +5,17 @@
 //! (`design/niri-support.md`). [`ipc::probe`] tells it from stock niri without side effects, and
 //! stock niri gets [`NoVirtualOutputs`], which names biri.
 //!
-//! Outputs are `PF-<slot>` for a device with a slot, else `PF-<pid>-<n>` from Hyprland's counter
-//! ([`crate::hyprland::head_name`]). Every one is journaled for the next host; a counter-named
-//! leftover of a dead host is also recognisable by its pid, and [`reclaim_leftovers_once`]
-//! removes it.
+//! Outputs are `PF-<slot>`, `PF-0` for a device with no slot, or `PF-<pid>-<n>` from Hyprland's
+//! counter while that name is taken ([`head_name`]). Every one is journaled for the next host; a
+//! counter-named leftover of a dead host is also recognisable by its pid, and
+//! [`reclaim_leftovers_once`] removes it.
 
 pub(crate) mod cast;
 pub(crate) mod desktop;
 mod events;
 pub(crate) mod ipc;
 
-use super::{Mode, SessionCastParts, VirtualDisplay, VirtualOutput};
+use super::{Mode, SessionCast, VirtualDisplay, VirtualOutput};
 use crate::hyprland::{head_name, is_managed_output};
 use crate::topology_journal::{self as journal, Undo};
 use anyhow::{bail, Context, Result};
@@ -46,8 +46,8 @@ impl std::error::Error for NoVirtualOutputs {}
 impl NoVirtualOutputs {
     /// The sentence the client shows.
     pub fn user_message(&self) -> &'static str {
-        "The host's niri can't create a display for this stream. Its owner can install biri; the \
-         web console shows how."
+        "The host's niri desktop can't create a virtual display for this stream. The host's owner \
+         can install biri to fix it. The web console shows how."
     }
 }
 
@@ -99,6 +99,9 @@ pub(crate) fn list_monitors() -> Result<Vec<crate::monitors::PhysicalMonitor>> {
                     .unwrap_or(1.0),
                 primary: focused.as_deref() == Some(o.name.as_str()),
                 enabled: logical.is_some(),
+                extent: (logical.as_ref())
+                    .filter(|l| l.width > 0 && l.height > 0)
+                    .map(|l| (l.width as i32, l.height as i32)),
                 managed: is_managed_output(&o.name),
                 connector: o.name,
             }
@@ -121,6 +124,7 @@ pub(crate) fn stream_existing_output(
         // Not a portal: niri honours the cursor mode it was asked for.
         cursor_mode: None,
         keepalive,
+        deferred: None,
     })
 }
 
@@ -252,8 +256,10 @@ pub struct NiriDisplay {
     /// create that never reached the pool left.
     pending_undo: Vec<u64>,
     /// The output the last `create` or recast used: the next `create` carries its workspace
-    /// over, and `apply_position` places it.
+    /// over.
     prev_output: Option<String>,
+    /// The size the picture has on the client's glass ([`VirtualDisplay::set_display_mm`]).
+    display_mm: Option<(u16, u16)>,
 }
 
 impl Drop for NiriDisplay {
@@ -274,8 +280,17 @@ impl NiriDisplay {
             join_live: false,
             pending_undo: Vec::new(),
             prev_output: None,
+            display_mm: None,
         })
     }
+}
+
+/// Whether niri brought `name` up at scale 1. Any other scale is a rule in niri's config.
+fn unscaled(name: &str) -> bool {
+    let outputs = ipc::outputs().unwrap_or_default();
+    let ours = outputs.into_iter().find(|o| o.name == name);
+    ours.and_then(|o| o.logical)
+        .is_some_and(|l| crate::panel_scale::same(l.scale, 1.0))
 }
 
 impl VirtualDisplay for NiriDisplay {
@@ -286,6 +301,17 @@ impl VirtualDisplay for NiriDisplay {
     /// Every head niri lists: what the journal reads back after an `EnableHeads` undo.
     fn heads(&self) -> Result<Vec<crate::monitors::PhysicalMonitor>> {
         list_monitors()
+    }
+
+    fn disable_head(&mut self, name: &str) -> Result<()> {
+        desktop::disable_head(name)
+    }
+
+    fn scale_heads(&mut self, scales: &[(String, f64)]) -> Result<()> {
+        for (name, scale) in scales {
+            desktop::apply_scale(name, *scale);
+        }
+        Ok(())
     }
 
     /// The pointer is always niri's own, painted into the frames: direct capture has no cursor
@@ -304,8 +330,20 @@ impl VirtualDisplay for NiriDisplay {
         self.last_slot = crate::identity::peek_slot(fingerprint, (0, 0), default);
     }
 
+    fn client_identity(&self) -> Option<[u8; 32]> {
+        self.client_fp
+    }
+
     fn set_topology(&mut self, topology: Option<crate::policy::Topology>) {
         self.topology = topology;
+    }
+
+    fn start_scale(&self, px: (u32, u32), mm: Option<(u16, u16)>) -> f64 {
+        crate::panel_scale::for_panel(px, mm).unwrap_or(1.0)
+    }
+
+    fn set_display_mm(&mut self, mm: Option<(u16, u16)>) {
+        self.display_mm = mm;
     }
 
     fn topology(&self) -> Option<crate::policy::Topology> {
@@ -333,9 +371,9 @@ impl VirtualDisplay for NiriDisplay {
     }
 
     /// A second cast of the owner's output; the owner's keeps running.
-    fn join_cast(&mut self, name: &str, _node_id: u32) -> Result<Option<SessionCastParts>> {
+    fn join_cast(&mut self, name: &str, _node_id: u32) -> Result<Option<SessionCast>> {
         let (node_id, keepalive) = cast::start(name, false)?;
-        Ok(Some((node_id, None, keepalive)))
+        Ok(Some(SessionCast::Live((node_id, None, keepalive))))
     }
 
     /// A keep-alive reconnect recasts the kept output by name, for the device that owns it.
@@ -347,27 +385,31 @@ impl VirtualDisplay for NiriDisplay {
         self.handoff_cast = enabled;
     }
 
-    fn session_cast_for(&mut self, name: &str) -> Result<Option<SessionCastParts>> {
+    fn session_cast_for(&mut self, name: &str) -> Result<Option<SessionCast>> {
         if let Some(pending) = self.pending_cast.take() {
             if pending.name == name {
-                return Ok(Some((pending.node_id, None, pending.keepalive)));
+                let parts = (pending.node_id, None, pending.keepalive);
+                return Ok(Some(SessionCast::Live(parts)));
             }
         }
         let (node_id, keepalive) = cast::start(name, false)?;
         // A recast output is the workspace source for the next `create`, as on Hyprland.
         self.prev_output = Some(name.to_string());
-        Ok(Some((node_id, None, keepalive)))
+        Ok(Some(SessionCast::Live((node_id, None, keepalive))))
     }
 
-    /// Where the console's arrangement puts this output, in niri's logical space.
-    fn apply_position(&mut self, x: i32, y: i32) {
-        let Some(name) = self.prev_output.as_deref() else {
-            return;
-        };
-        let at = json!({ "Position": { "position": { "Specific": { "x": x, "y": y } } } });
-        if let Err(e) = ipc::output_action(name, at) {
-            tracing::warn!(output = %name, x, y, error = %format!("{e:#}"), "niri: output not positioned");
+    fn placing(&self) -> crate::Placing {
+        crate::Placing::Registry
+    }
+
+    /// One output at a time, in niri's logical space: niri moves an output that would overlap.
+    fn place_heads(&mut self, moves: &[(String, i32, i32)]) -> Result<()> {
+        for (name, x, y) in moves {
+            let at = json!({ "Position": { "position": { "Specific": { "x": x, "y": y } } } });
+            ipc::output_action(name, at)
+                .with_context(|| format!("move output {name} to {x},{y}"))?;
         }
+        Ok(())
     }
 
     fn create(&mut self, mode: Mode) -> Result<VirtualOutput> {
@@ -431,10 +473,15 @@ impl VirtualDisplay for NiriDisplay {
                 "niri: the virtual output came up at another size — streaming what it has"
             );
         }
-        if let Some(scale) = crate::policy::prefs()
+        // The operator's scale for this device, else the one that fits the client's glass.
+        let picked = crate::policy::prefs()
             .get()
-            .scale_for(crate::policy::fp_hex(self.client_fp).as_deref())
-        {
+            .scale_for(crate::policy::fp_hex(self.client_fp).as_deref());
+        let fits = || {
+            crate::panel_scale::for_panel((width, height), self.display_mm)
+                .filter(|_| unscaled(&name))
+        };
+        if let Some(scale) = picked.or_else(fits) {
             desktop::apply_scale(&name, scale);
         }
         focus_output(&name);

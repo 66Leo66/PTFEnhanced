@@ -1,5 +1,8 @@
 ################################################################################
-# punktfunk — low-latency desktop/game streaming host (RPM for Fedora / Bazzite)
+# punktfunk — low-latency desktop/game streaming host (RPM for Fedora, Bazzite, openSUSE)
+#
+# One build serves every one of them: the hard dependencies below are libraries and files, not
+# one family's package names. A weak dependency a distro does not carry is skipped.
 #
 # Builds `punktfunk-host` from source with cargo and installs the binary, the
 # uinput udev rule (virtual gamepads), the systemd *user* unit, and the headless
@@ -70,6 +73,14 @@ ExclusiveArch:  x86_64 aarch64
 %global debug_package %{nil}
 %endif
 
+# The package manager that updates this install. The install-kind marker carries it, and the
+# console's update button runs it.
+%if 0%{?suse_version}
+%global pf_install_kind zypper
+%else
+%global pf_install_kind dnf
+%endif
+
 # --- Build toolchain ---------------------------------------------------------
 BuildRequires:  cargo
 BuildRequires:  rust
@@ -118,7 +129,8 @@ Recommends:     pipewire-pulseaudio
 # Weak-dep: Fedora desktops ship rtkit anyway, and without it the user@.service.d LimitNICE
 # drop-in below still covers the direct path from the next login.
 Recommends:     rtkit
-Requires:       libei
+# Named by library: the package is `libei` on Fedora and `libei1` on openSUSE.
+Requires:       libei.so.1()(64bit)
 # A compositor to drive. Bazzite ships gamescope; the others are user choice.
 Recommends:     gamescope
 # HDR, the real mode and the cursor in a gamescope session. Weak because a Fedora major whose
@@ -159,9 +171,10 @@ Summary:        Low-latency desktop/game streaming client (punktfunk/2, GTK4)
 # Audio playback / mic capture want the PipeWire daemon; degrade gracefully without it.
 Recommends:     pipewire
 Recommends:     wireplumber
-# The session streamer loads libvulkan at runtime (ash) for its ash/Skia presenter + Vulkan
-# Video decode. vulkan-loader provides libvulkan.so.1; the ICD is the GPU's mesa/NVIDIA driver.
-Requires:       vulkan-loader
+# The session streamer loads libvulkan at runtime (ash) for its presenter and Vulkan Video
+# decode. Named by library: `vulkan-loader` on Fedora, `libvulkan1` on openSUSE. The ICD is the
+# GPU's Mesa or NVIDIA driver.
+Requires:       libvulkan.so.1()(64bit)
 
 %description client
 The native Linux client for punktfunk. Discovers hosts on the LAN (mDNS), trusts
@@ -176,12 +189,13 @@ virtual output at exactly this client's resolution and refresh rate — no scali
 Summary:        punktfunk seat supervisor (a user, a session and a host per profile)
 # What the supervisor and the door helper run: useradd/groupadd/usermod, runuser and setpriv,
 # setfacl, loginctl/systemctl, pkill in seat-session. The host requires this package at its own
-# version, so the two move together without a loop back.
+# version, so the two move together without a loop back. pkill is named by path: its package is
+# `procps-ng` on Fedora and `procps` on openSUSE.
 Requires:       shadow-utils
 Requires:       util-linux
 Requires:       acl
 Requires:       systemd
-Requires:       procps-ng
+Requires:       /usr/bin/pkill
 
 %description seats
 The root daemon behind profile seats. Each seat is a system user with its own logind session,
@@ -254,13 +268,8 @@ export RUSTFLAGS="%{?build_rustflags}"
 # profile (and CI's canary codegen-units) decide.
 RUSTFLAGS="$(printf '%s' "$RUSTFLAGS" | sed -E 's/ ?-C(debuginfo|codegen-units)=[^ ]*//g')"
 %endif
-# Use the toolchain baked into the builder image as-is, ignoring rust-toolchain.toml. The toml
-# floats `channel = "stable"` and requests rustfmt/clippy (lint-only — not needed for a build); when
-# a newer stable lands upstream, that combination makes rustup try to UPDATE the baked, minimal-
-# profile `stable` toolchain in place, and the in-image OverlayFS rejects the staging rename with
-# EXDEV ("Invalid cross-device link"), failing %build. RUSTUP_TOOLCHAIN bypasses the toml so rustup
-# neither re-resolves the channel nor adds components — it just builds with what's installed.
-export RUSTUP_TOOLCHAIN=stable
+# No RUSTUP_TOOLCHAIN override: rust-toolchain.toml pins the compiler, and the builder image
+# bakes that version. Naming a channel here makes rustup download it on every build.
 # Stamp the exact NVR into the binary for --version / mgmt /health provenance (build.rs reads it).
 export PUNKTFUNK_BUILD_VERSION="%{version}-%{release}"
 # --locked: reproducible from (commit + Cargo.lock), matching the .deb build path.
@@ -446,7 +455,7 @@ install -Dm0644 scripts/punktfunk-host-desktop-session.conf %{buildroot}%{_datad
 # Install-kind + channel marker, read by the host's update-check surface (planning:
 # host-update-from-web-console.md §4.1). `pf_channel` is defined by build-rpm.sh (canary
 # when the release override starts `0.ci`); a plain local rpmbuild is stable.
-printf 'dnf %{?pf_channel}%{!?pf_channel:stable}\n' > %{buildroot}%{_datadir}/%{name}/install-kind
+printf '%{pf_install_kind} %{?pf_channel}%{!?pf_channel:stable}\n' > %{buildroot}%{_datadir}/%{name}/install-kind
 
 # Optional headless KDE session unit (the kwin streaming appliance): brings up `kwin --virtual` on
 # wayland-kde via the packaged run-headless-kde.sh, so the host's kwin backend has a session whose
@@ -529,13 +538,12 @@ install -Dm0644 packaging/linux/punktfunk.sysusers %{buildroot}%{_sysusersdir}/p
 # with a glob, so a sibling file there would be owned by both and `dnf install punktfunk
 # punktfunk-client` would fail on the conflict.
 install -d %{buildroot}%{_datadir}/punktfunk-client
-printf 'dnf %{?pf_channel}%{!?pf_channel:stable}\n' > %{buildroot}%{_datadir}/punktfunk-client/install-kind
+printf '%{pf_install_kind} %{?pf_channel}%{!?pf_channel:stable}\n' > %{buildroot}%{_datadir}/punktfunk-client/install-kind
 
 %if %{with host}
 # Headless session helpers + example config + OpenAPI doc (reference material).
 install -d %{buildroot}%{_datadir}/%{name}/headless
 install -Dm0755 scripts/headless/run-headless-kde.sh   %{buildroot}%{_datadir}/%{name}/headless/run-headless-kde.sh
-install -Dm0755 scripts/headless/run-headless-sway.sh  %{buildroot}%{_datadir}/%{name}/headless/run-headless-sway.sh
 # RemoteDesktop grant pre-seed for headless libei input (run-headless-kde.sh copies it in).
 install -Dm0644 scripts/headless/kde-authorized        %{buildroot}%{_datadir}/%{name}/headless/kde-authorized
 # Virtual "Punktfunk" speaker (null sink the host captures/streams; run-headless-kde.sh installs it).
@@ -620,6 +628,15 @@ install -Dm0644 scripts/punktfunk-scripting-seat@.service \
 install -Dm0644 packaging/linux/apparmor/punktfunk-scripting %{buildroot}%{_sysconfdir}/apparmor.d/punktfunk-scripting
 install -Dm0755 packaging/linux/punktfunk-scripting-apparmor.generator \
   %{buildroot}%{_prefix}/lib/systemd/user-generators/punktfunk-scripting-apparmor
+# The generator starts each runner through one of these. A profile attaches by path, so each
+# profile has a file of its own.
+install -Dm0755 packaging/linux/punktfunk-scripting-apparmor-confined \
+  %{buildroot}%{_prefix}/lib/punktfunk-scripting/apparmor-confined
+install -Dm0755 packaging/linux/punktfunk-scripting-apparmor-confined \
+  %{buildroot}%{_prefix}/lib/punktfunk-scripting/apparmor-confined-seat
+# Lets the runner's pasta enter its own SELinux domain under no_new_privs. See the file's header.
+install -Dm0644 packaging/linux/selinux/punktfunk-pasta-nnp.cil \
+  %{buildroot}%{_datadir}/punktfunk-scripting/selinux/punktfunk-pasta-nnp.cil
 %endif
 
 %if %{with web} || %{with scripting}
@@ -788,6 +805,11 @@ install -Dm0755 "$(command -v bun)" %{buildroot}%{_libexecdir}/punktfunk-bun/bun
 %dir %{_sysconfdir}/apparmor.d
 %config(noreplace) %{_sysconfdir}/apparmor.d/punktfunk-scripting
 %{_prefix}/lib/systemd/user-generators/punktfunk-scripting-apparmor
+%dir %{_prefix}/lib/punktfunk-scripting
+%{_prefix}/lib/punktfunk-scripting/apparmor-confined
+%{_prefix}/lib/punktfunk-scripting/apparmor-confined-seat
+%dir %{_datadir}/punktfunk-scripting/selinux
+%{_datadir}/punktfunk-scripting/selinux/punktfunk-pasta-nnp.cil
 %endif
 
 %if %{with web} || %{with scripting}
@@ -876,6 +898,10 @@ fi
 if command -v apparmor_parser >/dev/null 2>&1 && aa-enabled --quiet 2>/dev/null; then
     apparmor_parser -r -T -W %{_sysconfdir}/apparmor.d/punktfunk-scripting || :
 fi
+# pasta's SELinux domain under the runner's no_new_privs. Keyed on the module name, like post-install.
+if command -v semodule >/dev/null 2>&1 && ! semodule -l 2>/dev/null | grep -qx punktfunk-pasta-nnp; then
+    semodule -i %{_datadir}/punktfunk-scripting/selinux/punktfunk-pasta-nnp.cil || :
+fi
 echo "punktfunk-scripting installed and enabled for all users."
 echo "It runs your automation — game-library sources, scripts in"
 echo "    ~/.config/punktfunk/scripts/  (loose .ts/.js files)"
@@ -883,6 +909,12 @@ echo "and plugins under ~/.config/punktfunk/plugins/."
 echo "It starts with your next login; start it now with:"
 echo "    systemctl --user start punktfunk-scripting"
 echo "Don't want it? systemctl --user mask punktfunk-scripting"
+
+%postun scripting
+# An erase ($1 is 0), not an upgrade, takes the runner's SELinux module with it.
+if [ "$1" -eq 0 ] && command -v semodule >/dev/null 2>&1; then
+    semodule -r punktfunk-pasta-nnp >/dev/null 2>&1 || :
+fi
 %endif
 
 %changelog

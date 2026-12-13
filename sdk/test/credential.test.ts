@@ -11,7 +11,7 @@ import {
 	signedMessage,
 	staticBearer,
 } from "../src/credential.js";
-import { derToRaw, fromBase64, rawToDer } from "../src/ecdsa.js";
+import { derToRaw, fromBase64, rawToDer, wireSignature } from "../src/ecdsa.js";
 import { httpRequest } from "../src/http.js";
 import { connection, type Fetch } from "../src/connection.js";
 
@@ -97,17 +97,28 @@ describe("signedMessage", () => {
 
 describe("ecdsa", () => {
 	it("raw and DER round-trip, including the sign-padding cases", () => {
-		for (const raw of [
-			new Uint8Array(64).fill(0x11),
-			new Uint8Array(64).fill(0xff), // both halves need a pad
-			new Uint8Array(64), // zero
-			Uint8Array.from({ length: 64 }, (_, i) => i), // r starts 0x00, s does not
-		]) {
-			const der = rawToDer(raw);
-			expect(der[0]).toBe(0x30);
-			expect(der[1]).toBe(der.length - 2);
-			expect(Array.from(derToRaw(der))).toEqual(Array.from(raw));
+		for (const size of [32, 48]) {
+			for (const raw of [
+				new Uint8Array(2 * size).fill(0x11),
+				new Uint8Array(2 * size).fill(0xff), // both halves need a pad
+				new Uint8Array(2 * size), // zero
+				Uint8Array.from({ length: 2 * size }, (_, i) => i), // r starts 0x00, s does not
+			]) {
+				const der = rawToDer(raw);
+				expect(der[0]).toBe(0x30);
+				expect(der[1]).toBe(der.length - 2);
+				expect(Array.from(derToRaw(der, size))).toEqual(Array.from(raw));
+			}
 		}
+		// A P-384 integer does not fit a P-256 signature.
+		expect(() => derToRaw(rawToDer(new Uint8Array(96).fill(0x11)))).toThrow();
+		expect(() => rawToDer(new Uint8Array(65))).toThrow();
+	});
+
+	it("sends ECDSA as DER and an ML-DSA signature as it is", () => {
+		expect(wireSignature(new Uint8Array(96).fill(0x11))[0]).toBe(0x30);
+		const mldsa = new Uint8Array(4627).fill(0x11);
+		expect(wireSignature(mldsa)).toBe(mldsa);
 	});
 });
 
@@ -132,6 +143,124 @@ describe("deviceKey", () => {
 		const headers = await Promise.all([cred.header(), cred.header(), cred.header()]);
 		expect(new Set(headers).size).toBe(1);
 		expect(host.calls().filter((c) => c.endsWith("/token"))).toHaveLength(1);
+	});
+
+	it("offers the next key signed over the same message, and says when the host kept it", async () => {
+		const sent: Record<string, unknown>[] = [];
+		const signer = recordingSigner();
+		const next: Signer = {
+			spki: () => Promise.resolve("bmV4dA=="), // "next"
+			sign: () => Promise.resolve(new Uint8Array(96).fill(0x22)),
+		};
+		let kept = 0;
+		const cred = deviceKey({
+			url: "https://h",
+			hostFingerprint: "cd".repeat(32),
+			signer,
+			next,
+			onNextKey: () => kept++,
+			fetch: async (i, init) => {
+				if (String(i).endsWith("/challenge")) return Response.json({ nonce: "ab".repeat(32) });
+				sent.push(JSON.parse(String(init?.body)));
+				return Response.json({ token: "t", expires_at: 0, fingerprint: "fp", next_key: true });
+			},
+		});
+		await cred.header();
+		const offer = sent[0]?.next_key as { device_key: string; signature: string };
+		expect(offer.device_key).toBe("bmV4dA==");
+		expect(Array.from(derToRaw(fromBase64(offer.signature), 48))).toEqual(Array(96).fill(0x22));
+		expect(Array.from(signer.signed[0]!)).toEqual(Array.from(signedMessage("cd".repeat(32), "ab".repeat(32))));
+		expect(kept).toBe(1);
+
+		// The next exchange signs with the kept key alone.
+		cred.invalidate();
+		await cred.header();
+		expect(sent[1]?.device_key).toBe("bmV4dA==");
+		expect(sent[1]?.next_key).toBeUndefined();
+		expect(signer.signed).toHaveLength(1);
+		expect(kept).toBe(1);
+	});
+
+	it("signs with the offered key once the host says the device moved to it", async () => {
+		const sent: Record<string, unknown>[] = [];
+		const next: Signer = {
+			spki: () => Promise.resolve("bmV4dA=="), // "next"
+			sign: () => Promise.resolve(new Uint8Array(96).fill(0x22)),
+		};
+		let kept = 0;
+		const cred = deviceKey({
+			url: "https://h",
+			hostFingerprint: "cd".repeat(32),
+			signer: recordingSigner(),
+			next,
+			onNextKey: () => kept++,
+			fetch: async (i, init) => {
+				if (String(i).endsWith("/challenge")) return Response.json({ nonce: "ab".repeat(32) });
+				const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+				sent.push(body);
+				if (body.device_key !== "bmV4dA==") {
+					return Response.json({ error: "moved", code: "device_key_moved" }, { status: 401 });
+				}
+				return Response.json({ token: "t", expires_at: 0, fingerprint: "fp" });
+			},
+		});
+		expect(await cred.header()).toBe("Bearer t");
+		expect(sent.map((s) => s.device_key)).toEqual(["c3BraQ==", "bmV4dA=="]);
+		expect(sent[1]?.next_key).toBeUndefined();
+		expect(kept).toBe(1);
+	});
+
+	it("keeps the moved answer when the offered key is refused without a code", async () => {
+		const next: Signer = {
+			spki: () => Promise.resolve("bmV4dA=="),
+			sign: () => Promise.resolve(new Uint8Array(96).fill(0x22)),
+		};
+		const cred = deviceKey({
+			url: "https://h",
+			hostFingerprint: "cd".repeat(32),
+			signer: recordingSigner(),
+			next,
+			fetch: async (i, init) => {
+				if (String(i).endsWith("/challenge")) return Response.json({ nonce: "ab".repeat(32) });
+				const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+				if (body.device_key !== "bmV4dA==") {
+					return Response.json({ error: "moved", code: "device_key_moved" }, { status: 401 });
+				}
+				return Response.json({ error: "unknown" }, { status: 401 });
+			},
+		});
+		const refused = await cred.header().catch((e: unknown) => e);
+		expect((refused as DeviceRefused).code).toBe("device_key_moved");
+	});
+
+	it("says why a key that signed correctly is refused, and asks no second time", async () => {
+		let tokens = 0;
+		const cred = deviceKey({
+			url: "https://h",
+			hostFingerprint: "cd".repeat(32),
+			signer: recordingSigner(),
+			fetch: async (i) => {
+				if (String(i).endsWith("/challenge")) return Response.json({ nonce: "ab".repeat(32) });
+				tokens++;
+				return Response.json({ error: "ended", code: "device_access_expired" }, { status: 401 });
+			},
+		});
+		const refused = await cred.header().catch((e: unknown) => e);
+		expect(refused).toBeInstanceOf(DeviceRefused);
+		expect((refused as DeviceRefused).code).toBe("device_access_expired");
+		expect(tokens).toBe(1);
+	});
+
+	it("asks once more when the host lost the nonce", async () => {
+		const host = stubHost();
+		let challenges = 0;
+		const cred = deviceKey({ url: "https://h", hostFingerprint: "cd".repeat(32), signer: recordingSigner(), fetch: async (i, init) => {
+			// The first nonce is one the host never issued, as after its restart.
+			if (String(i).endsWith("/challenge") && challenges++ === 0) return Response.json({ nonce: "ff".repeat(32) });
+			return host.fetch(i, init);
+		} });
+		expect(await cred.header()).toMatch(/^Bearer tok-/);
+		expect(challenges).toBe(2);
 	});
 
 	it("surfaces a refusal as DeviceRefused with the host's message", async () => {

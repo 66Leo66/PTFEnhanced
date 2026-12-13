@@ -8,7 +8,7 @@
 //! [`serve_https`] attaches [`PeerCertFingerprint`]; nvhttp/mgmt handlers
 //! reject unpinned callers (Apollo's post-handshake `get_verified_cert`).
 //!
-//! [`spki_p256_point`] and [`sha256`] are the device-key helpers the browser plane and the
+//! [`DeviceKey`] and [`sha256`] are the device-key helpers the browser plane and the
 //! management API share.
 
 use anyhow::{Context, Result};
@@ -27,6 +27,11 @@ use std::sync::Arc;
 /// browser (bearer token). Handlers authorize against the paired store.
 #[derive(Clone)]
 pub(crate) struct PeerCertFingerprint(pub Option<String>);
+
+/// The key type of the peer client cert, beside [`PeerCertFingerprint`]. `None` with no cert or
+/// one of no device-key type.
+#[derive(Clone, Copy)]
+pub(crate) struct PeerCertKey(pub Option<KeyAlgorithm>);
 
 /// TCP source of an HTTPS request. `/launch` records which paired client
 /// owns the session so the unauthenticated RTSP/UDP media plane can bind
@@ -241,15 +246,7 @@ async fn serve_listener(
                             tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, tcp.peek(&mut first)).await;
                         match peeked {
                             Ok(Ok(1)) if first[0] != TLS_HANDSHAKE => {
-                                serve_conn(
-                                    tcp,
-                                    plain,
-                                    PeerCertFingerprint(None),
-                                    PeerAddr(peer),
-                                    local,
-                                    None,
-                                )
-                                .await;
+                                serve_conn(tcp, plain, None, PeerAddr(peer), local, None).await;
                                 return;
                             }
                             Ok(Ok(1)) => {}
@@ -266,38 +263,15 @@ async fn serve_listener(
                             // bailing on the self-signed cert) — not fatal.
                             _ => return,
                         };
-                    // Verifier accepts any well-formed cert; handlers authorize by fingerprint.
-                    let fp = tls_stream
+                    let cert = tls_stream
                         .get_ref()
                         .1
                         .peer_certificates()
                         .and_then(|c| c.first())
-                        .map(|c| {
-                            hex::encode(punktfunk_core::quic::endpoint::cert_fingerprint(
-                                c.as_ref(),
-                            ))
-                        });
-                    serve_conn(
-                        tls_stream,
-                        app,
-                        PeerCertFingerprint(fp),
-                        PeerAddr(peer),
-                        local,
-                        None,
-                    )
-                    .await;
+                        .map(|c| c.clone().into_owned());
+                    serve_conn(tls_stream, app, cert, PeerAddr(peer), local, None).await;
                 }
-                None => {
-                    serve_conn(
-                        tcp,
-                        app,
-                        PeerCertFingerprint(None),
-                        PeerAddr(peer),
-                        local,
-                        None,
-                    )
-                    .await
-                }
+                None => serve_conn(tcp, app, None, PeerAddr(peer), local, None).await,
             }
         });
     }
@@ -385,7 +359,7 @@ impl hyper::body::Body for QuietBody {
 pub(crate) async fn serve_conn<S>(
     stream: S,
     app: Router,
-    fp: PeerCertFingerprint,
+    cert: Option<CertificateDer<'static>>,
     addr: PeerAddr,
     local: Option<LocalAddr>,
     pipe_plugin: Option<PipePlugin>,
@@ -396,7 +370,7 @@ pub(crate) async fn serve_conn<S>(
         HEADER_READ_TIMEOUT,
         stream,
         app,
-        fp,
+        cert,
         addr,
         local,
         pipe_plugin,
@@ -412,7 +386,7 @@ async fn serve_conn_within<S>(
     quiet: std::time::Duration,
     stream: S,
     app: Router,
-    fp: PeerCertFingerprint,
+    cert: Option<CertificateDer<'static>>,
     addr: PeerAddr,
     local: Option<LocalAddr>,
     pipe_plugin: Option<PipePlugin>,
@@ -420,6 +394,12 @@ async fn serve_conn_within<S>(
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     use tower::ServiceExt;
+    // Verifier accepts any well-formed cert; handlers authorize by fingerprint.
+    let fp = PeerCertFingerprint(
+        cert.as_ref()
+            .map(|c| hex::encode(punktfunk_core::quic::endpoint::cert_fingerprint(c))),
+    );
+    let key = PeerCertKey(cert.as_ref().and_then(|c| cert_key_algorithm(c)));
     // Requests in flight. This end outlives `conn`, so `busy` never reads a closed channel.
     let (open, mut busy) = tokio::sync::watch::channel(0usize);
     let counted = open.clone();
@@ -438,6 +418,7 @@ async fn serve_conn_within<S>(
                 })
             });
             req.extensions_mut().insert(fp);
+            req.extensions_mut().insert(key);
             req.extensions_mut().insert(addr);
             if let Some(local) = local {
                 req.extensions_mut().insert(local);
@@ -617,7 +598,7 @@ mod governed_tests {
     async fn the_management_api_multiplexes_a_burst_over_http2() {
         punktfunk_core::tls::install_default_provider();
         let id = crate::identity::ephemeral().unwrap();
-        let server_tls = server_config_optional_client(&id.cert_pem, &id.key_pem).unwrap();
+        let server_tls = server_config_optional_client(id.certs().unwrap()).unwrap();
         let (client_io, server_io) = tokio::io::duplex(1 << 16);
         let app = Router::new().route("/", get(|| async { "ok" }));
         tokio::spawn(async move {
@@ -626,7 +607,7 @@ mod governed_tests {
                 .await
                 .unwrap();
             let peer = PeerAddr("127.0.0.1:1".parse().unwrap());
-            serve_conn(tls, app, PeerCertFingerprint(None), peer, None, None).await;
+            serve_conn(tls, app, None, peer, None, None).await;
         });
 
         let mut client = rustls::ClientConfig::builder()
@@ -667,7 +648,7 @@ mod governed_tests {
     async fn plain_http_on_the_tls_port_reaches_the_plain_router_only_where_offered() {
         punktfunk_core::tls::install_default_provider();
         let id = crate::identity::ephemeral().unwrap();
-        let server_tls = server_config_optional_client(&id.cert_pem, &id.key_pem).unwrap();
+        let server_tls = server_config_optional_client(id.certs().unwrap()).unwrap();
         let secure = Router::new().route("/", get(|| async { "over tls" }));
         let plain = Router::new()
             .route("/api/v1/webtransport", get(|| async { "the plane" }))
@@ -735,7 +716,7 @@ mod governed_tests {
         let served = tokio::spawn(serve_conn(
             server,
             app,
-            PeerCertFingerprint(None),
+            None,
             PeerAddr("127.0.0.1:1234".parse().unwrap()),
             None,
             None,
@@ -774,7 +755,7 @@ mod governed_tests {
                 limit,
                 io,
                 app.clone(),
-                PeerCertFingerprint(None),
+                None,
                 peer,
                 None,
                 None,
@@ -818,7 +799,7 @@ mod governed_tests {
                 limit,
                 io,
                 app.clone(),
-                PeerCertFingerprint(None),
+                None,
                 peer,
                 None,
                 None,
@@ -899,13 +880,7 @@ mod governed_tests {
         let (client_io, server_io) = tokio::io::duplex(1 << 16);
         let peer = PeerAddr("127.0.0.1:1".parse().unwrap());
         let served = tokio::spawn(serve_conn_within(
-            limit,
-            server_io,
-            app,
-            PeerCertFingerprint(None),
-            peer,
-            None,
-            None,
+            limit, server_io, app, None, peer, None, None,
         ));
         let (h2, connection) = h2::client::handshake(client_io).await.unwrap();
         tokio::spawn(connection);
@@ -951,13 +926,7 @@ mod governed_tests {
                 let (client_io, server_io) = tokio::io::duplex(1 << 16);
                 let peer = PeerAddr("127.0.0.1:1".parse().unwrap());
                 let served = tokio::spawn(serve_conn_within(
-                    limit,
-                    server_io,
-                    app,
-                    PeerCertFingerprint(None),
-                    peer,
-                    None,
-                    None,
+                    limit, server_io, app, None, peer, None, None,
                 ));
                 let (h2, connection) = h2::client::Builder::new()
                     .initial_window_size(window)
@@ -1183,34 +1152,41 @@ fn accept_legacy_moonlight_cert(
 /// client cert is mandatory.
 #[cfg_attr(not(feature = "gamestream"), allow(dead_code, reason = "compat plane"))]
 pub fn server_config(cert_pem: &str, key_pem: &str) -> Result<Arc<ServerConfig>> {
-    build_server_config(cert_pem, key_pem, true)
-}
-
-/// Like [`server_config`] but the client cert is optional — a certless
-/// peer (browser + bearer token) still completes the handshake. Mgmt
-/// API: paired clients present a cert; everyone else falls back to the token.
-///
-/// Offers HTTP/2. Over HTTP/1.1 a library screen spends one connection per cover, and past
-/// `MAX_CONNS_PER_IP` the acceptor drops the rest — the covers that never load.
-pub fn server_config_optional_client(cert_pem: &str, key_pem: &str) -> Result<Arc<ServerConfig>> {
-    let mut config = Arc::unwrap_or_clone(build_server_config(cert_pem, key_pem, false)?);
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(Arc::new(config))
-}
-
-fn build_server_config(
-    cert_pem: &str,
-    key_pem: &str,
-    mandatory: bool,
-) -> Result<Arc<ServerConfig>> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = punktfunk_core::tls::peer_provider();
     // rustls-pki-types `PemObject` (same path as punktfunk-core/src/quic/endpoint.rs) so
     // we don't pull the unmaintained `rustls-pemfile`.
     let certs = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .collect::<std::result::Result<Vec<_>, _>>()
         .context("parse host cert PEM")?;
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).context("parse host key PEM")?;
+    let certified = rustls::sign::CertifiedKey::from_der(certs, key, &provider)
+        .context("rustls server cert")?;
+    build_server_config(
+        Arc::new(rustls::sign::SingleCertAndKey::from(certified)),
+        true,
+    )
+}
 
+/// Like [`server_config`] but the client cert is optional — a certless
+/// peer (browser + bearer token) still completes the handshake. Mgmt
+/// API: paired clients present a cert; everyone else falls back to the token.
+/// Serves the host's two certificates as the QUIC plane does.
+///
+/// Offers HTTP/2. Over HTTP/1.1 a library screen spends one connection per cover, and past
+/// `MAX_CONNS_PER_IP` the acceptor drops the rest — the covers that never load.
+pub fn server_config_optional_client(
+    certs: Arc<punktfunk_core::tls::HostCerts>,
+) -> Result<Arc<ServerConfig>> {
+    let mut config = Arc::unwrap_or_clone(build_server_config(certs, false)?);
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
+fn build_server_config(
+    certs: Arc<dyn rustls::server::ResolvesServerCert>,
+    mandatory: bool,
+) -> Result<Arc<ServerConfig>> {
+    let provider = Arc::new(punktfunk_core::tls::peer_provider());
     let verifier = Arc::new(AcceptAnyClientCert {
         provider: provider.clone(),
         mandatory,
@@ -1219,23 +1195,100 @@ fn build_server_config(
         .with_safe_default_protocol_versions()
         .context("rustls protocol versions")?
         .with_client_cert_verifier(verifier)
-        .with_single_cert(certs, key)
-        .context("rustls server cert")?;
+        .with_cert_resolver(certs);
     Ok(Arc::new(config))
 }
 
-/// The 65-byte uncompressed point inside a P-256 SPKI.
-///
-/// Every P-256 SPKI starts with the same 26-byte header — the SEQUENCE, the two OIDs and the BIT
-/// STRING tag are all fixed by the key type — so matching it whole both locates the point and
-/// rejects any other key type, which is what we want: the verifier is P-256 only.
-pub(crate) fn spki_p256_point(spki: &[u8]) -> Option<&[u8]> {
-    const P256_SPKI_HEADER: [u8; 26] = [
-        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
-        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
-    ];
-    let (head, point) = spki.split_at_checked(P256_SPKI_HEADER.len())?;
-    (head == P256_SPKI_HEADER && point.len() == 65 && point[0] == 0x04).then_some(point)
+/// The algorithm of a device's certificate or a browser's device key. Its id in the store and
+/// the API is the lowercase variant name: `p256`, `p384`, `mldsa87`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum KeyAlgorithm {
+    P256,
+    P384,
+    MlDsa87,
+}
+
+impl KeyAlgorithm {
+    const ALL: [KeyAlgorithm; 3] = [Self::P256, Self::P384, Self::MlDsa87];
+
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::P256 => "p256",
+            Self::P384 => "p384",
+            Self::MlDsa87 => "mldsa87",
+        }
+    }
+
+    /// The algorithm a stored id names. `None` for an id this host does not know.
+    pub(crate) fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.id() == id)
+    }
+
+    /// Every SPKI of this algorithm starts with these bytes. The SEQUENCE, the OIDs and the BIT
+    /// STRING tag are fixed by the key type, and so is the length of the key after them.
+    fn spki_header(self) -> (&'static [u8], usize) {
+        const P256: [u8; 26] = [
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+            0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+        ];
+        const P384: [u8; 23] = [
+            0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+            0x05, 0x2b, 0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00,
+        ];
+        const MLDSA87: [u8; 22] = [
+            0x30, 0x82, 0x0a, 0x32, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03,
+            0x04, 0x03, 0x13, 0x03, 0x82, 0x0a, 0x21, 0x00,
+        ];
+        match self {
+            Self::P256 => (&P256, 65),
+            Self::P384 => (&P384, 97),
+            Self::MlDsa87 => (&MLDSA87, 2592),
+        }
+    }
+}
+
+/// The algorithm of the key in an X.509 certificate, of the device-key types only.
+pub(crate) fn cert_key_algorithm(der: &[u8]) -> Option<KeyAlgorithm> {
+    let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
+    DeviceKey::parse(cert.public_key().raw).map(|k| k.alg)
+}
+
+/// A browser's device key: its algorithm, and the public key inside its SPKI.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DeviceKey<'a> {
+    pub(crate) alg: KeyAlgorithm,
+    key: &'a [u8],
+}
+
+impl<'a> DeviceKey<'a> {
+    /// The key in a P-256, P-384 or ML-DSA-87 SPKI, or `None` for anything else.
+    ///
+    /// Each algorithm's SPKI is one fixed shape, so matching its header whole and the length
+    /// after it locates the key exactly and refuses every other key type, a truncated SPKI and
+    /// a trailing byte. An ECDSA point must be uncompressed.
+    pub(crate) fn parse(spki: &'a [u8]) -> Option<Self> {
+        KeyAlgorithm::ALL.into_iter().find_map(|alg| {
+            let (header, len) = alg.spki_header();
+            let key = spki.strip_prefix(header)?;
+            let point = alg != KeyAlgorithm::MlDsa87;
+            (key.len() == len && (!point || key[0] == 0x04)).then_some(DeviceKey { alg, key })
+        })
+    }
+
+    /// Whether `sig` is this key's signature over `msg`: ECDSA in ASN.1 DER, P-256 with SHA-256
+    /// and P-384 with SHA-384, or ML-DSA-87 with an empty context.
+    pub(crate) fn verifies(&self, msg: &[u8], sig: &[u8]) -> bool {
+        use aws_lc_rs::signature::{self, UnparsedPublicKey, VerificationAlgorithm};
+        let alg: &dyn VerificationAlgorithm = match self.alg {
+            KeyAlgorithm::P256 => &signature::ECDSA_P256_SHA256_ASN1,
+            KeyAlgorithm::P384 => &signature::ECDSA_P384_SHA384_ASN1,
+            KeyAlgorithm::MlDsa87 => &signature::ML_DSA_87,
+        };
+        UnparsedPublicKey::new(alg, self.key)
+            .verify(msg, sig)
+            .is_ok()
+    }
 }
 
 /// SHA-256 of `bytes`: a certificate DER, a device-key SPKI or a PEM body. The browser plane and
@@ -1248,27 +1301,68 @@ pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcgen::{KeyPair, PublicKeyData as _, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384};
+    use rcgen::{KeyPair, PublicKeyData as _, SigningKey as _};
 
-    /// A P-256 SPKI is a fixed shape, so locating the point is exact rather than a guess — and
-    /// anything that is not one has to be refused, not misread.
+    /// Each device key type is one fixed SPKI shape, so locating the key is exact rather than a
+    /// guess — and anything that is not one of them has to be refused, not misread.
     #[test]
-    fn only_a_p256_spki_yields_a_key() {
-        let p256 = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-        let spki = p256.subject_public_key_info();
-        let point = spki_p256_point(&spki).expect("a P-256 SPKI has a point");
-        assert_eq!(point.len(), 65);
-        assert_eq!(point[0], 0x04, "uncompressed");
+    fn only_a_p256_p384_or_mldsa87_spki_yields_a_key() {
+        for (alg, want, len) in [
+            (&rcgen::PKCS_ECDSA_P256_SHA256, KeyAlgorithm::P256, 65),
+            (&rcgen::PKCS_ECDSA_P384_SHA384, KeyAlgorithm::P384, 97),
+            (&rcgen::PKCS_ML_DSA_87, KeyAlgorithm::MlDsa87, 2592),
+        ] {
+            let pair = KeyPair::generate_for(alg).unwrap();
+            let spki = pair.subject_public_key_info();
+            let key = DeviceKey::parse(&spki).expect("a device key SPKI");
+            assert_eq!((key.alg, key.key.len()), (want, len));
+            assert_eq!(KeyAlgorithm::from_id(want.id()), Some(want));
+            assert!(
+                DeviceKey::parse(&spki[..spki.len() - 1]).is_none(),
+                "truncated"
+            );
+            let mut trailing = spki.clone();
+            trailing.push(0);
+            assert!(DeviceKey::parse(&trailing).is_none(), "over-long");
 
-        let p384 = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
-        assert!(spki_p256_point(&p384.subject_public_key_info()).is_none());
-        assert!(spki_p256_point(&[]).is_none());
-        assert!(
-            spki_p256_point(&spki[..spki.len() - 1]).is_none(),
-            "truncated"
-        );
-        let mut trailing = spki.clone();
-        trailing.push(0);
-        assert!(spki_p256_point(&trailing).is_none(), "over-long");
+            let sig = pair.sign(b"message").unwrap();
+            assert!(key.verifies(b"message", &sig));
+            assert!(!key.verifies(b"other", &sig));
+        }
+        let p521 = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P521_SHA512).unwrap();
+        assert!(DeviceKey::parse(&p521.subject_public_key_info()).is_none());
+        let ed = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        assert!(DeviceKey::parse(&ed.subject_public_key_info()).is_none());
+        assert!(DeviceKey::parse(&[]).is_none());
+        assert_eq!(KeyAlgorithm::from_id("p521"), None);
+    }
+
+    /// Keys and signatures as a browser's WebCrypto makes them (Node 26 `crypto.subtle`), with
+    /// the SDK's `wireSignature` turning ECDSA's raw `r || s` into DER, over the message a device
+    /// signs: the context, a 32-byte binding of `0x11` and a nonce of `0x22`.
+    #[test]
+    fn a_webcrypto_device_signature_verifies() {
+        use base64::Engine as _;
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/device-key-interop.json")).unwrap();
+        let msg = punktfunk_core::quic::auth_signed_message(&[0x11; 32], &[0x22; 32]);
+        let b64 = |v: &serde_json::Value| {
+            base64::engine::general_purpose::STANDARD
+                .decode(v.as_str().unwrap())
+                .unwrap()
+        };
+        for (name, alg) in [
+            ("p384", KeyAlgorithm::P384),
+            ("mldsa87", KeyAlgorithm::MlDsa87),
+        ] {
+            let (spki, sig) = (
+                b64(&vectors[name]["spki"]),
+                b64(&vectors[name]["signature"]),
+            );
+            let key = DeviceKey::parse(&spki).unwrap();
+            assert_eq!(key.alg, alg);
+            assert!(key.verifies(&msg, &sig), "{name}");
+            assert!(!key.verifies(b"other bytes", &sig), "{name}");
+        }
     }
 }

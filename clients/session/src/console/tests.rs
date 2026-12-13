@@ -27,12 +27,22 @@ fn advert(name: &str, addr: &str, fp_hex: &str) -> discovery::DiscoveredHost {
         addr: addr.into(),
         port: 9777,
         fp_hex: fp_hex.into(),
+        pq_hex: String::new(),
         pair: "optional".into(),
         mgmt_port: None,
         mac: Vec::new(),
         os: String::new(),
         wire: Vec::new(),
     }
+}
+
+/// `list` folded as the browse folds it.
+fn adverts(list: Vec<discovery::DiscoveredHost>) -> discovery::Adverts {
+    let mut folded = discovery::Adverts::default();
+    for a in list {
+        discovery::fold(&mut folded, discovery::DiscoveryEvent::Resolved(a));
+    }
+    folded
 }
 
 fn preset(name: &str) -> StreamPreset {
@@ -45,22 +55,18 @@ fn preset(name: &str) -> StreamPreset {
 fn rows_of(
     hosts: Vec<trust::KnownHost>,
     catalog: &PresetsFile,
-    adverts: Vec<discovery::DiscoveredHost>,
+    list: Vec<discovery::DiscoveredHost>,
     up: &[&str],
     seed: Option<&HostRow>,
 ) -> Vec<HostRow> {
-    let discovered = adverts
-        .into_iter()
-        .map(|a| (a.fullname.clone(), a))
-        .collect();
-    let probed = up.iter().map(|k| (k.to_string(), true)).collect();
     build_rows(
         &trust::KnownHosts { hosts },
         catalog,
-        &discovered,
-        &probed,
+        &adverts(list),
+        |key| up.contains(&key.as_str()),
         seed,
         |_| false,
+        true,
     )
 }
 
@@ -136,6 +142,30 @@ fn a_saved_host_that_moved_is_not_listed_twice() {
     assert_eq!(r.len(), 1);
 }
 
+/// A host that advertises under a second mDNS instance name (a conflict suffix) is still one
+/// host key, and one row.
+#[test]
+fn one_host_under_two_instance_names() {
+    let mut svc = service(&LibraryShared::default());
+    for name in ["Den", "Den (2)"] {
+        let den = discovery::DiscoveredHost {
+            fullname: format!("{name}._punktfunk._udp.local."),
+            ..advert("Den", "10.0.0.5", &fp('c'))
+        };
+        svc.on_discovery(discovery::DiscoveryEvent::Resolved(den));
+    }
+    let r = build_rows(
+        &trust::KnownHosts::default(),
+        &PresetsFile::default(),
+        &svc.discovered,
+        |_| false,
+        None,
+        |_| false,
+        true,
+    );
+    assert_eq!(r.len(), 1);
+}
+
 #[test]
 fn discovered_hosts_follow_the_saved_ones_sorted_by_name() {
     let r = rows(
@@ -193,17 +223,51 @@ fn this_devices_own_host_is_marked_and_never_woken() {
             hosts: vec![asleep, saved("Den", "10.0.0.3", &fp('b'))],
         },
         &PresetsFile::default(),
-        &[advert("Box", "10.0.0.9", &found)]
-            .into_iter()
-            .map(|a| (a.fullname.clone(), a))
-            .collect(),
-        &HashMap::new(),
+        &adverts(vec![advert("Box", "10.0.0.9", &found)]),
+        |_| false,
         None,
         |fp_hex| fp_hex == here || fp_hex == found,
+        true,
     );
     assert_eq!(
         r.iter().map(|r| (r.local, r.can_wake)).collect::<Vec<_>>(),
         [(true, false), (false, false), (true, false)]
+    );
+}
+
+/// A sleeping saved host with a MAC can be woken whatever Auto-wake says, so the menu's Wake
+/// stays; with the setting off its row says so, and OK on it dials.
+#[test]
+fn a_row_says_when_auto_wake_is_off() {
+    let asleep = trust::KnownHost {
+        mac: vec!["aa:bb:cc:dd:ee:ff".into()],
+        ..saved("Desk", "10.0.0.2", &fp('a'))
+    };
+    let row = |auto_wake| {
+        let known = trust::KnownHosts {
+            hosts: vec![asleep.clone()],
+        };
+        let catalog = PresetsFile::default();
+        let none = adverts(vec![]);
+        build_rows(
+            &known,
+            &catalog,
+            &none,
+            |_| false,
+            None,
+            |_| false,
+            auto_wake,
+        )
+        .remove(0)
+    };
+    let (on, off) = (row(true), row(false));
+    assert_eq!(
+        (on.can_wake, on.auto_wake_off, on.wakes_on_ok()),
+        (true, false, true)
+    );
+    assert_eq!(
+        (off.can_wake, off.auto_wake_off, off.wakes_on_ok()),
+        (true, true, false)
     );
 }
 
@@ -285,37 +349,22 @@ fn a_seed_stays_until_the_store_or_an_advert_covers_it() {
     assert!(!advertised[0].saved);
 }
 
-/// A row key names a pinned record by its fingerprint and a placeholder by `addr:port`; a
-/// pinned record at that address is another identity. A card's key carries its preset past
-/// a NUL, which the lookup drops.
-#[test]
-fn a_row_key_finds_its_record() {
-    let known = trust::KnownHosts {
-        hosts: vec![
-            saved("Pinned", "10.0.0.2", &fp('a')),
-            saved("Typed", "10.0.0.2", ""),
-            saved("Other", "10.0.0.3", &fp('b')),
-        ],
-    };
-    assert_eq!(index_for_key(&known, &fp('a')), Some(0));
-    assert_eq!(index_for_key(&known, "10.0.0.2:9777"), Some(1));
-    assert_eq!(
-        index_for_key(&known, &pinned_key(&fp('b'), "night")),
-        Some(2)
-    );
-    assert_eq!(index_for_key(&known, "10.0.0.3:9777"), None);
-    assert_eq!(index_for_key(&known, &fp('c')), None);
-}
-
 /// The rows every client builds from its saved and discovered hosts, from the vector file the
 /// Apple and Android producers replay: store order, pins, advert fallbacks, a dual-boot
-/// neighbour.
+/// neighbour, Auto-wake off, this device's own host. Each expected row names every field a row
+/// builder derives; a field a host's later answer fills is not one.
 #[test]
 fn the_shared_host_row_vectors_agree() {
     let raw = include_str!("../../../shared/host-row-vectors.json");
     let file: serde_json::Value = serde_json::from_str(raw).expect("vector file parses");
     let cases = file["cases"].as_array().expect("cases");
     assert!(!cases.is_empty());
+    let answered = ["running", "actions", "screens"];
+    let row = serde_json::to_value(HostRow::default()).unwrap();
+    let derived: std::collections::BTreeSet<&str> = (row.as_object().unwrap().keys())
+        .map(String::as_str)
+        .filter(|k| !answered.contains(k))
+        .collect();
     let text = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap().to_string();
     let texts = |v: &serde_json::Value| -> Vec<String> {
         v.as_array()
@@ -342,15 +391,21 @@ fn the_shared_host_row_vectors_agree() {
             .iter()
             .map(|h| trust::KnownHost {
                 id: Some(text(h, "id")),
+                paired: h["paired"].as_bool().unwrap(),
                 mac: texts(&h["mac"]),
                 os: text(h, "os"),
                 mgmt_port: h["mgmt_port"].as_u64().map(|p| p as u16),
                 last_used: h["last_used"].as_u64(),
                 pinned_presets: texts(&h["pins"]),
+                clipboard_sync: h["clipboard"].as_bool().unwrap(),
+                keep_addr: h["keep_addr"].as_bool().unwrap(),
+                preset_id: h["preset"].as_str().map(String::from),
+                game_presets: serde_json::from_value(h["game_presets"].clone()).unwrap(),
+                profile: serde_json::from_value(h["profile"].clone()).unwrap(),
                 ..saved(&text(h, "name"), &text(h, "addr"), &text(h, "fp"))
             })
             .collect();
-        let adverts = case["discovered"]
+        let found = case["discovered"]
             .as_array()
             .unwrap()
             .iter()
@@ -385,30 +440,33 @@ fn the_shared_host_row_vectors_agree() {
                 .iter()
                 .map(|d| key_of(&text(d, "fp"), &text(d, "addr"))),
         );
-        let up: Vec<&str> = up.iter().map(String::as_str).collect();
-        let got = rows_of(hosts, &catalog, adverts, &up, None);
+        let here = case["here"].as_str();
+        let got = build_rows(
+            &trust::KnownHosts { hosts },
+            &catalog,
+            &adverts(found),
+            |key| up.iter().any(|u| u == key.as_str()),
+            None,
+            |fp| here == Some(fp),
+            case["auto_wake"].as_bool().unwrap(),
+        );
 
         let want = case["rows"].as_array().unwrap();
         assert_eq!(got.len(), want.len(), "{name} row count");
         for (i, (got, want)) in got.iter().zip(want).enumerate() {
             let at = format!("{name} row {i}");
-            assert_eq!(got.key, want["key"].as_str().unwrap(), "{at} key");
-            assert_eq!(got.saved, want["saved"].as_bool().unwrap(), "{at} saved");
-            assert_eq!(got.online, want["online"].as_bool().unwrap(), "{at} online");
-            assert_eq!(
-                got.can_wake,
-                want["can_wake"].as_bool().unwrap(),
-                "{at} can_wake"
-            );
-            assert_eq!(
-                u64::from(got.mgmt_port),
-                want["mgmt_port"].as_u64().unwrap(),
-                "{at} mgmt"
-            );
-            assert_eq!(got.os, want["os"].as_str().unwrap(), "{at} os");
-            assert_eq!(got.last_used, want["last_used"].as_u64(), "{at} last_used");
-            let pin = got.pin.as_ref().map(|p| p.id.as_str());
-            assert_eq!(pin, want["pin"].as_str(), "{at} pin");
+            let want = want.as_object().unwrap();
+            let named: std::collections::BTreeSet<&str> = want.keys().map(String::as_str).collect();
+            assert_eq!(named, derived, "{at} names every derived field");
+            let got = serde_json::to_value(got).unwrap();
+            for (k, w) in want {
+                // A preset chip is named by its id.
+                let g = match k.as_str() {
+                    "pin" | "bound_preset" => got[k].get("id").cloned().unwrap_or_default(),
+                    _ => got[k].clone(),
+                };
+                assert_eq!(&g, w, "{at} {k}");
+            }
         }
     }
 }
@@ -423,12 +481,14 @@ fn service(library: &LibraryShared) -> ServiceState {
         bus: pf_console_ui::ConsoleBus::default(),
         identity: punktfunk_core::quic::endpoint::generate_identity().expect("identity"),
         seed: None,
-        discovered: HashMap::new(),
-        probed: Arc::default(),
+        discovered: discovery::Adverts::default(),
+        swept: Arc::default(),
         probe_inflight: Arc::default(),
         last_probe: Some(Instant::now()),
         wake_cancel: None,
+        woken: WokenSlot::default(),
         pair_gen: Arc::default(),
+        pair_cancel: None,
         rescan: None,
         stores: Stores::default(),
         learn_due: false,
@@ -584,6 +644,36 @@ fn a_library_fetch_a_newer_fetch_outlived_writes_nothing() {
     });
 }
 
+/// A `CancelPair` sets the withdraw flag of the pairing sent under its key, and no other's.
+#[test]
+fn a_cancel_withdraws_only_its_own_pairing() {
+    let library = LibraryShared::default();
+    let mut svc = service(&library);
+    let at = |epoch| RequestKey {
+        host: fp('a'),
+        epoch,
+    };
+    let (withdrawn, heard) = std::sync::mpsc::channel();
+    svc.run_pairing(at(1), trust::access_error_message, move |_, cancel| {
+        while !cancel.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        withdrawn.send(()).unwrap();
+        Err(punktfunk_core::PunktfunkError::Timeout)
+    });
+    svc.handle(ConsoleCmd::CancelPair { req: at(2) });
+    let wait = Duration::from_millis(200);
+    assert!(
+        heard.recv_timeout(wait).is_err(),
+        "another request's cancel"
+    );
+    svc.handle(ConsoleCmd::CancelPair { req: at(1) });
+    let wait = Duration::from_secs(10);
+    heard
+        .recv_timeout(wait)
+        .expect("its own cancel withdraws it");
+}
+
 /// Where the console opens: an explicit target opens its library when paired and Home seeded
 /// into the list when not; a bare launch follows the start policy, which labels and seeds
 /// nothing; the fake-library hook makes any target paired and, bare, opens the demo host.
@@ -636,6 +726,34 @@ fn the_console_opens_where_the_target_or_the_policy_says() {
     assert!(e.label.is_none() && e.seed.is_none());
 }
 
+/// A woken host's online status reaches the shell one pass after it came: that pass publishes
+/// rows carrying the address the host answered at, and the shell dials the row it names.
+#[test]
+fn a_woken_status_follows_the_rows_that_carry_its_address() {
+    let mut slot = WokenSlot::default();
+    let online = WakeStatus {
+        req: RequestKey {
+            host: fp('a'),
+            epoch: 1,
+        },
+        key: fp('a'),
+        name: "Desk".into(),
+        seconds: 12,
+        timed_out: false,
+        online: true,
+        then_connect: true,
+    };
+    assert_eq!(slot.pass(), (None, false));
+    *slot.from_wake.lock().unwrap() = Some(online.clone());
+    assert_eq!(slot.pass(), (None, true), "the rows go out first");
+    assert_eq!(
+        slot.pass(),
+        (Some(online), false),
+        "the status a pass later"
+    );
+    assert_eq!(slot.pass(), (None, false));
+}
+
 /// The shell's titles keep what the host set for each, so the hold and the settings rows
 /// can say so.
 #[test]
@@ -659,9 +777,29 @@ fn a_pad_reading_names_what_the_input_test_draws() {
     let r = PadReading {
         buttons: wire::BTN_B | wire::BTN_BACK | wire::BTN_PADDLE2,
         axes: [0.0, -1.0, 0.0, 0.0, 0.8, 0.3],
+        ..PadReading::default()
     };
     let s = pad_test_state(r);
     assert_eq!(s.held, ["B", "Back", "L4", "LT"]);
     assert_eq!(s.axes[1], ("LY".to_string(), -1.0));
     assert_eq!(s.axes[5], ("RT".to_string(), 0.3));
+    assert_eq!(s.axes.len(), 6, "no finger, no pad axes");
+}
+
+/// A Steam Controller 2's trackpads: both clicks by their drawn names, a finger as its pad's
+/// axes, and an untouched pad sends none.
+#[test]
+fn a_two_pad_reading_names_both_trackpads() {
+    let r = PadReading {
+        buttons: wire::BTN_TOUCHPAD,
+        left_pad: true,
+        fingers: [None, Some((-0.5, 0.25))],
+        ..PadReading::default()
+    };
+    let s = pad_test_state(r);
+    assert_eq!(s.held, ["Touchpad", "LPad"]);
+    assert_eq!(
+        s.axes[6..],
+        [("LPadX".to_string(), -0.5), ("LPadY".to_string(), 0.25)]
+    );
 }

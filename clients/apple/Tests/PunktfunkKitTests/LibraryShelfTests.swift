@@ -37,6 +37,28 @@ final class LibraryShelfTests: XCTestCase {
             search: search)
     }
 
+    // MARK: - Memo
+
+    func testMemoAnswersAfreshWhenAnyInputChanges() {
+        let memo = LibraryShelf.Memo()
+        let games = [entry("a", "Alpha"), entry("b", "Bravo"), entry("c", "Charlie")]
+        func grid(_ games: [GameEntry], running: Set<String> = []) -> [String] {
+            ids(memo.grid(games, sort: .hostOrder, groupBy: nil, running: running)[0].games)
+        }
+        XCTAssertEqual(grid(games), ["a", "b", "c"])
+        XCTAssertEqual(grid(games), ["a", "b", "c"])
+        XCTAssertEqual(grid(games, running: ["c"]), ["c", "a", "b"])
+        XCTAssertEqual(grid(games + [entry("d", "Delta")]), ["a", "b", "c", "d"])
+        func rows(favorites: Set<String> = [], search: String = "") -> LibraryShelf.Rows {
+            memo.rows(
+                games, sort: .hostOrder, groupBy: nil, running: [], favorites: favorites,
+                search: search)
+        }
+        XCTAssertTrue(rows().favorites.isEmpty)
+        XCTAssertEqual(ids(rows(favorites: ["b"]).favorites), ["b"])
+        XCTAssertEqual(ids(rows(favorites: ["b"], search: "Al").games[0].games), ["a"])
+    }
+
     // MARK: - Rows
 
     func testRecentHoldsPlayedTitlesNewestFirstAtMostTwelve() {
@@ -133,7 +155,7 @@ final class LibraryShelfTests: XCTestCase {
         XCTAssertEqual(waking.servedFromCacheAt, Date(timeIntervalSince1970: 9))
         XCTAssertEqual(waking.staleness, .waking)
 
-        let fetched = reduce(waking, [.fetched([entry("b", "Bravo")]), .status(([], [], nil))])
+        let fetched = reduce(waking, [.fetched([entry("b", "Bravo")], seq: nil), .status(([], [], nil))])
         XCTAssertEqual(ids(fetched.games), ["b"])
         XCTAssertEqual(fetched.staleness, .none)
         XCTAssertFalse(fetched.loading)
@@ -155,20 +177,20 @@ final class LibraryShelfTests: XCTestCase {
         let cached = CachedLibrary(games: [entry("a", "Alpha")], fetchedAt: Date())
         let waking = reduce(loading, [.cached(cached), .waking])
         XCTAssertEqual(waking.artRound, 0)
-        let fetched = reduce(waking, [.fetched([entry("a", "Alpha")])])
+        let fetched = reduce(waking, [.fetched([entry("a", "Alpha")], seq: nil)])
         XCTAssertEqual(fetched.artRound, 1)
         let reloaded = reduce(fetched, [
             .status(([], [], nil)), .cached(cached),
             .failed(.unreachable("timed out"), hadCache: true),
         ])
         XCTAssertEqual(reloaded.artRound, 1)
-        XCTAssertEqual(reduce(reloaded, [.fetched([entry("a", "Alpha")])]).artRound, 2)
+        XCTAssertEqual(reduce(reloaded, [.fetched([entry("a", "Alpha")], seq: nil)]).artRound, 2)
     }
 
     func testAFailureOnAnEmptyShelfSaysWhyAndAFetchClearsIt() {
         let failed = reduce(loading, [.failed(.unauthorized, hadCache: false)])
         XCTAssertEqual(failed.errorText, LibraryLoad.failure(.unauthorized))
-        XCTAssertNil(reduce(failed, [.fetched([entry("a", "Alpha")])]).errorText)
+        XCTAssertNil(reduce(failed, [.fetched([entry("a", "Alpha")], seq: nil)]).errorText)
     }
 
     func testOnlyAnUnreachableHostWithAutoWakeOffIsOfferedAWake() {

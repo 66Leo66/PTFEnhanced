@@ -7,8 +7,9 @@
 //! reach this map (id `0` / auto, upstream).
 //!
 //! Persist path: `<config>/display-identity.json` (migrates
-//! `pf-vdisplay-identity.json`). GNOME cannot rematch a virtual monitor, so
-//! [`ScaleMap`] stores scale under the same [`identity_key`].
+//! `pf-vdisplay-identity.json`). GNOME cannot rematch a virtual monitor and Windows
+//! rematches only an unchanged EDID, so [`ScaleMap`] stores scale under the same
+//! [`identity_key`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -19,10 +20,21 @@ use serde::{Deserialize, Serialize};
 
 /// IddCx `ConnectorIndex` is `< MaxMonitorsSupported` (16). Shared map: `1..=15`.
 const MAX_ID: u32 = 15;
-const RESERVED_CONSOLE_MAX_ID: u32 = 11;
-const FIRST_SEAT_ID: u32 = 12;
 const SEAT_SLOT_ENV: &str = "PUNKTFUNK_SEAT_DISPLAY_SLOT";
 const SEATS_REGISTRY_KEY: &str = r"HKLM\SOFTWARE\Punktfunk\Seats";
+
+/// The highest connector the console host keeps beside seats on a box whose seat limit is
+/// `seat_limit`: the one below the lowest slot that limit gives a seat
+/// ([`pf_paths::seat::seat_slots`]).
+fn console_max_id(seat_limit: usize) -> u32 {
+    let lowest = pf_paths::seat::seat_slots(seat_limit).iter().min();
+    lowest.map_or(MAX_ID, |slot| u32::from(*slot) - 1)
+}
+
+/// The lowest connector a seat host may hold: the lowest the largest seat limit gives a seat.
+fn lowest_seat_id() -> u32 {
+    console_max_id(usize::MAX) + 1
+}
 
 /// Process role derived from the trusted seats reservation and the optional
 /// fixed connector assignment. The console role retains slot 0 for clients
@@ -30,7 +42,8 @@ const SEATS_REGISTRY_KEY: &str = r"HKLM\SOFTWARE\Punktfunk\Seats";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WindowsSlotPlan {
     Unreserved,
-    ReservedConsole,
+    /// The console host beside seats, with the highest connector it keeps.
+    ReservedConsole(u32),
     Seat(u32),
 }
 
@@ -38,7 +51,7 @@ impl WindowsSlotPlan {
     pub(crate) const fn ordinary_max(self) -> Option<u32> {
         match self {
             Self::Unreserved => Some(MAX_ID),
-            Self::ReservedConsole => Some(RESERVED_CONSOLE_MAX_ID),
+            Self::ReservedConsole(max) => Some(max),
             Self::Seat(_) => None,
         }
     }
@@ -46,7 +59,7 @@ impl WindowsSlotPlan {
     pub(crate) const fn seat_slot(self) -> Option<u32> {
         match self {
             Self::Seat(slot) => Some(slot),
-            Self::Unreserved | Self::ReservedConsole => None,
+            Self::Unreserved | Self::ReservedConsole(_) => None,
         }
     }
 
@@ -108,11 +121,13 @@ impl std::fmt::Display for WindowsSlotError {
         match self {
             Self::MalformedOverride => write!(
                 f,
-                "{SEAT_SLOT_ENV} must be a decimal connector slot in {FIRST_SEAT_ID}..={MAX_ID}"
+                "{SEAT_SLOT_ENV} must be a decimal connector slot in {}..={MAX_ID}",
+                lowest_seat_id()
             ),
             Self::OverrideOutOfRange(slot) => write!(
                 f,
-                "{SEAT_SLOT_ENV}={slot} is outside the reserved connector slots {FIRST_SEAT_ID}..={MAX_ID}"
+                "{SEAT_SLOT_ENV}={slot} is outside the reserved connector slots {}..={MAX_ID}",
+                lowest_seat_id()
             ),
             Self::ReservationMissing => write!(
                 f,
@@ -130,14 +145,16 @@ impl std::error::Error for WindowsSlotError {}
 
 /// Resolves the process role without reading environment or registry state.
 /// A seat override is valid only inside the reserved range and while the
-/// machine-level reservation is active.
+/// machine-level reservation is active. `seat_limit` is the box's and bounds the console host
+/// alone: a seat host can't read it, and the supervisor starts no seat on a slot past it.
 pub(crate) fn windows_slot_plan(
     seat_override: Option<&OsStr>,
     reservation_enabled: bool,
+    seat_limit: usize,
 ) -> Result<WindowsSlotPlan, WindowsSlotError> {
     let Some(raw) = seat_override else {
         return Ok(if reservation_enabled {
-            WindowsSlotPlan::ReservedConsole
+            WindowsSlotPlan::ReservedConsole(console_max_id(seat_limit))
         } else {
             WindowsSlotPlan::Unreserved
         });
@@ -147,7 +164,7 @@ pub(crate) fn windows_slot_plan(
         .ok_or(WindowsSlotError::MalformedOverride)?
         .parse::<u32>()
         .map_err(|_| WindowsSlotError::MalformedOverride)?;
-    if !(FIRST_SEAT_ID..=MAX_ID).contains(&slot) {
+    if !(lowest_seat_id()..=MAX_ID).contains(&slot) {
         return Err(WindowsSlotError::OverrideOutOfRange(slot));
     }
     if !reservation_enabled {
@@ -421,6 +438,47 @@ pub(crate) fn slot_owner(slot: Option<u32>) -> Option<String> {
         .cloned()
 }
 
+/// The device (hex) and the client's screen index behind each further screen's identity (hex).
+/// A session's further screens carry identities derived from its device's identity, so each
+/// keeps its own slot and output name; this map tells which device each belongs to. One entry per device and screen
+/// index, rewritten on each session.
+static SCREEN_OF: Mutex<BTreeMap<String, (String, u8)>> = Mutex::new(BTreeMap::new());
+
+/// Record that identity `screen` is screen `index` of `device`.
+pub(crate) fn remember_screen_of(screen: [u8; 32], device: [u8; 32], index: u8) {
+    SCREEN_OF
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(hex::encode(screen), (hex::encode(device), index));
+}
+
+/// The device (hex) behind identity `fp` (hex): the device a further screen belongs to, else
+/// `fp` itself.
+pub(crate) fn device_of(fp: Option<String>) -> Option<String> {
+    screen_of(fp).map(|(device, _)| device)
+}
+
+/// The device (hex) and screen index behind identity `fp` (hex): for a further screen, its
+/// device and index; else `fp` itself as screen 0.
+pub(crate) fn screen_of(fp: Option<String>) -> Option<(String, u8)> {
+    let fp = fp?;
+    let map = SCREEN_OF.lock().unwrap_or_else(|e| e.into_inner());
+    Some(map.get(&fp).cloned().unwrap_or((fp, 0)))
+}
+
+/// Whether the display with identity slot `slot` shows a screen of `device`, a further screen
+/// included. Never for no device: a shared or anonymous slot belongs to no device.
+pub(crate) fn belongs_to(slot: Option<u32>, device: Option<&str>) -> bool {
+    device.is_some() && slot_device(slot).as_deref() == device
+}
+
+/// The device a display with this slot belongs to: [`slot_owner`], with a further screen
+/// answered by its device. Policy and "another device holds a screen" read this; handing a
+/// kept display back reads the exact [`slot_owner`].
+pub(crate) fn slot_device(slot: Option<u32>) -> Option<String> {
+    device_of(slot_owner(slot))
+}
+
 /// Whether device `fp` may take a kept display carrying `slot`. A display with a slot goes back
 /// to the device that owns it; one with none (shared, anonymous) to whoever asks first. Every
 /// pooled backend's `accepts_kept` answers through here. Takes only the leaf owner lock.
@@ -483,17 +541,23 @@ fn live_slot_ids() -> BTreeSet<u32> {
 const SCALE_FILE: &str = "display-scale.json";
 
 /// Scale-map key: [`identity_key`], or `"shared"` for Shared/anonymous, under the device's
-/// own identity policy. `"shared"` cannot collide — identity keys are 64 hex chars.
+/// own identity policy. A shared further screen keys by its index, `"shared-s<index>"`: screen 1
+/// of every device alike. Neither collides with an identity key, which is 64 hex chars.
 pub(crate) fn scale_key(
     fp: Option<[u8; 32]>,
     mode: (u32, u32),
     default: crate::policy::Identity,
 ) -> String {
-    scale_key_for(identity_policy_for(fp, default), fp, mode)
+    let key = scale_key_for(identity_policy_for(fp, default), fp, mode);
+    match screen_of(crate::policy::fp_hex(fp)) {
+        Some((_, k)) if k != 0 && key == "shared" => format!("shared-s{k}"),
+        _ => key,
+    }
 }
 
-/// The identity axis for `fp`: the device's own overlay, else the host's, else `default`.
-/// The slot and the scale key both resolve through here, so they cannot disagree.
+/// The identity axis for `fp`: its device's own overlay (a further screen's device), else the
+/// host's, else `default`. The slot and the scale key both resolve through here, so they
+/// cannot disagree.
 fn identity_policy_for(
     fp: Option<[u8; 32]>,
     default: crate::policy::Identity,
@@ -501,7 +565,7 @@ fn identity_policy_for(
     crate::policy::prefs()
         .configured()
         .map(|p| {
-            p.effective_for(crate::policy::fp_hex(fp).as_deref())
+            p.effective_for(device_of(crate::policy::fp_hex(fp)).as_deref())
                 .identity
         })
         .unwrap_or(default)
@@ -521,9 +585,35 @@ fn scale_key_for(
     }
 }
 
-/// Client-key → desktop-scale. GNOME never rematches `RecordVirtual` EDIDs
-/// (fresh serial, no override), so the host stores scale and the Mutter backend
-/// reapplies it. Windows/KDE persist scale themselves once the id is stable.
+/// The scale-map key of a Windows host: the device and the size of its display. Windows keeps
+/// a scale per display size already, and the host only stops it being forgotten. `None` for
+/// a device with no identity of its own, whose display other devices use too.
+pub(crate) fn sized_scale_key(
+    fp: Option<[u8; 32]>,
+    mode: (u32, u32),
+    default: crate::policy::Identity,
+) -> Option<String> {
+    sized_scale_key_for(identity_policy_for(fp, default), fp, mode)
+}
+
+/// [`sized_scale_key`] with policy already resolved (no global prefs).
+fn sized_scale_key_for(
+    policy: crate::policy::Identity,
+    fp: Option<[u8; 32]>,
+    mode: (u32, u32),
+) -> Option<String> {
+    if policy == crate::policy::Identity::Shared {
+        return None;
+    }
+    Some(identity_key(fp?, mode, true))
+}
+
+/// Client-key → desktop-scale, for the desktops that forget it. GNOME never rematches
+/// `RecordVirtual` EDIDs (fresh serial, no override). Windows files a scale under the exact
+/// EDID, which changes with the mode, the refresh rate and the client's panel. On both the
+/// host stores the scale and its backend reapplies it. KDE keeps the scale once the id is
+/// stable, the host's own included: the `kwin:<output>` and `kwin` keys are the scales the
+/// host set last, on that output and on any, which tell them from one the player set.
 pub(crate) struct ScaleMap {
     path: PathBuf,
     map: std::collections::BTreeMap<String, f64>,
@@ -578,15 +668,121 @@ impl ScaleMap {
     }
 }
 
-/// Process-wide scale map, loaded once. Mutter backend only.
+/// Process-wide scale map, loaded once. The Mutter and KWin backends and the Windows manager
+/// use it.
 pub(crate) fn scales() -> &'static Mutex<ScaleMap> {
     static MAP: OnceLock<Mutex<ScaleMap>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(ScaleMap::load()))
 }
 
+#[cfg(target_os = "linux")]
+const ARRANGED_FILE: &str = "display-arrangement.json";
+
+/// Each set of outputs and device → the client arrangement
+/// ([`crate::arrangement::arrangement_key`]) the host last arranged that set from. KWin brings
+/// a set's arrangement back when the set comes back; while the device's arrangement still
+/// matches, the host keeps what KWin brought back, a by-hand one included.
+#[cfg(target_os = "linux")]
+pub(crate) struct ArrangedMap {
+    path: PathBuf,
+    map: BTreeMap<String, String>,
+}
+
+#[cfg(target_os = "linux")]
+impl ArrangedMap {
+    /// Empty on first run, and when the file is not a map of strings or the OS refused it.
+    fn load_from(path: PathBuf) -> Self {
+        let map = match std::fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+                tracing::warn!(path = %path.display(), error = %e,
+                    "display-arrangement.json is not a map — every display group is arranged anew");
+                BTreeMap::new()
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e,
+                    "display-arrangement.json unreadable — every display group is arranged anew");
+                BTreeMap::new()
+            }
+        };
+        Self { path, map }
+    }
+
+    /// The arrangement `device` last had on the set of outputs named `set` (sorted, joined).
+    /// For a set it never had, its newest anywhere: KWin places a new set's outputs as the
+    /// stored set holding most of them had them.
+    pub(crate) fn get(&self, set: &str, device: &str) -> Option<&str> {
+        let of = |set: &str| self.map.get(&format!("{set}|{device}")).map(String::as_str);
+        of(set).or_else(|| of(""))
+    }
+
+    /// Whether `device` has a record for exactly the set of outputs named `set`.
+    pub(crate) fn exact(&self, set: &str, device: &str) -> bool {
+        !set.is_empty() && self.map.contains_key(&format!("{set}|{device}"))
+    }
+
+    pub(crate) fn set(&mut self, set: &str, device: &str, arrangement: &str) {
+        if set.is_empty() {
+            return;
+        }
+        let keys = [format!("{set}|{device}"), format!("|{device}")];
+        let fresh = |map: &BTreeMap<String, String>| {
+            keys.iter()
+                .all(|k| map.get(k).map(String::as_str) == Some(arrangement))
+        };
+        if fresh(&self.map) {
+            return;
+        }
+        for key in &keys {
+            self.map.insert(key.clone(), arrangement.to_string());
+        }
+        let Ok(bytes) = serde_json::to_vec_pretty(&self.map) else {
+            return;
+        };
+        write_private(&self.path, &bytes, "the display arrangement record");
+    }
+}
+
+/// Process-wide arrangement record, loaded once. The Linux registry reads and writes it.
+#[cfg(target_os = "linux")]
+pub(crate) fn arranged() -> &'static Mutex<ArrangedMap> {
+    static MAP: OnceLock<Mutex<ArrangedMap>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        Mutex::new(ArrangedMap::load_from(
+            pf_paths::config_dir().join(ARRANGED_FILE),
+        ))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_arrangement_record_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("pf-arranged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut map = ArrangedMap::load_from(dir.join(ARRANGED_FILE));
+        assert_eq!(map.get("A,B", "aa"), None);
+        map.set("A,B", "aa", "0:0,0,2560x1440");
+        let mut again = ArrangedMap::load_from(dir.join(ARRANGED_FILE));
+        assert_eq!(again.get("A,B", "aa"), Some("0:0,0,2560x1440"));
+        assert_eq!(
+            again.get("A", "aa"),
+            Some("0:0,0,2560x1440"),
+            "a new set: the newest"
+        );
+        again.set("A", "aa", "0:0,0,1920x1080");
+        assert_eq!(
+            again.get("A,B", "aa"),
+            Some("0:0,0,2560x1440"),
+            "each set keeps its own"
+        );
+        assert_eq!(again.get("C", "aa"), Some("0:0,0,1920x1080"));
+        assert_eq!(again.get("A", "bb"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn fp(n: u8) -> [u8; 32] {
         let mut f = [0u8; 32];
@@ -660,16 +856,19 @@ mod tests {
         BTreeSet::new()
     }
 
+    /// The console host's highest connector beside up to four seats.
+    const CONSOLE_MAX: u32 = 11;
+
     #[test]
     fn windows_normal_roles_keep_anonymous_at_zero() {
-        let unreserved = windows_slot_plan(None, false).unwrap();
+        let unreserved = windows_slot_plan(None, false, 6).unwrap();
         assert_eq!(unreserved, WindowsSlotPlan::Unreserved);
         assert_eq!(unreserved.ordinary_max(), Some(15));
         assert_eq!(unreserved.resolve(0), Ok(0));
         assert_eq!(unreserved.resolve(15), Ok(15));
 
-        let reserved = windows_slot_plan(None, true).unwrap();
-        assert_eq!(reserved, WindowsSlotPlan::ReservedConsole);
+        let reserved = windows_slot_plan(None, true, 4).unwrap();
+        assert_eq!(reserved, WindowsSlotPlan::ReservedConsole(CONSOLE_MAX));
         assert_eq!(reserved.ordinary_max(), Some(11));
         assert_eq!(reserved.resolve(0), Ok(0));
         assert_eq!(reserved.resolve(11), Ok(11));
@@ -679,29 +878,61 @@ mod tests {
         ));
     }
 
+    /// Each seat the limit adds past four takes the console host's highest connector. A limit
+    /// under four leaves the console host what four do.
+    #[test]
+    fn the_seat_limit_sets_the_console_host_s_highest_connector() {
+        for (limit, max) in [
+            (0, 11),
+            (1, 11),
+            (4, 11),
+            (5, 10),
+            (6, 9),
+            (7, 8),
+            (8, 7),
+            (99, 7),
+        ] {
+            let plan = windows_slot_plan(None, true, limit).unwrap();
+            assert_eq!(plan, WindowsSlotPlan::ReservedConsole(max), "limit {limit}");
+            assert_eq!(plan.resolve(max), Ok(max));
+            assert_eq!(
+                plan.resolve(max + 1),
+                Err(WindowsSlotError::OrdinaryOutOfRange { slot: max + 1, max })
+            );
+            let seats = pf_paths::seat::seat_slots(limit);
+            assert!(seats.iter().all(|slot| u32::from(*slot) > max));
+            assert_eq!(seats.len() as u32, MAX_ID - max);
+        }
+    }
+
+    /// A seat host takes any slot the largest limit gives a seat, whatever limit it reads.
     #[test]
     fn windows_seat_override_accepts_only_reserved_slots() {
-        for slot in 12..=15 {
+        for slot in 8..=15 {
             let raw = slot.to_string();
-            let plan = windows_slot_plan(Some(OsStr::new(&raw)), true).unwrap();
-            assert_eq!(plan, WindowsSlotPlan::Seat(slot));
-            assert_eq!(plan.resolve(0), Ok(slot));
-            assert_eq!(plan.resolve(7), Ok(slot));
+            for limit in [1, 6, 8] {
+                let plan = windows_slot_plan(Some(OsStr::new(&raw)), true, limit).unwrap();
+                assert_eq!(plan, WindowsSlotPlan::Seat(slot));
+                assert_eq!(plan.resolve(0), Ok(slot));
+                assert_eq!(plan.resolve(7), Ok(slot));
+            }
         }
-        for slot in [0, 1, 11, 16, u32::MAX] {
+        for slot in [0, 1, 7, 16, u32::MAX] {
             let raw = slot.to_string();
-            assert_eq!(
-                windows_slot_plan(Some(OsStr::new(&raw)), true),
-                Err(WindowsSlotError::OverrideOutOfRange(slot))
-            );
+            let refused = windows_slot_plan(Some(OsStr::new(&raw)), true, 8);
+            assert_eq!(refused, Err(WindowsSlotError::OverrideOutOfRange(slot)));
         }
+        assert_eq!(
+            WindowsSlotError::OverrideOutOfRange(7).to_string(),
+            "PUNKTFUNK_SEAT_DISPLAY_SLOT=7 is outside the reserved connector slots 8..=15"
+        );
     }
 
     #[test]
     fn a_shared_slot_is_no_joiners_own() {
         for plan in [
             WindowsSlotPlan::Unreserved,
-            WindowsSlotPlan::ReservedConsole,
+            WindowsSlotPlan::ReservedConsole(CONSOLE_MAX),
         ] {
             assert_eq!(plan.own_slot(0), None);
             assert_eq!(plan.own_slot(3), Some(3));
@@ -736,12 +967,12 @@ mod tests {
     #[test]
     fn windows_seat_override_fails_closed_without_reservation() {
         assert_eq!(
-            windows_slot_plan(Some(OsStr::new("12")), false),
+            windows_slot_plan(Some(OsStr::new("12")), false, 6),
             Err(WindowsSlotError::ReservationMissing)
         );
         for raw in ["", "seat-12", " 12", "12 ", "-12", "4294967296"] {
             assert_eq!(
-                windows_slot_plan(Some(OsStr::new(raw)), true),
+                windows_slot_plan(Some(OsStr::new(raw)), true, 6),
                 Err(WindowsSlotError::MalformedOverride),
                 "{raw:?}"
             );
@@ -750,7 +981,7 @@ mod tests {
         {
             use std::os::unix::ffi::OsStrExt;
             assert_eq!(
-                windows_slot_plan(Some(OsStr::from_bytes(b"\xff")), true),
+                windows_slot_plan(Some(OsStr::from_bytes(b"\xff")), true, 6),
                 Err(WindowsSlotError::MalformedOverride)
             );
         }
@@ -764,22 +995,18 @@ mod tests {
                 .resolve_bounded(
                     &identity_key(fp(n), (1920, 1080), false),
                     &nothing_live(),
-                    RESERVED_CONSOLE_MAX_ID,
+                    CONSOLE_MAX,
                 )
                 .unwrap();
-            assert!((1..=RESERVED_CONSOLE_MAX_ID).contains(&id), "fp {n}: {id}");
+            assert!((1..=CONSOLE_MAX).contains(&id), "fp {n}: {id}");
         }
-        assert!(m
-            .store
-            .entries
-            .iter()
-            .all(|e| e.id <= RESERVED_CONSOLE_MAX_ID));
-        let all_console_slots_live: BTreeSet<u32> = (1..=RESERVED_CONSOLE_MAX_ID).collect();
+        assert!(m.store.entries.iter().all(|e| e.id <= CONSOLE_MAX));
+        let all_console_slots_live: BTreeSet<u32> = (1..=CONSOLE_MAX).collect();
         assert_eq!(
             m.resolve_bounded(
                 &identity_key(fp(25), (1920, 1080), false),
                 &all_console_slots_live,
-                RESERVED_CONSOLE_MAX_ID,
+                CONSOLE_MAX,
             ),
             None,
             "a full console range must not spill into a reserved seat slot"
@@ -796,9 +1023,9 @@ mod tests {
             assert_eq!(m.resolve(&key, &nothing_live()), Some(u32::from(n)));
         }
         let migrated = m
-            .resolve_bounded(&key, &nothing_live(), RESERVED_CONSOLE_MAX_ID)
+            .resolve_bounded(&key, &nothing_live(), CONSOLE_MAX)
             .unwrap();
-        assert!((1..=RESERVED_CONSOLE_MAX_ID).contains(&migrated));
+        assert!((1..=CONSOLE_MAX).contains(&migrated));
         assert_eq!(
             m.store.entries.iter().find(|e| e.key == key).unwrap().id,
             migrated
@@ -917,6 +1144,24 @@ mod tests {
         assert!(pcm.ends_with("@1920x1080"));
     }
 
+    #[test]
+    fn a_sized_scale_key_names_a_device_and_a_size_or_nothing() {
+        use crate::policy::Identity;
+        let size = (3840, 2160);
+        let sized = identity_key(fp(1), size, true);
+        for policy in [Identity::PerClient, Identity::PerClientMode] {
+            assert_eq!(
+                sized_scale_key_for(policy, Some(fp(1)), size),
+                Some(sized.clone())
+            );
+            assert_eq!(sized_scale_key_for(policy, None, size), None);
+        }
+        assert_eq!(
+            sized_scale_key_for(Identity::Shared, Some(fp(1)), size),
+            None
+        );
+    }
+
     /// A tablet whose overlay says per-client remembers its own scale on a shared-identity
     /// host: the key follows the same per-device identity the slot does.
     #[test]
@@ -937,6 +1182,43 @@ mod tests {
                     key,
                     scale_key_for(crate::policy::Identity::PerClient, Some(fp), (1920, 1080))
                 );
+            },
+        );
+    }
+
+    /// A further screen follows its device's own identity overlay and counts as a display of
+    /// its device. Under a shared identity it keeps a scale of its own, by its index.
+    #[test]
+    fn a_further_screen_follows_its_device() {
+        crate::fake::in_child(
+            module_path!(),
+            "a_further_screen_follows_its_device",
+            &[],
+            || {
+                let hex = crate::policy::fp_hex(Some(fp(7))).unwrap();
+                let doc = format!(
+                    r#"{{"identity":"shared","clients":{{"{hex}":{{"identity":"per-client"}}}}}}"#
+                );
+                std::fs::write(pf_paths::config_dir().join("display-settings.json"), doc).unwrap();
+                remember_screen_of(fp(9), fp(7), 1);
+                remember_screen_of(fp(5), fp(4), 2);
+                let shared = crate::policy::Identity::Shared;
+                let mode = (1920, 1080);
+                let slot = resolve_slot(Some(fp(9)), mode, shared);
+                assert!(slot.is_some());
+                assert!(belongs_to(slot, Some(hex.as_str())));
+                assert!(!belongs_to(
+                    slot,
+                    crate::policy::fp_hex(Some(fp(4))).as_deref()
+                ));
+                assert!(!belongs_to(None, None));
+                assert_eq!(
+                    scale_key(Some(fp(9)), mode, shared),
+                    identity_key(fp(9), mode, false)
+                );
+                assert_eq!(resolve_slot(Some(fp(5)), mode, shared), None);
+                assert_eq!(scale_key(Some(fp(5)), mode, shared), "shared-s2");
+                assert_eq!(scale_key(Some(fp(4)), mode, shared), "shared");
             },
         );
     }

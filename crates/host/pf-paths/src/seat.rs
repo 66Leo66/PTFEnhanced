@@ -13,7 +13,7 @@
 //!
 //! The id is untrusted process input, so it is validated once here rather than
 //! at each use: it reaches a device-parameter marker and log lines.
-//! `docs-site/content/docs/developers/multi-seat-contract.md` is the contract of record.
+//! `docs-site/content/docs/developers/multi-seat-contract/` is the contract of record.
 
 /// What this host process is. A policy that turns on more than one role is an exhaustive
 /// `match`, so a new variant fails to compile wherever nobody has decided for it.
@@ -178,6 +178,12 @@ pub fn role() -> HostRole {
 /// runs as a real person. [`resolve`] fixes it with the role.
 pub fn own_account() -> bool {
     current().own_account
+}
+
+/// Whether this is a made seat's host: [`HostRole::follows_contract`] on an account the
+/// supervisor created, never a person's own ([`own_account`]). CONTEXT.md defines "made seat".
+pub fn made_seat() -> bool {
+    role().follows_contract() && !own_account()
 }
 
 /// Each role variable, the one value that sets its marker, and what to say of any other.
@@ -354,9 +360,41 @@ pub fn uinput_devname(account: &str) -> String {
     format!("punktfunk/uinput-{account}")
 }
 
+/// The display slot of each seat a box can hold, in the order the supervisor hands them out.
+/// On Windows a slot is the seat's display connector, of the driver's 16.
+pub const SEAT_SLOTS: [u8; 8] = [12, 13, 14, 15, 11, 10, 9, 8];
+
+/// The box's seat limit while nothing sets one (`pf_host_config`'s row `seat_limit`).
+pub const DEFAULT_SEAT_LIMIT: usize = 6;
+
+/// The slots a box whose seat limit is `limit` gives its seats: the first `limit` of
+/// [`SEAT_SLOTS`]. The first four are seats' under every limit, so a lower one takes no slot
+/// from a seat. The Windows console host keeps every connector below the lowest of them.
+pub fn seat_slots(limit: usize) -> &'static [u8] {
+    &SEAT_SLOTS[..limit.clamp(4, SEAT_SLOTS.len())]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every limit's slots are the connectors from some number up to 15, so the Windows console
+    /// host's share is the unbroken range below them.
+    #[test]
+    fn a_seat_limit_takes_connectors_from_the_top_down() {
+        assert_eq!(seat_slots(DEFAULT_SEAT_LIMIT), [12, 13, 14, 15, 11, 10]);
+        for limit in 0..=4 {
+            assert_eq!(seat_slots(limit), [12, 13, 14, 15], "limit {limit}");
+        }
+        assert_eq!(seat_slots(usize::MAX), SEAT_SLOTS);
+        for limit in 0..=SEAT_SLOTS.len() {
+            let slots = seat_slots(limit);
+            let lowest = *slots.iter().min().unwrap();
+            let mut sorted = slots.to_vec();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (lowest..=15).collect::<Vec<_>>(), "limit {limit}");
+        }
+    }
 
     /// A mark excuses a drop only between the connection's start and 30 s after it was written.
     #[test]
@@ -389,72 +427,73 @@ mod tests {
     /// `O` `PUNKTFUNK_SEAT_OWNER=1`, `H` `PUNKTFUNK_SEAT_HEADLESS=1`, `D` `serve --door`, `P`
     /// `PUNKTFUNK_PAIRING=refused`, `A` `PUNKTFUNK_SEAT_OWN_ACCOUNT=1`. Answers, in [`answers`]'
     /// order: `s` seat host, `o` owner seat, `c` follows the contract, `r` runs a seat session,
-    /// `d` door, `p` pairing refused, `e` a missing seat id is an error, `a` own account.
+    /// `d` door, `p` pairing refused, `e` a missing seat id is an error, `a` own account, `m`
+    /// made seat.
     const TRUTH: [(&str, &str); 64] = [
-        ("------", "--------"),
-        ("-----A", "--------"),
-        ("----P-", "-----p--"),
-        ("----PA", "-----p--"),
-        ("---D--", "----d---"),
-        ("---D-A", "----d---"),
-        ("---DP-", "----dp--"),
-        ("---DPA", "----dp--"),
-        ("--H---", "--------"),
-        ("--H--A", "--------"),
-        ("--H-P-", "-----p--"),
-        ("--H-PA", "-----p--"),
-        ("--HD--", "----d---"),
-        ("--HD-A", "----d---"),
-        ("--HDP-", "----dp--"),
-        ("--HDPA", "----dp--"),
-        ("-O----", "--------"),
-        ("-O---A", "--------"),
-        ("-O--P-", "-----p--"),
-        ("-O--PA", "-----p--"),
-        ("-O-D--", "----d---"),
-        ("-O-D-A", "----d---"),
-        ("-O-DP-", "----dp--"),
-        ("-O-DPA", "----dp--"),
-        ("-OH---", "--------"),
-        ("-OH--A", "--------"),
-        ("-OH-P-", "-----p--"),
-        ("-OH-PA", "-----p--"),
-        ("-OHD--", "----d---"),
-        ("-OHD-A", "----d---"),
-        ("-OHDP-", "----dp--"),
-        ("-OHDPA", "----dp--"),
-        ("S-----", "s-cr-pe-"),
-        ("S----A", "s-cr-pea"),
-        ("S---P-", "s-cr-pe-"),
-        ("S---PA", "s-cr-pea"),
-        ("S--D--", "s-cr-pe-"),
-        ("S--D-A", "s-cr-pea"),
-        ("S--DP-", "s-cr-pe-"),
-        ("S--DPA", "s-cr-pea"),
-        ("S-H---", "s-cr-pe-"),
-        ("S-H--A", "s-cr-pea"),
-        ("S-H-P-", "s-cr-pe-"),
-        ("S-H-PA", "s-cr-pea"),
-        ("S-HD--", "s-cr-pe-"),
-        ("S-HD-A", "s-cr-pea"),
-        ("S-HDP-", "s-cr-pe-"),
-        ("S-HDPA", "s-cr-pea"),
-        ("SO----", "so---pe-"),
-        ("SO---A", "so---pea"),
-        ("SO--P-", "so---pe-"),
-        ("SO--PA", "so---pea"),
-        ("SO-D--", "so---pe-"),
-        ("SO-D-A", "so---pea"),
-        ("SO-DP-", "so---pe-"),
-        ("SO-DPA", "so---pea"),
-        ("SOH---", "so-r-pe-"),
-        ("SOH--A", "so-r-pea"),
-        ("SOH-P-", "so-r-pe-"),
-        ("SOH-PA", "so-r-pea"),
-        ("SOHD--", "so-r-pe-"),
-        ("SOHD-A", "so-r-pea"),
-        ("SOHDP-", "so-r-pe-"),
-        ("SOHDPA", "so-r-pea"),
+        ("------", "---------"),
+        ("-----A", "---------"),
+        ("----P-", "-----p---"),
+        ("----PA", "-----p---"),
+        ("---D--", "----d----"),
+        ("---D-A", "----d----"),
+        ("---DP-", "----dp---"),
+        ("---DPA", "----dp---"),
+        ("--H---", "---------"),
+        ("--H--A", "---------"),
+        ("--H-P-", "-----p---"),
+        ("--H-PA", "-----p---"),
+        ("--HD--", "----d----"),
+        ("--HD-A", "----d----"),
+        ("--HDP-", "----dp---"),
+        ("--HDPA", "----dp---"),
+        ("-O----", "---------"),
+        ("-O---A", "---------"),
+        ("-O--P-", "-----p---"),
+        ("-O--PA", "-----p---"),
+        ("-O-D--", "----d----"),
+        ("-O-D-A", "----d----"),
+        ("-O-DP-", "----dp---"),
+        ("-O-DPA", "----dp---"),
+        ("-OH---", "---------"),
+        ("-OH--A", "---------"),
+        ("-OH-P-", "-----p---"),
+        ("-OH-PA", "-----p---"),
+        ("-OHD--", "----d----"),
+        ("-OHD-A", "----d----"),
+        ("-OHDP-", "----dp---"),
+        ("-OHDPA", "----dp---"),
+        ("S-----", "s-cr-pe-m"),
+        ("S----A", "s-cr-pea-"),
+        ("S---P-", "s-cr-pe-m"),
+        ("S---PA", "s-cr-pea-"),
+        ("S--D--", "s-cr-pe-m"),
+        ("S--D-A", "s-cr-pea-"),
+        ("S--DP-", "s-cr-pe-m"),
+        ("S--DPA", "s-cr-pea-"),
+        ("S-H---", "s-cr-pe-m"),
+        ("S-H--A", "s-cr-pea-"),
+        ("S-H-P-", "s-cr-pe-m"),
+        ("S-H-PA", "s-cr-pea-"),
+        ("S-HD--", "s-cr-pe-m"),
+        ("S-HD-A", "s-cr-pea-"),
+        ("S-HDP-", "s-cr-pe-m"),
+        ("S-HDPA", "s-cr-pea-"),
+        ("SO----", "so---pe--"),
+        ("SO---A", "so---pea-"),
+        ("SO--P-", "so---pe--"),
+        ("SO--PA", "so---pea-"),
+        ("SO-D--", "so---pe--"),
+        ("SO-D-A", "so---pea-"),
+        ("SO-DP-", "so---pe--"),
+        ("SO-DPA", "so---pea-"),
+        ("SOH---", "so-r-pe--"),
+        ("SOH--A", "so-r-pea-"),
+        ("SOH-P-", "so-r-pe--"),
+        ("SOH-PA", "so-r-pea-"),
+        ("SOHD--", "so-r-pe--"),
+        ("SOHD-A", "so-r-pea-"),
+        ("SOHDP-", "so-r-pe--"),
+        ("SOHDPA", "so-r-pea-"),
     ];
 
     /// Each role variable in [`TRUTH`]'s input order: its name, the value that sets its marker,
@@ -484,6 +523,7 @@ mod tests {
             ('p', pairing_refused()),
             ('e', seat_id().is_err()),
             ('a', own_account()),
+            ('m', made_seat()),
         ];
         answers
             .iter()

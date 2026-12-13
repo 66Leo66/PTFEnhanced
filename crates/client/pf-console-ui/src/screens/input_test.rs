@@ -7,7 +7,7 @@
 //! button instead of backing out. Holding B for [`HOLD_TO_LEAVE`] leaves; a remote or keyboard
 //! Back leaves at once.
 
-use crate::glyphs::{Hint, HintKey};
+use crate::glyphs::{button_name, GlyphStyle, Hint, HintKey};
 use crate::model::PadTestState;
 use crate::pad_art::{self, PadArt, Part};
 use crate::pointer::Pointer;
@@ -77,6 +77,11 @@ impl InputTestScreen {
         self.tick(t);
     }
 
+    /// The kind the latest reading names itself ([`PadTestState::pref`]), over the driving pad's.
+    pub(crate) fn own_pref(&self) -> Option<GamepadPref> {
+        self.state.pref.map(GamepadPref::from_u8)
+    }
+
     /// Finishes once B has been down [`HOLD_TO_LEAVE`]. Runs every frame: a held button with
     /// still sticks sends no new reading.
     pub(crate) fn tick(&mut self, t: f64) {
@@ -113,11 +118,14 @@ impl ScreenView for InputTestScreen {
     ) {
         use pf_l10n::console as c;
         let ui = ctx.ui;
-        // B is the back button the test ends on.
+        // The test ends on the wire's B, named as the drawn pad engraves it.
+        let style = self
+            .pref
+            .map_or(GlyphStyle::Letters, |p| GlyphStyle::from_pref(Some(p)));
         let blurb_text = format!(
             "{} {}",
             c::console_pad_test_blurb(),
-            c::console_pad_test_finish_hold("B")
+            c::console_pad_test_finish_hold(button_name(HintKey::Back, style))
         );
         let below = blurb(canvas, ui, fonts, &blurb_text, rect, k);
         let art = art_for(self.pref);
@@ -139,7 +147,7 @@ impl ScreenView for InputTestScreen {
         let top = f64::from(below.top) + gap;
         draw_pad(canvas, ui, fonts, drawing, &self.state, x, top, scale, k);
         let last = match &self.last {
-            Some(LastInput::Pressed(b)) => c::console_pad_test_last_pressed(b),
+            Some(LastInput::Pressed(b)) => c::console_pad_test_last_pressed(engraved(art, b)),
             Some(LastInput::Axis(name, v)) => {
                 pf_l10n::client::pad_test_last_input(format!("{name} {v:+.2}"))
             }
@@ -181,6 +189,20 @@ impl PadTestState {
         self.held.iter().any(|b| b == name)
     }
 
+    /// Where a finger rests on trackpad `id` (axes `<id>X`, `<id>Y`), −1…1 each, +y down.
+    /// `None` while nothing touches it: a client sends those axes only during a touch.
+    fn finger(&self, id: &str) -> Option<(f32, f32)> {
+        if id.is_empty() {
+            return None;
+        }
+        let at = |axis: &str| {
+            (self.axes.iter())
+                .find(|(n, _)| n.strip_prefix(id) == Some(axis))
+                .map(|(_, v)| v.clamp(-1.0, 1.0))
+        };
+        Some((at("X")?, at("Y")?))
+    }
+
     /// A stick's deflection, −1…1 each, +y down.
     fn tilt(&self, stick: &str) -> (f32, f32) {
         let (x, y) = if stick == "LS" {
@@ -190,6 +212,16 @@ impl PadTestState {
         };
         (self.axis(x).clamp(-1.0, 1.0), self.axis(y).clamp(-1.0, 1.0))
     }
+}
+
+/// What `art` engraves on the button `id`: its label's text, or `id` where it draws none.
+fn engraved<'a>(art: &'static PadArt, id: &'a str) -> &'a str {
+    (art.parts.iter())
+        .find_map(|part| match part {
+            Part::Label { on, text, .. } if *on == id => Some(*text),
+            _ => None,
+        })
+        .unwrap_or(id)
 }
 
 /// The drawing for a pad family. Auto is the host's default build, the Xbox 360; an unknown
@@ -302,6 +334,23 @@ pub(crate) fn draw_pad(
                 }
                 canvas.draw_path(path, &fill(if on { ui.accent(1.0) } else { tone(0.14) }));
                 canvas.draw_path(path, &rim(if on { ui.accent(1.0) } else { tone(0.3) }, 1.0));
+                // The box ignores a pad's tilt (the SC2's ~10°); the clip keeps the dot inside.
+                if let Some((fx, fy)) = state.finger(id) {
+                    let b = path.bounds();
+                    let r = b.width().min(b.height()) * 0.12;
+                    let at = Point::new(
+                        b.center_x() + fx * (b.width() / 2.0 - r),
+                        b.center_y() + fy * (b.height() / 2.0 - r),
+                    );
+                    canvas.save();
+                    canvas.clip_path(path, None, true);
+                    canvas.draw_circle(
+                        at,
+                        r,
+                        &fill(if on { ui.on_accent() } else { ui.accent(1.0) }),
+                    );
+                    canvas.restore();
+                }
             }
             (Part::Trigger(id, _), Some(path)) => {
                 let pull = if state.held(id) {
@@ -394,6 +443,7 @@ mod tests {
         PadTestState {
             held: held.iter().map(|b| (*b).to_string()).collect(),
             axes: axes.iter().map(|(n, v)| ((*n).to_string(), *v)).collect(),
+            ..PadTestState::default()
         }
     }
 
@@ -432,6 +482,33 @@ mod tests {
         assert!(!s.done);
         s.tick(1.0);
         assert!(s.done);
+    }
+
+    /// A reading that names its pad draws as that pad; one that names none follows the driving
+    /// pad.
+    #[test]
+    fn a_reading_can_name_its_pad() {
+        let mut s = InputTestScreen::new();
+        assert_eq!(s.own_pref(), None);
+        let sc2 = GamepadPref::SteamController2;
+        let mut named = state(&["LPad"], &[]);
+        named.pref = Some(sc2.to_u8());
+        s.set_state(named, 0.0);
+        assert_eq!(s.own_pref(), Some(sc2));
+        s.set_state(state(&[], &[]), 0.1);
+        assert_eq!(s.own_pref(), None);
+    }
+
+    /// A trackpad's dot needs both of its axes; the sticks' axes never place one.
+    #[test]
+    fn a_finger_needs_both_axes() {
+        let s = state(&[], &[("LX", 0.5), ("LPadX", -2.0), ("LPadY", 0.25)]);
+        assert_eq!(s.finger("LPad"), Some((-1.0, 0.25)));
+        assert_eq!(s.finger("Touchpad"), None);
+        assert_eq!(s.finger("L"), None, "LX is a stick, not a pad named L");
+        assert_eq!(s.finger(""), None);
+        let half = state(&[], &[("TouchpadX", 0.3)]);
+        assert_eq!(half.finger("Touchpad"), None);
     }
 
     /// Every pad kind has its own drawing; only Auto borrows one.
@@ -515,6 +592,10 @@ mod tests {
                 ("RX", 0.9),
                 ("LT", 0.4),
                 ("RT", 1.0),
+                ("LPadX", -0.5),
+                ("LPadY", 0.6),
+                ("TouchpadX", 0.4),
+                ("TouchpadY", -0.3),
             ],
         );
         for v in 1..=18 {

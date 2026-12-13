@@ -4,12 +4,13 @@ use super::events::touch_devices;
 use super::pace::{bump_stats_tier, frame_interval_ns};
 use super::restart::{restart_for, Dial, Restart, RestartFacts};
 use super::*;
+use pf_client_core::connect::ConnectOutcome;
+use pf_client_core::session::launch_refusal;
 
 impl StreamState {
-    /// `wake` pushes a [`FrameWake`] as each decoded frame lands, via a forwarder that
-    /// owns the pump's frame channel. The run loop can block in `wait_event_timeout`
-    /// and still present the instant a frame arrives. The forwarder exits when the
-    /// pump drops its sender.
+    /// `wake` pushes a [`FrameWake`] when a frame lands in the empty queue ([`FrameQueue`]),
+    /// so the run loop can block in `wait_event_timeout` and still present the instant a
+    /// frame arrives.
     pub(super) fn new(
         params: SessionParams,
         force_software: Arc<AtomicBool>,
@@ -27,31 +28,20 @@ impl StreamState {
         );
         let retry_params = params.clone();
         let handle = session::start(params);
-        let (wake_tx, wake_rx) = async_channel::bounded(2);
-        let pump_rx = handle.frames.clone();
-        let forwarder_drops = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let displaced = forwarder_drops.clone();
-        let _ = std::thread::Builder::new()
-            .name("pf-frame-wake".into())
-            .spawn(move || {
-                pf_client_core::audio_rt::boost_and_log("frame-wake");
-                while let Ok(f) = pump_rx.recv_blocking() {
-                    // Newest wins, like the pump's queue; a displaced frame is counted.
-                    if let Ok(Some(_)) = wake_tx.force_send(f) {
-                        displaced.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let _ = wake.push_custom_event(FrameWake);
-                }
-            });
+        let frames = FrameQueue::new(
+            handle.frames.clone(),
+            std::task::Waker::from(Arc::new(FrameWaker(wake))),
+        );
         let clock = LatchClock::new(native_refresh_hz);
         StreamState {
             handle,
-            frames: wake_rx,
+            frames,
             connector: None,
             capture: None,
             cursor_chan: None,
             access: pf_client_core::access::SessionAccess::default(),
             session_notice: None,
+            launch_told: None,
             ending_game: None,
             host_notice: None,
             touch_mouse: crate::touch::SteamTouchMouse::new(in_gamescope()),
@@ -75,7 +65,6 @@ impl StreamState {
             health_seen: None,
             last_forced: 0,
             store: FrameStore::new(usize::from(priority.fifo_capacity())),
-            forwarder_drops,
             mode_period_ns: clock.period_ns(),
             clock,
             pacer: SourcePacer::new(knobs.pace_tail, knobs.vrr_pace),
@@ -114,7 +103,6 @@ impl StreamState {
         self.handle.stop.store(true, Ordering::SeqCst);
         presenter.drop_video();
         self.store.clear();
-        drop_queued(&self.frames);
         drop_queued(&self.handle.frames);
         if let Some(t) = self.handle.thread.take() {
             let _ = t.join();
@@ -140,6 +128,73 @@ impl StreamState {
 pub(super) fn drop_queued<T>(frames: &async_channel::Receiver<T>) {
     frames.close();
     while frames.try_recv().is_ok() {}
+}
+
+type ArmedRecv<T> = std::pin::Pin<Box<dyn Future<Output = Result<T, async_channel::RecvError>>>>;
+
+/// A decoder's frame channel, read so that each frame wakes the run loop. While the channel
+/// is empty a receive stays armed with a waker that pushes [`FrameWake`]. The decoder's send
+/// runs that waker on the decoder's own thread, so SDL's wait ends with no thread between.
+/// The channel is the decoder's: depth 2, newest wins.
+pub(super) struct FrameQueue<T: 'static = DecodedFrame> {
+    rx: async_channel::Receiver<T>,
+    armed: Option<ArmedRecv<T>>,
+    waker: std::task::Waker,
+}
+
+impl<T: 'static> FrameQueue<T> {
+    pub(super) fn new(rx: async_channel::Receiver<T>, waker: std::task::Waker) -> FrameQueue<T> {
+        FrameQueue {
+            rx,
+            armed: None,
+            waker,
+        }
+    }
+
+    /// The oldest queued frame. `None` on an open channel leaves a receive armed, so the next
+    /// send wakes the loop.
+    pub(super) fn try_recv(&mut self) -> Option<T> {
+        if self.armed.is_none() {
+            match self.rx.try_recv() {
+                Ok(frame) => return Some(frame),
+                Err(async_channel::TryRecvError::Closed) => return None,
+                Err(async_channel::TryRecvError::Empty) => {
+                    let rx = self.rx.clone();
+                    self.armed = Some(Box::pin(async move { rx.recv().await }));
+                }
+            }
+        }
+        let armed = self.armed.as_mut()?;
+        let polled = armed
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&self.waker));
+        match polled {
+            std::task::Poll::Ready(received) => {
+                self.armed = None;
+                received.ok()
+            }
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    /// The waker this queue arms with, for another decoder's queue.
+    pub(super) fn waker(&self) -> &std::task::Waker {
+        &self.waker
+    }
+}
+
+/// Pushes [`FrameWake`]. It runs on the thread that sends into, or closes, a frame channel
+/// with a receive armed.
+struct FrameWaker(sdl3::event::EventSender);
+
+impl std::task::Wake for FrameWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let _ = self.0.push_custom_event(FrameWake);
+    }
 }
 
 /// Replace the params' requested w/h with the window's physical pixel size × the render
@@ -216,10 +271,24 @@ pub(super) fn hud_mode_tick(
     st.shown_mode = Some(m);
 }
 
+/// The size `mode` has on `window`'s panel as `fit` places it over the window. `None` when the
+/// panel states no size or the display's mode is unknown.
+fn resized_picture_mm(
+    window: &sdl3::video::Window,
+    mode: (u32, u32),
+    fit: punktfunk_core::video_fit::VideoFit,
+) -> Option<(u16, u16)> {
+    let panel = window_panel_mm(window)?;
+    let desktop = super::shell::native_mode_of(window)?;
+    let desktop = (desktop.width, desktop.height);
+    crate::display_size::picture_mm(mode, window.size_in_pixels(), desktop, panel, fit)
+}
+
 /// Fire the debounced `Reconfigure` once [`resize_decision`] settles. Physical pixels × the
-/// render scale, with the view [`window_mode`] pairs with them. [`resize_decision`] owns the
-/// debounce, the spacing between requests (the accept ack round-trips in milliseconds, so the
-/// spacing also keeps ~one request outstanding), the clamp, and the once-per-ask rule.
+/// render scale, with the view [`window_mode`] pairs with them and the size the picture then
+/// has on the glass. [`resize_decision`] owns the debounce, the spacing between requests (the
+/// accept ack round-trips in milliseconds, so the spacing also keeps ~one request
+/// outstanding), the clamp, and the once-per-ask rule.
 pub(super) fn resize_tick(
     st: &mut StreamState,
     window: &mut sdl3::video::Window,
@@ -260,11 +329,16 @@ pub(super) fn resize_tick(
                 height: h,
                 ..m
             };
-            if c.request_mode_view(mode, view).is_err() {
+            // The mode follows the window, so the picture covers it.
+            let mm = resized_picture_mm(window, (w, h), st.params.video_fit);
+            let size = punktfunk_core::quic::DisplaySize::changed(mm);
+            if c.request_mode_sized(mode, Some(view.unwrap_or((w, h))), size)
+                .is_err()
+            {
                 tracing::warn!("mode-switch request dropped — control channel closed");
             }
-            // A redial asks for the connector's mode; the view rides beside it.
-            st.params.view = view;
+            // A redial asks for the connector's mode; the view and the size ride beside it.
+            (st.params.view, st.params.display_mm) = (view, mm);
             st.resize_requested = Some(((w, h), view));
             st.resize_sent_at = Some(Instant::now());
             // Scrim + spinner until a frame at this size lands: the live drag stays
@@ -435,18 +509,13 @@ pub(super) fn ring_facts(
         mgmt_port: c.mgmt_port(),
         fp_hex: st.fp_hex.clone(),
         host_name: opts.window_title.clone(),
-        streamed_game: streamed_game(&st.params.host, (c.mgmt_port(), st.params.port), &st.fp_hex),
+        streamed_game: streamed_game(&st.fp_hex),
     }
 }
 
-/// The game this device launched that this stream plays, from the running cache. Keeps
-/// the cache fresh too: [`pf_client_core::library::refresh_running`] is TTL-gated.
-pub(super) fn streamed_game(
-    addr: &str,
-    (mgmt, port): (u16, u16),
-    fp_hex: &str,
-) -> Option<(String, String)> {
-    pf_client_core::library::refresh_running(addr, mgmt, port, fp_hex);
+/// The game this device launched that this stream plays, from the running cache. The
+/// stream's 1 Hz window close keeps that cache fresh.
+pub(super) fn streamed_game(fp_hex: &str) -> Option<(String, String)> {
     pf_client_core::library::running(fp_hex)
         .into_iter()
         .find(|g| g.streamed_here())
@@ -506,7 +575,18 @@ impl Shell {
                     self.on_connected(st, connector, mode, fingerprint)
                 }
                 SessionEvent::DecodeFacts(f) => st.facts = f,
-                SessionEvent::Notice(n) => st.session_notice = Some((n, Instant::now())),
+                SessionEvent::Notice(n) => {
+                    // A new launch verdict the host started nothing on ends the hold, once.
+                    let verdict = (st.connector.as_ref()).and_then(|c| c.launch_outcome());
+                    if verdict.is_some() && verdict != st.launch_told {
+                        st.launch_told = verdict;
+                        let line = st.launch_told.as_ref().and_then(launch_refusal);
+                        if let (Some(line), Some(o)) = (line, self.overlay.as_mut()) {
+                            o.session_phase(SessionPhase::LaunchRefused(&line));
+                        }
+                    }
+                    st.session_notice = Some((n, Instant::now()));
+                }
                 SessionEvent::Access { access, notice } => self.on_access(st, access, notice),
                 SessionEvent::Failed {
                     msg,
@@ -519,15 +599,17 @@ impl Shell {
                         return ControlFlow::Break(Outcome::Ended(reason));
                     }
                     self.window.set_title(&self.opts.window_title).ok();
-                    let phase =
-                        SessionPhase::Ended(if st.canceled { None } else { reason.as_deref() });
-                    self.end_stream(stream, phase);
+                    let end = match st.canceled {
+                        true => ConnectOutcome::Cancelled,
+                        false => ConnectOutcome::Ended(reason),
+                    };
+                    self.end_stream(stream, SessionPhase::Ended(end));
                     break;
                 }
                 // A restart the model declined: the player cancelled the dial.
                 SessionEvent::HostNotReady(_) | SessionEvent::CodecFallback { .. } => {
                     self.release_stream(st);
-                    self.end_stream(stream, SessionPhase::Ended(None));
+                    self.end_stream(stream, SessionPhase::Ended(ConnectOutcome::Cancelled));
                     break;
                 }
             }
@@ -579,12 +661,8 @@ impl Shell {
         let force_software = Arc::new(AtomicBool::new(false));
         params.force_software = force_software.clone();
         self.end_stream(stream, SessionPhase::Reconnecting(r.phase));
-        let mut next = self.start_stream(params, force_software);
+        let mut next = self.start_stream(params, force_software, None);
         next.redials = redials;
-        // The player's mute rides along: its uplink reads the flag once it runs.
-        if r.keep_mic_muted {
-            next.handle.mic.set_muted(true);
-        }
         *stream = Some(next);
     }
 
@@ -616,9 +694,8 @@ impl Shell {
         }
     }
 
-    /// A dial that is not dialled again. Single mode ends on it; browse shows it on the
-    /// console, or nothing when the player cancelled the dial. The console hears a profile
-    /// refusal first, so the failure asks again or prompts instead of toasting.
+    /// A dial that is not dialled again. Single mode ends on it; browse hands the console its
+    /// typed end, which routes a refusal by its reason. A dial the player cancelled ends silent.
     fn on_failed(
         &mut self,
         stream: &mut Option<StreamState>,
@@ -634,21 +711,15 @@ impl Shell {
             });
         }
         tracing::warn!(%msg, "connect failed — back to the console");
-        if let Some(o) = self.overlay.as_mut() {
-            use punktfunk_core::reject::RejectReason;
-            match refused {
-                Some(RejectReason::ProfileUnknown) => o.profile_gone(),
-                Some(RejectReason::ProfileLocked) => o.profile_locked(),
-                _ => {}
-            }
-        }
-        let phase = if stream.as_ref().is_some_and(|st| st.canceled) {
-            SessionPhase::Ended(None)
-        } else {
-            SessionPhase::Failed(&msg)
+        let canceled = stream.as_ref().is_some_and(|st| st.canceled);
+        let end = match (canceled, trust_rejected, refused) {
+            (true, ..) => ConnectOutcome::Cancelled,
+            (_, true, _) => ConnectOutcome::TrustRejected(msg),
+            (_, _, Some(reason)) => ConnectOutcome::Refused { msg, reason },
+            _ => ConnectOutcome::ConnectFailed(msg),
         };
         self.capture_off();
-        self.end_stream(stream, phase);
+        self.end_stream(stream, SessionPhase::Ended(end));
         ControlFlow::Continue(())
     }
 
@@ -750,11 +821,14 @@ impl Shell {
         }
     }
 
-    /// A new stream on `params`, sized to the window under Match-window.
+    /// A new stream on `params`, sized to the window under Match-window, with the size its
+    /// picture has on the glass. `asked` is a window size requested just before, which the
+    /// window may not have yet.
     pub(super) fn start_stream(
         &self,
         mut params: SessionParams,
         force_software: Arc<AtomicBool>,
+        asked: Option<(u32, u32)>,
     ) -> StreamState {
         if self.opts.match_window {
             apply_match_window(
@@ -764,6 +838,7 @@ impl Shell {
                 self.opts.render_scale_max_dim,
             );
         }
+        params.display_mm = self.display_mm(&params, asked);
         let mut screens = screens::ScreenWindows::default();
         params.screens = self.plan_screens(&mut screens, params.shows_screens, params.mode);
         let mut st = StreamState::new(
@@ -776,6 +851,32 @@ impl Shell {
         );
         st.screens = screens;
         st
+    }
+
+    /// The size `p.mode` has on the window's panel, as `p.video_fit` places it over the size
+    /// the client asked for ([`crate::display_size::shown_px`]). Under Match-window that is
+    /// the window's own size, and each resize sends the next ([`resize_tick`]).
+    fn display_mm(&self, p: &SessionParams, asked: Option<(u32, u32)>) -> Option<(u16, u16)> {
+        let panel = window_panel_mm(&self.window);
+        let desktop = super::shell::native_mode_of(&self.window).unwrap_or(self.native);
+        let desktop = (desktop.width, desktop.height);
+        let shown = crate::display_size::shown_px(
+            self.fullscreen,
+            desktop,
+            asked,
+            self.window.size_in_pixels(),
+        );
+        let mm = panel.and_then(|panel| {
+            crate::display_size::picture_mm(
+                (p.mode.width, p.mode.height),
+                shown,
+                desktop,
+                panel,
+                p.video_fit,
+            )
+        });
+        tracing::info!(?panel, ?mm, "picture size for the host's display");
+        mm
     }
 
     /// Take the settings this console launch resolved: the console outlives every stream, and
@@ -899,7 +1000,7 @@ impl Shell {
                         ActionOutcome::Handled => {}
                         ActionOutcome::Refused => {
                             if let Some(o) = self.overlay.as_mut() {
-                                o.session_phase(SessionPhase::Ended(None));
+                                o.session_phase(SessionPhase::Ended(ConnectOutcome::Ended(None)));
                             }
                         }
                         ActionOutcome::Start(params) => {
@@ -915,7 +1016,7 @@ impl Shell {
                                 prev.shutdown(&mut self.presenter);
                             }
                             self.adopt_launch(&params);
-                            *stream = Some(self.start_stream(*params, force_software));
+                            *stream = Some(self.start_stream(*params, force_software, None));
                             if let Some(o) = self.overlay.as_mut() {
                                 o.session_phase(SessionPhase::Connecting);
                             }
@@ -1168,7 +1269,14 @@ impl Shell {
                 self.capture_off();
             }
             RingCommand::ToggleMic => {
-                st.handle.mic.toggle();
+                // The one toggle: every ring slot, shortcut and pad chord lands here, and the
+                // next session starts from the mute it saves.
+                if let Some(muted) = st.handle.mic.toggle() {
+                    pf_client_core::trust::Settings::update(|s| {
+                        s.set_mic_muted(muted);
+                        true
+                    });
+                }
             }
             RingCommand::ToggleScrollInvert => {
                 if let Some(c) = st
@@ -1507,5 +1615,36 @@ mod tests {
             1,
             "the late frame is back"
         );
+    }
+
+    /// A send into a queue the loop found empty wakes the loop from the sender's thread. The
+    /// newest two frames wait, and a drained queue arms again for the next send.
+    #[test]
+    fn a_send_wakes_the_loop_and_the_newest_two_wait() {
+        use std::sync::atomic::AtomicU32;
+        struct Count(AtomicU32);
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let count = Arc::new(Count(AtomicU32::new(0)));
+        let wakes = || count.0.load(Ordering::Relaxed);
+        let (tx, rx) = async_channel::bounded(2);
+        let mut q = FrameQueue::new(rx, std::task::Waker::from(count.clone()));
+        assert_eq!(q.try_recv(), None);
+        tx.force_send(1).unwrap();
+        assert_eq!(wakes(), 1, "the send woke the loop");
+        tx.force_send(2).unwrap();
+        tx.force_send(3).unwrap();
+        assert_eq!(q.try_recv(), Some(2), "newest wins: 1 was displaced");
+        assert_eq!(q.try_recv(), Some(3));
+        assert_eq!(q.try_recv(), None);
+        let before = wakes();
+        tx.force_send(4).unwrap();
+        assert_eq!(wakes(), before + 1, "a drained queue is armed again");
+        drop(tx);
+        assert_eq!(q.try_recv(), Some(4));
+        assert_eq!(q.try_recv(), None, "closed and empty");
     }
 }

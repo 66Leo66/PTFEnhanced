@@ -99,19 +99,15 @@ impl<T> FrameStore<T> {
         self.frames.pop_front()
     }
 
-    /// Newest-wins at a latch slot, one frame of backlog allowed: the oldest frame `due`
-    /// goes out and one more may wait behind it; any older than those are replaced. A
-    /// stream above the panel rate so never queues behind the slot, while a successor
-    /// early by jitter waits for its own slot instead of displacing its predecessor.
-    /// Nothing due: `None`.
-    pub(crate) fn take_due_bounded(&mut self, due: impl Fn(&T) -> bool) -> Option<T> {
+    /// Newest-wins at a latch slot: the newest frame `due` goes out and any older one is
+    /// replaced, so a stream above the panel rate never queues behind the slot. The slot
+    /// pick holds a frame back while its predecessor is in flight; a successor due in
+    /// that time is the one the latch gets. Nothing due: `None`.
+    pub(crate) fn take_newest_due(&mut self, due: impl Fn(&T) -> bool) -> Option<T> {
         let n = self.frames.iter().take_while(|f| due(f)).count();
-        if n == 0 {
-            return None;
-        }
-        let drop = n.saturating_sub(2);
-        self.frames.drain(..drop);
-        self.replaced += drop as u32;
+        let older = n.checked_sub(1)?;
+        self.frames.drain(..older);
+        self.replaced += older as u32;
         self.frames.pop_front()
     }
 
@@ -548,9 +544,10 @@ enum PaceMode {
     Free,
     /// The latency intent on a measured VRR panel: the due time with a tight cushion.
     VrrLatency,
-    /// The latency intent on a fixed grid: newest-wins snapped onto the latch grid, the
-    /// tight cushion. Presented on arrival, a frame lands on the compositor's deadline
-    /// whenever the source clock drifts there, and every frame is then a coin toss.
+    /// The latency intent on a fixed grid: newest-wins, the tight cushion, one present per
+    /// refresh. A frame goes out at its due time unless the present before it has yet to
+    /// latch. Presented on arrival, a frame lands on the compositor's deadline whenever
+    /// the source clock drifts there, and every frame is then a coin toss.
     GridLatency,
 }
 
@@ -644,6 +641,13 @@ impl SourcePacer {
     /// for its latch slot on a fixed grid.
     pub(crate) fn paces_latency(&self) -> bool {
         matches!(self.mode, PaceMode::VrrLatency | PaceMode::GridLatency)
+    }
+
+    /// The presents follow this session's pacing, not the frames' arrival: every smoothing
+    /// drain, and the latency intent where it is paced. Their spacing is then whole slots
+    /// the drain chose, which tell the latch clock nothing about the panel.
+    pub(crate) fn own_cadence(&self, smoothing: bool) -> bool {
+        smoothing || self.paces_latency()
     }
 
     /// Re-anchor on the next frame (display change, accepted mode switch). Measured
@@ -840,29 +844,25 @@ mod tests {
         assert_eq!(s.take_counters(), (1, 0));
     }
 
-    /// At a latch slot the oldest due frame goes out and one more may wait behind it;
-    /// beyond that the oldest are replaced. A frame not yet due waits.
+    /// At a latch slot the newest due frame goes out and the older due ones are replaced.
+    /// A frame not yet due waits.
     #[test]
-    fn a_due_frame_goes_out_at_the_slot_with_one_of_backlog() {
+    fn the_newest_due_frame_goes_out_at_the_slot() {
         let mut s: FrameStore<u32> = FrameStore::new(0);
         s.set_paced(true);
-        assert_eq!(s.take_due_bounded(|_| true), None);
+        assert_eq!(s.take_newest_due(|_| true), None);
         s.submit(10);
         s.submit(20);
-        assert_eq!(
-            s.take_due_bounded(|&v| v <= 20),
-            Some(10),
-            "an early successor waits for its own slot"
-        );
+        assert_eq!(s.take_newest_due(|&v| v <= 10), Some(10), "20 is not due");
         s.submit(30);
         s.submit(40);
         assert_eq!(
-            s.take_due_bounded(|_| true),
+            s.take_newest_due(|&v| v <= 30),
             Some(30),
-            "three due: 20 is replaced, 40 waits"
+            "two due: 20 is replaced, 40 waits"
         );
-        assert_eq!(s.take_due_bounded(|&v| v <= 30), None, "40 is not due");
-        assert_eq!(s.take_due_bounded(|_| true), Some(40));
+        assert_eq!(s.take_newest_due(|&v| v <= 30), None, "40 is not due");
+        assert_eq!(s.take_newest_due(|_| true), Some(40));
         assert_eq!(s.take_counters(), (1, 0));
     }
 
@@ -1471,6 +1471,49 @@ mod tests {
         );
         off.follow(Cadence::Variable, true, false);
         assert!(!off.paces_latency());
+    }
+
+    /// A paced latency drain presents on the latch clock's own slots, so a half-rate
+    /// picture — a session that opens on a still page, a 45 fps cutscene — leaves the
+    /// panel's period alone. Read as a slower panel, it locks the drain to every second
+    /// refresh for the rest of the session. An arrival-driven drain does teach the clock.
+    #[test]
+    fn a_paced_latency_drain_keeps_the_panels_period_through_a_slow_picture() {
+        const P: u64 = 11_111_111;
+        let mut paced = SourcePacer::new(false, true);
+        paced.follow(Cadence::Unknown, true, false);
+        let mut arrival = SourcePacer::new(false, false);
+        arrival.follow(Cadence::Unknown, true, false);
+        assert!(paced.own_cadence(false) && !arrival.own_cadence(false));
+        assert!(
+            arrival.own_cadence(true),
+            "every smoothing drain is its own"
+        );
+        // (stamps at the panel rate first, the drain's own cadence, the period after)
+        for (learned_first, own, want) in [
+            (false, paced.own_cadence(false), P),
+            (true, paced.own_cadence(false), P),
+            (false, arrival.own_cadence(false), 2 * P),
+            (true, arrival.own_cadence(false), 2 * P),
+        ] {
+            let (mut c, mut t) = (LatchClock::new(90), 1_000_000_000u64);
+            if learned_first {
+                for _ in 0..=GRID_OBSERVE_EVERY {
+                    t += P;
+                    c.note_batch(&[t], own);
+                }
+                assert_eq!(c.period_ns(), P);
+            }
+            for _ in 0..=GRID_OBSERVE_EVERY * 9 {
+                t += 2 * P;
+                c.note_batch(&[t], own);
+            }
+            assert_eq!(
+                c.period_ns(),
+                want,
+                "learned first {learned_first}, own {own}"
+            );
+        }
     }
 
     /// The tail policy reaches the clock where frames go out at their due time: a late

@@ -16,8 +16,8 @@
 //! The tray's `tray-token` (bearer, loopback) is not a lane: it opens `/local/summary` alone.
 
 use super::shared::*;
-use crate::https::PeerCertFingerprint;
 use crate::https::{PeerAddr, PipePlugin};
+use crate::https::{PeerCertFingerprint, PeerCertKey};
 use axum::extract::{FromRequestParts, Request};
 use axum::http::header;
 use axum::http::request::Parts;
@@ -266,17 +266,28 @@ pub(crate) async fn require_auth(
     }
     // Fingerprint is attached by `serve_https` from the verified peer cert. Paired-to-stream
     // is not paired-to-administer: only [`cert_may_access`]; everything else needs the bearer.
-    if let Some(PeerCertFingerprint(Some(fp))) = req.extensions().get::<PeerCertFingerprint>() {
+    // The device is the record the certificate names or pins, keyed by the record's name.
+    let presented = req.extensions().get::<PeerCertFingerprint>();
+    let presented = presented.and_then(|p| p.0.as_deref());
+    // A certificate this host refuses, paired or not, is an app too old for it. Only the HTTPS
+    // listener names the key; the QUIC lane refused its certificate at the handshake.
+    let key = req.extensions().get::<PeerCertKey>();
+    let refused = |n: &crate::native_pairing::NativePairing| {
+        presented.is_some() && key.is_some_and(|k| n.refuses_cert(k.0))
+    };
+    if st.native.as_ref().is_some_and(|n| refused(n)) {
+        return api_error_coded(
+            StatusCode::FORBIDDEN,
+            "client_update_required",
+            "This host no longer accepts this version of the app. Update the app, then connect again.",
+        );
+    }
+    let device = st.native.as_ref().zip(presented);
+    if let Some((n, fp)) = device.and_then(|(n, fp)| Some((n, n.device_hex(fp, None)?))) {
         // `effective`, not `is_paired`. The expiry-blind verb answers "is this device listed"
         // (the roster). Authorizing on the listing would leave a lapsed guest on this lane
         // for as long as the record sits in the store.
-        if device_may(&req)
-            && st
-                .native
-                .as_ref()
-                .is_some_and(|n| n.effective(fp, crate::clock::unix_secs()).is_some())
-        {
-            let fp = fp.clone();
+        if device_may(&req) && n.effective(&fp, crate::clock::unix_secs()).is_some() {
             return forward_device(req, next, fp, from_loopback).await;
         }
     }
@@ -635,6 +646,11 @@ pub(crate) fn plugin_may_access(method: &Method, path: &str) -> bool {
         // overview and `/plugin-access/{}/decide` are deliberately absent here.
         (&Method::GET, "/api/v1/plugin-access/requests"),
         (&Method::POST, "/api/v1/plugin-access/requests"),
+        // A plugin's files in its own network grants, which the host opens for it.
+        (&Method::GET, "/api/v1/plugin-access/net/tree"),
+        (&Method::GET, "/api/v1/plugin-access/net/file"),
+        (&Method::PUT, "/api/v1/plugin-access/net/file"),
+        (&Method::POST, "/api/v1/plugin-access/net/change"),
         (&Method::PUT, "/api/v1/plugins/{}"),
         (&Method::DELETE, "/api/v1/plugins/{}"),
         (&Method::GET, "/api/v1/plugins/{}/ui/attach"),

@@ -50,6 +50,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -145,6 +146,8 @@ fun StreamScreen(
         StreamUi(
             handle, initialAccess, initialSettings.statsVerbosity, initialSettings.invertScroll,
             readTouchpad = { HostTouchpad.read(handle) },
+            initialMicMuted = MicMuteMemory.muted(context),
+            keepMicMuted = { MicMuteMemory.keep(context, it) },
         ).also { it.seed() }
     }
 
@@ -386,10 +389,11 @@ fun StreamScreen(
     val openRingCentred = { ring.openAt(Offset(containerSize.width / 2f, containerSize.height / 2f)) }
     // The quick-action ring (design/touch-client-overlay.md §2). Back opens it at the screen
     // centre instead of ending the session; "End stream" is a slot inside, behind a two-press arm.
-    // Back never falls through: an edge swipe mid-game must not tear the session down.
+    // Back never falls through: an edge swipe mid-game must not tear the session down. A system
+    // Back raised by a Back key the stream took ([TakenBack]) does nothing here.
     BackHandler {
         when {
-            activity?.mouseForwarder?.backIsMouseEcho() == true -> {}
+            activity?.takenBack?.skips() == true -> {}
             ring.sheet -> ring.sheet = false
             ring.committed -> ring.close()
             backOpensRing -> openRingCentred()
@@ -531,7 +535,7 @@ fun StreamScreen(
             hostRecord?.let { kh ->
                 scope.launch(Dispatchers.IO) {
                     (IdentityStore(context).load() as? IdentityLoad.Ok)?.identity?.let { id ->
-                        HostActions.invoke(id, kh.address, kh.effectiveMgmtPort, kh.fpHex, kh.name, act.id, act.text(context.resources), kh.port)
+                        HostActions.invoke(id, kh.address, kh.effectiveMgmtPort, kh.pins, kh.name, act.id, act.text(context.resources), kh.port)
                     }
                 }
             }
@@ -563,7 +567,7 @@ fun StreamScreen(
                 scope.launch {
                     val outcome = withContext(Dispatchers.IO) {
                         (IdentityStore(context).load() as? IdentityLoad.Ok)?.identity?.let { id ->
-                            LibraryClient.endGame(id, kh.address, kh.effectiveMgmtPort, kh.fpHex, appId, kh.port)
+                            LibraryClient.endGame(id, kh.address, kh.effectiveMgmtPort, kh.pins, appId, kh.port)
                         } ?: GameEnd.Failed(say(R.string.android_lib_error_no_identity))
                     }
                     // Gone either way: leave as End stream does. A refusal keeps the stream.
@@ -710,19 +714,34 @@ fun StreamScreen(
         val panel = (rootSize.height - s.hingePx).coerceAtLeast(1)
         return (h.toLong() * s.videoPx / panel).toInt().coerceIn(0, h)
     }
-    fun upperFrame(): VideoFrame =
-        videoFrame().let { if (spanned) VideoFrame(it.fit, it.width, it.height, 0, splitRow()) else it }
-    fun lowerFrame(): VideoFrame =
-        videoFrame().let { val top = splitRow(); VideoFrame(it.fit, it.width, it.height, top, it.height - top) }
+    // A fold's two halves share this window and its touch surface, so a pointer pressed in one
+    // and dragged over the other maps through that half. A second display's halves do not.
+    fun halves() = spannedHalves(videoFrame(), splitRow(), split?.takeIf { companionDisplay == null }, rootSize.height)
+    fun upperFrame(): VideoFrame = if (spanned) halves().first else videoFrame()
+    fun lowerFrame(): VideoFrame = halves().second
+    // One pen lane per session, whichever box the pen is over (design/pen-tablet-input.md §7),
+    // against a HOST_CAP_PEN host with the POINTER grant. Its heartbeat keeps a still stroke
+    // alive; cancelling it lifts the pen.
+    val stylus = remember(handle, pointerOk) {
+        if (pointerOk && NativeBridge.nativeHostSupportsPen(handle)) {
+            StylusStream { s, n -> NativeBridge.nativeSendPen(handle, s, n) }
+        } else {
+            null
+        }
+    }
+    if (stylus != null) LaunchedEffect(stylus) { stylus.heartbeatLoop() }
     /**
      * The picture in one box: [surface] at [frame]'s placement, the gesture layer over it, and
      * with [chrome] everything else drawn on it or read off it — the HUD and hints, the pad, the
-     * ring. [frame] is the whole picture, or the half this box shows when it spans two screens.
-     * The box with the chrome is the one the mouse and the ring measure against.
+     * ring. [frame] is the whole picture, or the half this box shows when it spans two screens;
+     * the pointer handlers read the latest one, so a layout switch remaps a running stroke. The
+     * box with the chrome is the one the mouse and the ring measure against.
      */
     val picture: @Composable (Modifier, () -> VideoFrame, @Composable (FrameMap) -> Unit, Boolean) -> Unit =
         { modifier, frame, surface, chrome ->
             var size by remember { mutableStateOf(IntSize.Zero) }
+            // A pointer handler keeps the lambda it started with; this one reads the newest frame.
+            val liveFrame = rememberLive(frame)
             Box(
                 modifier = modifier
                     .then(
@@ -827,25 +846,20 @@ fun StreamScreen(
                 // put), or real multi-touch passthrough — see TouchInput.kt. Passthrough gets no
                 // keyboard gesture: its fingers belong to the host verbatim (a swipe there may BE a
                 // host-OS gesture), so intercepting three fingers would corrupt real multi-touch.
-                // Stylus lane (design/pen-tablet-input.md §7): against a HOST_CAP_PEN host a stylus
-                // splits out of BOTH touch models onto the pen plane; its heartbeat coroutine keeps a
-                // stationary held stroke alive (and its cancellation lifts everything on teardown).
+                // A stylus goes to the session's pen lane through its own pointer handler, beside the
+                // finger one, in every touch mode.
                 // The POINTER grant gates the whole touch/stylus capture layer — "don't capture what
                 // can't land": ungranted, no gesture handler is installed at all (and no pen lane opens),
                 // rather than fingers being read into events the host will drop. Keyed on the grant so an
                 // AccessUpdate flipping it mid-session swaps the layer live.
-                val stylus = remember(handle, pointerOk) {
-                    if (pointerOk && NativeBridge.nativeHostSupportsPen(handle)) StylusStream(handle) else null
-                }
-                if (stylus != null) {
-                    LaunchedEffect(stylus) { stylus.heartbeatLoop() }
-                }
                 Box(
-                    Modifier.fillMaxSize().pointerInput(handle, touchMode, pointerOk) {
+                    Modifier.fillMaxSize().then(
+                        if (stylus != null) Modifier.pointerInput(stylus) { streamStylus(stylus, liveFrame) } else Modifier,
+                    ).pointerInput(handle, touchMode, pointerOk) {
                         when {
                             !pointerOk -> {} // no capture — the Access chip is what says why
                             touchMode == TouchMode.TOUCH ->
-                                streamTouchPassthrough(NativeTouchSink(handle), stylus, frame)
+                                streamTouchPassthrough(NativeTouchSink(handle), stylus, liveFrame)
                             else -> streamTouchInput(
                                 if (touchMode == TouchMode.OFF) {
                                     DroppedTouchSink
@@ -853,7 +867,7 @@ fun StreamScreen(
                                     NativeTouchSink(handle, peripherals::handBack)
                                 },
                                 stylus,
-                                frame,
+                                liveFrame,
                                 trackpad = touchMode != TouchMode.POINTER,
                                 frames = { liveFrames },
                                 onCycleStats = { ui.statsVerbosity = ui.statsVerbosity.next() },
@@ -929,6 +943,7 @@ fun StreamScreen(
                     // Real IME text path when the host types committed text (see KeyCaptureView).
                     v.textHandle =
                         if (NativeBridge.nativeTextInputSupported(handle)) handle else 0L
+                    v.keyLatch = peripherals.keyLatch
                     v.setOnCapturedPointerListener { _, ev ->
                         (ctx as? MainActivity)?.mouseForwarder?.onCapturedPointer(ev) ?: false
                     }
@@ -985,6 +1000,23 @@ fun StreamScreen(
                     onRetry = { endAway(true, SessionEndReason.GAME_EXITED) },
                     onShow = { launchHold = null },
                 )
+            }
+        }
+        // Over everything while the summoned keyboard is up. A TV's remote cannot reach its keys.
+        if (!isTv && keyCapture?.imeShown == true) {
+            KeyRow(
+                overlayCfg.rowButtons, overlayCfg, ringActions, peripherals.keyLatch, haptics,
+                onPress = { keyCapture?.settleIme() },
+            ) { action, phase ->
+                // The row is up only with the keyboard, so there the Keyboard action hides it.
+                if (action == Shortcuts.Action.Slot(SlotId.Keyboard)) {
+                    showKeyboard(false)
+                } else {
+                    fireShortcut(
+                        action, phase, handle, ring, overlayCfg, ringActions, context, shortcutArm, openRingCentred,
+                        confirmEndStream = true,
+                    ) { ui.shortcutHint = it }
+                }
             }
         }
     }
@@ -1247,11 +1279,27 @@ internal class KeyCaptureView(context: Context) : View(context) {
     /** The session handle when the host types committed text; `0` = VK-only fallback. */
     var textHandle: Long = 0L
 
-    /** Whether [setImeVisible] last showed the IME — for toggle-style callers (remote pointer). */
-    var imeShown = false
+    /** The session's latched modifiers, which typing on the text path goes under ([HostTextConnection]). */
+    var keyLatch: KeyLatch? = null
+
+    /**
+     * Whether [setImeVisible] last showed the IME — for toggle-style callers (remote pointer) and
+     * the key row. Compose state, so the row follows it.
+     */
+    var imeShown by mutableStateOf(false)
         private set
 
     override fun onCheckIsTextEditor(): Boolean = imeShown
+
+    /**
+     * The IME starts over on a fresh, empty connection, its composition left standing on the host
+     * as typed. A key from outside the IME moves the host's caret, so the next diff must not reach
+     * back past it.
+     */
+    fun settleIme() {
+        if (!imeShown || textHandle == 0L) return
+        (context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)?.restartInput(this)
+    }
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         // Only an editor while the user has SUMMONED the keyboard (gesture / remote toggle).
@@ -1265,7 +1313,7 @@ internal class KeyCaptureView(context: Context) : View(context) {
         return if (textHandle != 0L) {
             outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
                 InputType.TYPE_TEXT_FLAG_AUTO_CORRECT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            HostTextConnection(this, textHandle)
+            HostTextConnection(this, textHandle, keyLatch)
         } else {
             outAttrs.inputType = InputType.TYPE_NULL
             BaseInputConnection(this, false)
@@ -1324,15 +1372,20 @@ internal class KeyCaptureView(context: Context) : View(context) {
  * Known approximation: diff lengths are counted in Unicode scalars, assuming one host Backspace
  * deletes one scalar — true for the composition text IMEs actually produce (emoji and other
  * multi-unit graphemes commit directly rather than composing).
+ *
+ * Committed text carries no modifiers. While [latch] holds one, what the IME types goes through
+ * [KeyLatch.type] instead ([underLatch]).
  */
 private class HostTextConnection(
-    view: KeyCaptureView,
+    private val view: KeyCaptureView,
     private val handle: Long,
+    private val latch: KeyLatch?,
 ) : BaseInputConnection(view, true) {
     /** What the host currently shows of the active composition ("" = none). */
     private var sentComposition = ""
 
     override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
+        if (underLatch(text)) return true
         retype(text.toString())
         sentComposition = ""
         val ok = super.commitText(text, newCursorPosition)
@@ -1341,8 +1394,21 @@ private class HostTextConnection(
     }
 
     override fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean {
+        if (underLatch(text)) return true
         retype(text.toString())
         return super.setComposingText(text, newCursorPosition)
+    }
+
+    /**
+     * [text] typed under a latched modifier goes as a key press, or as text once the latch is up.
+     * The mirror never takes it and the IME starts over, so neither keeps a character the host
+     * never showed. The row settled the IME at the latch, so [text] is this keystroke alone.
+     */
+    private fun underLatch(text: CharSequence): Boolean {
+        val held = latch?.takeIf { it.latched.isNotEmpty() && text.isNotEmpty() } ?: return false
+        held.type(text.toString(), ::sendText)
+        view.settleIme()
+        return true
     }
 
     override fun finishComposingText(): Boolean {
@@ -1402,9 +1468,11 @@ private class HostTextConnection(
         if (chunk.isNotEmpty()) NativeBridge.nativeSendText(handle, chunk.toString())
     }
 
+    /** One key down and up: the next key for a latched modifier, which lets go after it. */
     private fun tapVk(vk: Int) {
         NativeBridge.nativeSendKey(handle, vk, true, 0)
         NativeBridge.nativeSendKey(handle, vk, false, 0)
+        latch?.release()
     }
 
     /** Bound the mirror buffer: once nothing is composing, old text serves no purpose. */
@@ -1424,3 +1492,15 @@ private class HostTextConnection(
 /** The wire pads the controller-mouse toggle acts on: the ring's opener, else every open pad. */
 private fun padMouseTarget(ring: RingState, router: GamepadRouter?): Int =
     ring.opener?.let { 1 shl it } ?: (router?.padMask() ?: 0)
+
+/**
+ * A lambda that calls the newest [f] this composition passed in, for a pointer handler that keeps
+ * the lambda it started with. Two references to one local function are equal whatever they
+ * captured, so the state compares by instance; an equality check would keep the first one.
+ */
+@Composable
+internal fun <T> rememberLive(f: () -> T): () -> T {
+    val latest = remember { mutableStateOf(f, referentialEqualityPolicy()) }
+    latest.value = f
+    return remember { { latest.value() } }
+}

@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -61,6 +62,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -70,12 +72,15 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
@@ -88,6 +93,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.window.core.layout.WindowSizeClass
 import coil3.ImageLoader
 import io.unom.punktfunk.components.PRESENCE_ONLINE
 import io.unom.punktfunk.components.SCREEN_MARGIN
@@ -153,6 +159,8 @@ internal fun TouchLibrary(
     onDesktop: (KnownHost) -> Unit = {},
     /** Drawn over the sections, inside the scroll: the shelf chips. */
     header: (@Composable () -> Unit)? = null,
+    /** Save a launcher file for each of these titles; the caller asks for the folder. */
+    onLauncherFiles: (List<GameEntry>) -> Unit = {},
 ) {
     val showsHidden = hidesFor != null && hidden != null
     var search by rememberSaveable { mutableStateOf("") }
@@ -192,6 +200,8 @@ internal fun TouchLibrary(
                         hidesFor = hidesFor,
                         onHidden = { onHidden(true) },
                         onCustomize = { customize = true },
+                        onLauncherFiles = ready?.games?.takeIf { it.isNotEmpty() }
+                            ?.let { games -> { onLauncherFiles(games) } },
                         onReload = onReload.takeIf { state !is LibState.Loading },
                     )
                 }
@@ -265,6 +275,11 @@ internal fun TouchLibrary(
         LibrarySectionsSheet(layout, onLayout) { customize = false }
     }
     // The title as the shelf has it now: a favorite or a download may have moved since it opened.
+    // A title that left the shelf closes it, so it does not come back with the title.
+    LaunchedEffect(ready?.games) {
+        val open = detail ?: return@LaunchedEffect
+        if (ready != null && ready.games.none { it.id == open.id }) detail = null
+    }
     detail?.let { opened -> ready?.games?.firstOrNull { it.id == opened.id } }?.let { game ->
         val up = ready!!.running[game.id]
         TitleDetailSheet(
@@ -379,9 +394,15 @@ private fun ChoiceItem(label: String, selected: Boolean, onClick: () -> Unit) {
     )
 }
 
-/** The shelf's own acts: its sections, what its profile hides, and a reload. */
+/** The shelf's own acts: its sections, what its profile hides, its titles' launcher files, and a reload. */
 @Composable
-private fun ShelfMenu(hidesFor: String?, onHidden: () -> Unit, onCustomize: () -> Unit, onReload: (() -> Unit)?) {
+private fun ShelfMenu(
+    hidesFor: String?,
+    onHidden: () -> Unit,
+    onCustomize: () -> Unit,
+    onLauncherFiles: (() -> Unit)?,
+    onReload: (() -> Unit)?,
+) {
     var open by remember { mutableStateOf(false) }
     Box {
         IconButton(onClick = { open = true }) {
@@ -402,6 +423,16 @@ private fun ShelfMenu(hidesFor: String?, onHidden: () -> Unit, onCustomize: () -
                     onClick = {
                         open = false
                         onHidden()
+                    },
+                )
+            }
+            // There once the shelf has titles.
+            if (onLauncherFiles != null) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.link_launcher_files)) },
+                    onClick = {
+                        open = false
+                        onLauncherFiles()
                     },
                 )
             }
@@ -490,7 +521,7 @@ private sealed interface Cell {
     val key: String
 
     data class Band(override val key: String, val content: @Composable () -> Unit) : Cell
-    data class Tile(val game: GameEntry, val caption: String?) : Cell {
+    data class Tile(val game: GameEntry) : Cell {
         override val key get() = "game-${game.id}"
     }
 }
@@ -511,6 +542,8 @@ private class TileContext(
     val onFavorite: ((GameEntry) -> Unit)?,
     val onDetails: ((GameEntry) -> Unit)?,
     val onHide: (GameEntry) -> Unit,
+    /** A tile showing this title took focus (`true`) or lost it. */
+    val onFocus: (id: String, focused: Boolean) -> Unit = { _, _ -> },
 )
 
 /**
@@ -570,27 +603,70 @@ internal fun TouchGrid(
         }
     }
     // A title that leaves hands focus to the next one in the grid, else the one before.
-    val flat = rows.games.flatMap { it.games }
+    val flat = remember(rows) { rows.games.flatMap { it.games } }
+    // One tile list per group, built once per list. A tile's sort figure is worded as it draws,
+    // so a recomposition words the tiles on screen, not the whole catalog.
+    val groupTiles = remember(rows) { rows.games.map { group -> group.games.map { Cell.Tile(it) } } }
     fun next(game: GameEntry) = flat.indexOf(game).let { i -> (flat.getOrNull(i + 1) ?: flat.getOrNull(i - 1))?.id }
+    // The focused title. A tile that loses focus while its title is still listed clears it; one
+    // that loses it because a new list took its title away keeps it, so focus moves on below.
+    var focused by remember { mutableStateOf<String?>(null) }
+    var handed by remember { mutableStateOf<String?>(null) }
+    var before by remember { mutableStateOf(flat) }
+    val listed by rememberUpdatedState(flat)
+    // A hand-off lasts until focus lands anywhere or the next list: a neighbour out of the
+    // composed range never grabs focus later.
+    LaunchedEffect(flat) {
+        val at = focused?.let { id -> before.indexOfFirst { it.id == id } } ?: -1
+        val stays = { g: GameEntry -> flat.any { it.id == g.id } }
+        handed = if (at >= 0 && refocus == null && flat.none { it.id == focused }) {
+            (before.drop(at + 1).firstOrNull(stays) ?: before.take(at).lastOrNull(stays))?.id
+        } else {
+            null
+        }
+        before = flat
+    }
     val tiles = loader?.let {
         TileContext(
             it, running, downloads, grants, favorites, hidden, hideLabel, onLaunch, onLink, onEndGame, onFiles,
             onFavorite, onDetails, onHide = { game -> onHide(game, next(game)) },
+            onFocus = { id, has ->
+                if (has) {
+                    focused = id
+                    handed = null
+                } else if (focused == id && listed.any { it.id == id }) {
+                    focused = null
+                }
+            },
         )
     }
 
+    // A compact window (a phone) fits three covers across: 96 dp, since a 360 dp phone has
+    // 320 dp between its margins. A wider window keeps its larger minimum.
+    val column = if (LocalWindowInfo.current.containerDpSize.width < WindowSizeClass.WIDTH_DP_MEDIUM_LOWER_BOUND.dp) {
+        96.dp
+    } else {
+        130.dp
+    }
     val cells = buildList {
         // Always first, even empty: the grid holds its first item in place, so a row that
         // appears under this one shows at the top instead of above the view.
         add(Cell.Band("header") { header?.invoke() })
-        fun strip(section: LibrarySection, label: Int, games: List<GameEntry>, caption: (GameEntry) -> String?) {
+        fun strip(section: LibrarySection, label: Int, games: List<GameEntry>, stat: (GameEntry) -> String?) {
             if (games.isEmpty() || tiles == null) return
             add(Cell.Band("heading-${section.id}") { SectionHeading(stringResource(label)) })
             add(
                 Cell.Band("strip-${section.id}") {
-                    Strip {
-                        items(games, key = { it.id }) { game ->
-                            TouchPoster(game, tiles, caption(game), modifier = Modifier.width(STRIP_TILE))
+                    // The grid's column width, so with the grid's gap a row stands on its columns.
+                    BoxWithConstraints {
+                        val density = LocalDensity.current
+                        val tile = with(density) {
+                            gridColumn(constraints.maxWidth, column.roundToPx(), GRID_GAP.roundToPx()).toDp()
+                        }
+                        Strip {
+                            items(games, key = { it.id }) { game ->
+                                TouchPoster(game, tiles, stat(game), modifier = Modifier.width(tile))
+                            }
                         }
                     }
                 },
@@ -614,13 +690,13 @@ internal fun TouchGrid(
                 LibrarySection.LAUNCHERS -> strip(section, R.string.lib_section_launchers, rows.launchers) { null }
                 // The console's band of platform and store tiles; here Group does that.
                 LibrarySection.COLLECTIONS -> {}
-                LibrarySection.GAMES -> rows.games.forEach { group ->
+                LibrarySection.GAMES -> rows.games.forEachIndexed { i, group ->
                     // A hidden shelf of one group is a plain grid.
                     if (!hidden || rows.games.size > 1) {
                         val heading = group.key.label(res)
                         add(Cell.Band("heading-${group.key}") { SectionHeading(heading) })
                     }
-                    group.games.forEach { add(Cell.Tile(it, sortCaption(layout.sort, it, res))) }
+                    addAll(groupTiles[i])
                 }
             }
         }
@@ -643,13 +719,13 @@ internal fun TouchGrid(
         grid.scrollToItem(index)
     }
     LazyVerticalGrid(
-        columns = GridCells.Adaptive(minSize = 130.dp),
+        columns = GridCells.Adaptive(minSize = column),
         state = grid,
         modifier = modifier.fillMaxWidth(),
         // The header item's spacing makes up the top margin.
         contentPadding = PaddingValues(start = SCREEN_MARGIN, end = SCREEN_MARGIN, top = 4.dp, bottom = SCREEN_MARGIN),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(GRID_GAP),
+        verticalArrangement = Arrangement.spacedBy(GRID_GAP),
     ) {
         items(
             count = cells.size,
@@ -661,8 +737,12 @@ internal fun TouchGrid(
                 is Cell.Band -> cell.content()
                 is Cell.Tile -> if (tiles != null) {
                     TouchPoster(
-                        cell.game, tiles, cell.caption,
-                        takeFocus = refocus == cell.game.id, onFocused = onRefocused,
+                        cell.game, tiles, sortStat(layout.sort, cell.game, res),
+                        takeFocus = refocus == cell.game.id || handed == cell.game.id,
+                        onFocused = {
+                            onRefocused()
+                            handed = null
+                        },
                     )
                 }
             }
@@ -671,15 +751,23 @@ internal fun TouchGrid(
 }
 
 
-/** A row's poster width: the grid's column minimum, so a row's posters match the grid's. */
-private val STRIP_TILE = 130.dp
+/** The gap between the grid's tiles both ways, and between a row's. */
+private val GRID_GAP = 12.dp
 
-/** What a tile says under its title for the sort: when it was played, or for how long. */
-private fun sortCaption(sort: LibrarySortKey, game: GameEntry, res: android.content.res.Resources): String? =
+/**
+ * One column's width in px as `GridCells.Adaptive` splits [available]: the most columns of at
+ * least [minimum] that fit with [gap] between them.
+ */
+internal fun gridColumn(available: Int, minimum: Int, gap: Int): Int {
+    val count = maxOf((available + gap) / (minimum + gap), 1)
+    return (available - gap * (count - 1)) / count
+}
+
+/** The sort's figure for a tile's meta line: when it was played, or for how long. */
+private fun sortStat(sort: LibrarySortKey, game: GameEntry, res: android.content.res.Resources): String? =
     when (sort) {
-        // Blank, not null, for a title with nothing recorded: its tile keeps the line.
-        LibrarySortKey.RECENT -> PlayStatsText.lastPlayed(res, game.stats).orEmpty()
-        LibrarySortKey.PLAYTIME -> PlayStatsText.playTime(res, game.stats).orEmpty()
+        LibrarySortKey.RECENT -> PlayStatsText.lastPlayed(res, game.stats)
+        LibrarySortKey.PLAYTIME -> PlayStatsText.playTime(res, game.stats)
         else -> null
     }
 
@@ -705,12 +793,12 @@ private fun SectionHeading(text: String) {
     )
 }
 
-/** A horizontal row that scrolls across the grid's margins to the screen's edges. */
+/** A horizontal row that scrolls across the grid's margins to the screen's edges, at the grid's gap. */
 @Composable
 internal fun Strip(content: androidx.compose.foundation.lazy.LazyListScope.() -> Unit) {
     LazyRow(
         contentPadding = PaddingValues(horizontal = SCREEN_MARGIN),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(GRID_GAP),
         modifier = Modifier.bleed(SCREEN_MARGIN),
         content = content,
     )
@@ -770,16 +858,16 @@ private fun DesktopCard(tile: DesktopTile, onClick: () -> Unit) {
 }
 
 /**
- * One tile: 2:3 poster, store badge, title, and [caption] when the sort or the row has one. A tap
- * launches; a long press opens the title's acts. A hidden tile is dimmed, and its menu only shows
- * it again.
+ * One tile: the 2:3 poster with the title's state on it, then two lines that are always filled:
+ * the title, and where it is from with [stat] when the sort or the row has one. A tap launches; a
+ * long press opens the title's acts. A hidden tile is dimmed, and its menu only shows it again.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TouchPoster(
     game: GameEntry,
     tiles: TileContext,
-    caption: String?,
+    stat: String?,
     modifier: Modifier = Modifier,
     /** Take focus now: the title beside this one just left. */
     takeFocus: Boolean = false,
@@ -797,11 +885,7 @@ private fun TouchPoster(
     val download = tiles.downloads[game.id]
     val files = InstallAction.forTitle(game.install, download, tiles.grants)
     val badge = TileBadge.forTitle(game.install, download)
-    val store = game.storeLabel.asString()
-    val storeDescription = stringResource(
-        if (game.isLauncher) R.string.lib_store_opens_a11y else R.string.lib_store_from_a11y,
-        store,
-    )
+    val meta = game.tileMeta(stat).map { it.asString() }.joinToString(" · ")
     val shape = MaterialTheme.shapes.medium
     val hidden = tiles.hidden
     val hide = tiles.hideLabel
@@ -815,6 +899,7 @@ private fun TouchPoster(
         Column(
             Modifier
                 .focusRequester(focus)
+                .onFocusChanged { tiles.onFocus(game.id, it.isFocused) }
                 .combinedClickable(
                     onClickLabel = stringResource(
                         if (hidden) R.string.lib_title_more_a11y else R.string.lib_title_launch_a11y,
@@ -836,7 +921,7 @@ private fun TouchPoster(
                 contentAlignment = Alignment.Center,
             ) {
                 TouchPosterArt(game, tiles.loader)
-                // Opposite corner from the store chip, so the two never meet on a narrow tile.
+                // State only: up or its files at the top end, what the host sets at the bottom start.
                 if (up != null) {
                     Box(Modifier.fillMaxSize().padding(6.dp), contentAlignment = Alignment.TopEnd) { RunningBadge() }
                 } else if (badge != null) {
@@ -849,42 +934,25 @@ private fun TouchPoster(
                         PosterBadge(TileBadge("host", say(R.string.lib_host_override, words)))
                     }
                 }
-                Box(Modifier.fillMaxSize().padding(6.dp), contentAlignment = Alignment.TopStart) {
-                    Text(
-                        store,
-                        style = MaterialTheme.typography.labelSmall,
-                        // A launcher's badge is brand-filled; a game's sits on a dark wash over
-                        // its own art, where the theme's ink would be a coin toss.
-                        color = if (game.isLauncher) MaterialTheme.colorScheme.onPrimary else Color.White,
-                        modifier = Modifier
-                            .semantics { contentDescription = storeDescription }
-                            .clip(PillShape)
-                            .background(
-                                if (game.isLauncher) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.5f),
-                            )
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
-                    )
-                }
             }
+            // One line each, so every tile stands the same height under every sort. A cut title
+            // is whole in Details.
             Text(
                 game.title,
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                // Two lines held for every title, so a row's tiles stand the same height.
-                minLines = 2,
-                maxLines = 2,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(top = 6.dp),
             )
-            if (caption != null) {
-                Text(
-                    caption,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+            Text(
+                meta,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             @Composable
@@ -980,9 +1048,8 @@ internal fun TouchPosterArt(game: GameEntry, loader: ImageLoader) {
 }
 
 /**
- * "Already up on the host": a tap resumes. A glyph, since a tile goes down to 130 dp and carries
- * the store chip in the opposite corner. A fixed green, not the theme's primary: the host reports
- * this state, and the launcher chip owns the brand fill one corner away.
+ * "Already up on the host": a tap resumes. A glyph, since a tile goes down to 100 dp. A fixed
+ * green, not the theme's primary: the host reports this state.
  */
 @Composable
 private fun RunningBadge() {

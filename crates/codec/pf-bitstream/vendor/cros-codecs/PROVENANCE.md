@@ -164,16 +164,19 @@ in the future."
       branch two lines down;
     - `num_entry_point_offsets` was then bounded by that maximum while
       `entry_point_offset_minus1` is `[u32; 32]`, so a slice claiming 35 entry points
-      indexed past it. Clamped to the array, the same way deviation 7 handles the
-      long-term arrays. 7.4.7.1 puts no 32-entry cap on the element, so this refuses a
-      conformant stream with more than 32 entry points — notably 4K wavefront
-      (`entropy_coding_sync_enabled_flag`) streams, which carry one offset per CTB row.
-      An error beats a panic, but the real fix is upstream sizing that array from the
-      stream.
+      indexed past it. The field is now a `Vec<u32>` filled as each offset is read, and
+      the count is bounded by the 7.4.7.1 maximum alone. Memory stays bounded: under
+      this parser's SPS bounds that maximum is at most 20 × 2111 − 1 = 42219, and each
+      offset takes at least one bit, so the Vec never holds more entries than the NAL
+      has bits. Conformant wavefront (`entropy_coding_sync_enabled_flag`) streams
+      with more than 32 CTB rows parse, such as VideoToolbox's 32-sample CTBs at 1088
+      rows and up.
 
     Regression-tested in `pf-bitstream`
     (`a_pps_with_more_tiles_than_any_level_allows_is_a_parse_error_not_a_panic`,
-    `a_slice_claiming_more_entry_points_than_the_header_holds_is_a_parse_error_not_a_panic`).
+    `a_slice_claiming_more_entry_points_than_its_tiles_allow_is_a_parse_error_not_a_panic`,
+    `a_wpp_slice_with_more_than_32_entry_points_plans`,
+    `a_wpp_slice_with_an_entry_point_per_ctb_row_is_a_parse_error`).
     **Report upstream — not yet filed.**
 
 12. `src/codec/av1/parser.rs` — `parse_tile_info`: the two non-uniform tile loops
@@ -460,6 +463,14 @@ this crate with overflow checks off, as it ships: 26, 28, 30 and 31 abort a rele
     tile at least one CTB, so a zero remainder there is refused with `checked_sub`.
     Regression test: `a_pps_whose_tiles_run_past_the_picture_is_a_parse_error_not_a_panic`
     in `pf-bitstream`. **Report upstream — not yet filed.**
+
+45. `src/codec/h264/dpb.rs` — `Dpb::bump_as_needed`: empty every picture neither needed for
+    output nor used for reference before deciding to bump (C.4.4). Upstream emptied them only
+    after a bump. With nothing left to output, a picture the current one had just unmarked
+    held its frame buffer. After a loss, a gap placeholder took the last free buffer, and the
+    recovery picture failed with "DPB is full". Regression test:
+    `a_picture_unmarked_after_a_gap_leaves_room_for_the_next` in `pf-bitstream`.
+    **Report upstream — not yet filed.**
 
 Re-sync procedure: fetch the AOSP tree, re-apply this trim, diff `codec/` +
 `bitstream_utils.rs` (expect near-zero conflicts), update the commit pin above.

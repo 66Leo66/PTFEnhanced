@@ -29,7 +29,7 @@ pf-client-core = { path = "../../../crates/client/pf-client-core", default-featu
 punktfunk-core = { path = "../../../crates/core/punktfunk-core" }
 # `punktfunk_console_set_languages`: the language for text read with no console.
 pf-l10n = { path = "../../../l10n" }
-skia-safe = { version = "0.153", features = ["metal", "ganesh", "textlayout"] }
+skia-safe = { version = "0.158", features = ["metal", "ganesh", "textlayout"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The shell logs through `tracing`; with no subscriber, its `log` feature forwards each event
@@ -39,6 +39,8 @@ tracing = { version = "0.1", default-features = false, features = ["std", "log"]
 # `en-XA`, the pseudo-language the tests read the palette names in.
 [target.'cfg(target_vendor = "apple")'.dev-dependencies]
 pf-l10n = { path = "../../../l10n", features = ["pseudo"] }
+# The Metal device and queue a test's console is built on.
+objc2-metal = { workspace = true }
 
 [lints]
 workspace = true

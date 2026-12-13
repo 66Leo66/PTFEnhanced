@@ -2,27 +2,26 @@
 //! `DirectContext` and the [`Console`], paced by `eglSwapBuffers` while a surface is up
 //! and parked while there is none. Everything else — Kotlin's input, surface lifecycle,
 //! session edges — arrives through a command queue and is applied on that thread; what the
-//! console raises (actions, haptic pulses, editing state, settings to persist) leaves
-//! through an event queue a Kotlin poll thread blocks on.
+//! console raises (actions, `ConsoleBus` commands, haptic pulses, editing state, settings to
+//! persist) leaves through an event queue a Kotlin thread blocks on.
 //!
 //! The model side needs none of this: `ConsoleShared`/`LibraryShared` are lock-guarded and
-//! written straight from JNI, `ConsoleBus` is drained straight from JNI. Only the shell
-//! itself is single-threaded, and this thread is that thread.
+//! written straight from JNI. Only the shell itself is single-threaded, and this thread is that
+//! thread.
 
 use super::egl::{EglContext, EglSurface, GlesVersion};
 use super::gpu::Gpu;
 use crate::console_lifecycle::{half_rate, Action, Event as SurfaceEvent, Lifecycle};
 use anyhow::{bail, Result};
 use ndk::native_window::NativeWindow;
+use pf_client_core::connect::ConnectOutcome;
 use pf_client_core::console::{PointerInput, SessionPhase};
 use pf_client_core::menu_nav::{MenuEvent, MenuNav, MenuSample, PadInfo};
-use pf_console_ui::bridge::{
-    phase_code, Event, Published, PHASE_PROFILE_GONE, PHASE_PROFILE_LOCKED,
-};
+use pf_console_ui::bridge::{phase_code, Event, Published};
 use pf_console_ui::console::FrameCost;
 use pf_console_ui::{
-    Console, ConsoleEntry, ConsoleHandles, ConsoleOptions, InputSource, Insets, Key, SnapshotStore,
-    Viewport,
+    Console, ConsoleBus, ConsoleCmd, ConsoleEntry, ConsoleHandles, ConsoleOptions, InputSource,
+    Insets, Key, Prompt, SnapshotStore, Viewport,
 };
 use punktfunk_core::config::GamepadPref;
 use std::sync::Arc;
@@ -46,7 +45,10 @@ pub(super) enum Cmd {
     /// A session edge: its `bridge::phase_code` and message. `SessionPhase` borrows the
     /// message, so the render thread decodes it.
     Phase(u8, String),
+    /// A failed dial, pushed.
+    Ended(ConnectOutcome),
     Navigate(ConsoleEntry),
+    Prompt(Prompt),
     SurfaceCreated(NativeWindow),
     SurfaceChanged,
     /// Acknowledged through `Shared::surface_gen` once the EGL surface is really gone —
@@ -69,6 +71,8 @@ pub(super) enum HostEvent {
     /// What the shell raised; Kotlin speaks `announce` through `announceForAccessibility`,
     /// which is a no-op with no screen reader running.
     Console(Event),
+    /// Commands the shell queued during one pass, for Kotlin to run.
+    Cmds(Vec<ConsoleCmd>),
     /// The GLES generation the context came up with — Kotlin logs it, nothing more.
     Gles(GlesVersion),
     /// The render thread ended on an error or a panic. Kotlin falls back to its own console.
@@ -80,6 +84,10 @@ impl HostEvent {
     pub(super) fn to_json(&self) -> String {
         match self {
             HostEvent::Console(e) => e.to_json(),
+            HostEvent::Cmds(cmds) => format!(
+                "{{\"cmds\":{}}}",
+                serde_json::to_string(cmds).unwrap_or_else(|_| "[]".into())
+            ),
             HostEvent::Gles(v) => format!(
                 "{{\"gles\":{}}}",
                 match v {
@@ -123,9 +131,10 @@ impl ConsoleHost {
             .spawn(move || {
                 boost_thread_priority();
                 let loop_shared = thread_shared.clone();
+                let dead_bus = thread_handles.bus.clone();
                 let run = move || -> Result<()> {
                     let console = Console::new(opts, entry, &thread_handles)?;
-                    render_loop(console, loop_shared, thread_store)
+                    render_loop(console, loop_shared, thread_store, thread_handles.bus)
                 };
                 // A panic ends the thread as an error does: Kotlin must hear of both, or it
                 // keeps a frozen console up. The hook has logged the panic itself.
@@ -136,6 +145,14 @@ impl ConsoleHost {
                 };
                 if let Some(msg) = dead {
                     log::error!("console: render thread ended: {msg}");
+                    // Commands from the pass that ended the thread still reach Kotlin, before
+                    // `Dead`. Guarded: a bus poisoned by that panic must not cost the `Dead`.
+                    let cmds =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dead_bus.drain()))
+                            .unwrap_or_default();
+                    if !cmds.is_empty() {
+                        thread_shared.emit(HostEvent::Cmds(cmds));
+                    }
                     thread_shared.emit(HostEvent::Dead(msg));
                 }
                 thread_shared.retire();
@@ -181,8 +198,14 @@ fn boost_thread_priority() {
 /// One extra ~vsync period per frame once the console is idle: 60 Hz → ~30, 120 Hz → ~40.
 const IDLE_FRAME_STEP: Duration = Duration::from_millis(16);
 
-/// The render thread. Owns EGL + Skia + the console; runs until `Cmd::Quit`.
-fn render_loop(mut console: Console, shared: Arc<Shared>, store: Arc<SnapshotStore>) -> Result<()> {
+/// The render thread. Owns EGL + Skia + the console; runs until `Cmd::Quit`. Each pass ends by
+/// handing the commands the shell queued on `bus` to Kotlin as one event.
+fn render_loop(
+    mut console: Console,
+    shared: Arc<Shared>,
+    store: Arc<SnapshotStore>,
+    bus: ConsoleBus,
+) -> Result<()> {
     let mut glass = Glass::new(EglContext::new(true)?, console.gpu_cache_bytes());
     shared.emit(HostEvent::Gles(glass.egl.version));
     let mut ui = Ui::new();
@@ -222,6 +245,10 @@ fn render_loop(mut console: Console, shared: Arc<Shared>, store: Arc<SnapshotSto
         glass.report(SurfaceEvent::Tick)?;
         shared.set_holds_launch(console.holds_launch());
         published.publish(&mut console, &store, |e| shared.emit(HostEvent::Console(e)));
+        let cmds = bus.drain();
+        if !cmds.is_empty() {
+            shared.emit(HostEvent::Cmds(cmds));
+        }
     }
 }
 
@@ -418,7 +445,7 @@ impl Glass {
             ui.pad_pref,
             &ui.pads,
         );
-        g.context.flush_and_submit();
+        let _ = g.context.flush_and_submit();
         let now = Instant::now();
         if let Some(r) = self.cost.add(now - drew, now) {
             log::info!(
@@ -507,19 +534,19 @@ impl Ui {
                 if let Some(phase) = phase_code(code, &msg) {
                     // Coming back from a stream: whatever is held on the pad now (the chord
                     // that ended it) must be released before it can act here.
-                    let back = matches!(phase, SessionPhase::Ended(_) | SessionPhase::Failed(_));
-                    match code {
-                        PHASE_PROFILE_GONE => console.profile_gone(),
-                        PHASE_PROFILE_LOCKED => console.profile_locked(),
-                        _ => {}
-                    }
+                    let back = matches!(phase, SessionPhase::Ended(_));
                     console.session_phase(phase);
                     if back {
                         self.nav.reset();
                     }
                 }
             }
+            Cmd::Ended(outcome) => {
+                console.session_phase(SessionPhase::Ended(outcome));
+                self.nav.reset();
+            }
             Cmd::Navigate(entry) => console.navigate(entry),
+            Cmd::Prompt(prompt) => console.prompt(prompt),
             Cmd::SurfaceCreated(w) => {
                 // A fresh surface is a fresh entry: the next poll snapshots the pad, so a button
                 // still held from before does not fire into the first frame, a retried one too.

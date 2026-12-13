@@ -368,8 +368,6 @@
 	"access_grant_launch": "启动游戏",
 	"access_grant_power": "主机电源",
 	"access_grant_power_caption": "允许休眠、重启或关机主机（具备键盘权限的设备也可通过桌面执行）。",
-	"access_grant_manage_games": "管理游戏",
-	"access_grant_manage_games_caption": "暂停下载或从主机卸载游戏（“启动游戏”权限已包含开始下载）。",
 	"access_grant_display": "自选屏幕模式",
 	"access_grant_display_caption": "允许客户端决定屏幕拓扑（唯一屏/主屏/扩展屏/镜像物理屏）；关闭时遵循“显示器”配置。",
 	"access_expires_label": "权限有效期",

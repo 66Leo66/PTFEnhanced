@@ -13,16 +13,8 @@ fn game(id: &str, title: &str, launcher: bool) -> LibraryGame {
         title: title.into(),
         store: "steam".into(),
         launcher,
-        icon: String::new(),
         platform: Some("PC".into()),
-        developer: None,
-        year: None,
-        genres: Vec::new(),
-        stats: None,
-        running: false,
-        endable: false,
-        install: None,
-        overrides: None,
+        ..Default::default()
     }
 }
 
@@ -39,14 +31,13 @@ fn running(id: &str, state: &str) -> Vec<RunningGame> {
     }]
 }
 
-fn intent(id: &str) -> ConnectIntent {
+pub(super) fn intent(id: &str) -> ConnectIntent {
     ConnectIntent {
         addr: "10.0.0.1".into(),
         port: 47989,
         fp_hex: "aa11".into(),
         launch: Some(id.into()),
         title: "Deck".into(),
-        request_access: false,
         preset: None,
         profile: None,
         ask: None,
@@ -56,7 +47,7 @@ fn intent(id: &str) -> ConnectIntent {
 }
 
 /// A shell standing on a shelf, with the bus kept so the poll can be witnessed.
-fn on_shelf() -> (Shell, LibraryShared, ConsoleBus) {
+pub(super) fn on_shelf() -> (Shell, LibraryShared, ConsoleBus) {
     fake_home();
     let console = ConsoleShared::default();
     console.set_hosts(hosts());
@@ -214,7 +205,7 @@ fn the_hold_ignores_state_read_before_the_launch_and_says_so_without_a_lease() {
     );
     assert_eq!(
         s.connect.launching().and_then(|l| l.failed.as_deref()),
-        Some("The host didn't start Dota 2 — nothing is running for it.")
+        Some("The host didn't start Dota 2.")
     );
     s.handle_menu(MenuEvent::Confirm);
     assert!(s.in_stream, "and a press is \"show the desktop anyway\"");
@@ -254,7 +245,7 @@ fn the_hold_gives_up_on_the_states_that_produced_no_game() {
     let long = LAUNCH_HOLD_MAX + 1.0;
     assert_eq!(
         launch_gave_up("Eden", Some("exited"), 0.5).as_deref(),
-        Some("Eden closed right after starting.")
+        Some("Eden exited right after starting.")
     );
     assert_eq!(
         launch_gave_up("Eden", Some("launching"), long).as_deref(),
@@ -291,7 +282,7 @@ fn the_hold_waits_for_the_window_where_the_host_reports_one() {
     s.sync();
     assert!(s.in_stream && !s.holds_stream(), "the window is up");
 
-    s.session_ended(None);
+    s.session_ended(pf_client_core::connect::ConnectOutcome::Ended(None));
     s.start_connect(intent("steam:570"));
     s.session_streaming();
     library.set_running(&loading("running"));
@@ -368,7 +359,7 @@ fn launcher_tiles_skip_the_hold_and_a_press_ends_it() {
         "the host never tracks a launcher"
     );
 
-    s.session_ended(None);
+    s.session_ended(pf_client_core::connect::ConnectOutcome::Ended(None));
     s.start_connect(intent("steam:570"));
     s.session_streaming();
     assert!(s.holds_stream());
@@ -387,7 +378,7 @@ fn only_a_game_launched_off_the_shelf_holds() {
     s.session_streaming();
     assert!(!s.holds_stream() && s.in_stream);
 
-    s.session_ended(None);
+    s.session_ended(pf_client_core::connect::ConnectOutcome::Ended(None));
     let mut desktop = intent("steam:570");
     desktop.launch = None;
     s.start_connect(desktop);
@@ -397,7 +388,7 @@ fn only_a_game_launched_off_the_shelf_holds() {
         "a desktop connect has no title to wait for"
     );
 
-    s.session_ended(None);
+    s.session_ended(pf_client_core::connect::ConnectOutcome::Ended(None));
     s.start_connect(intent("steam:unlisted"));
     s.session_streaming();
     assert!(
@@ -405,7 +396,7 @@ fn only_a_game_launched_off_the_shelf_holds() {
         "a title the shelf does not list is not held"
     );
 
-    s.session_ended(None);
+    s.session_ended(pf_client_core::connect::ConnectOutcome::Ended(None));
     s.start_connect(intent("steam:570"));
     assert!(s.holds_stream(), "a listed game off the shelf is");
 }
@@ -753,6 +744,97 @@ fn a_connect_with_no_title_on_this_device_starts_nothing() {
     assert!(!bus.drain().iter().any(asks));
     assert_eq!(
         s.toast.as_ref().map(|t| t.text.as_str()),
-        Some("This is this device's own host — there is nothing to stream.")
+        Some("This host runs on this device, so there's nothing to stream.")
     );
+}
+
+/// A connect no press raised covers its screen before the first frame. Its title's hold
+/// comes once the shelf lists it, on the field the card left up.
+#[test]
+fn a_connect_no_press_raised_never_shows_the_shelf() {
+    let (mut s, library, _bus) = on_shelf();
+    s.start_connect_covered(intent("steam:730"));
+    assert_eq!(
+        s.connect.card().map(|c| c.appear),
+        Some(1.0),
+        "the card is whole before a frame is drawn"
+    );
+    frame(&mut s);
+    assert!(!s.holds_stream(), "the shelf does not list the title yet");
+    library.set_games(&library.req(), vec![game("steam:730", "Portal", false)]);
+    s.sync();
+    let hold = s.connect.launching().expect("listed, it gets its hold");
+    assert_eq!(hold.ground, 1.0, "the field stays up under the hold");
+    assert!(hold.from.is_empty(), "no tile shows for the cover to leave");
+    assert!(s.holds_stream());
+}
+
+/// A launcher tile listed after its dial keeps the card: the host tracks no launcher.
+#[test]
+fn a_launcher_listed_after_the_dial_keeps_its_card() {
+    let (mut s, library, _bus) = on_shelf();
+    s.start_connect(intent("steam:bp"));
+    library.set_games(&library.req(), vec![game("steam:bp", "Big Picture", true)]);
+    s.sync();
+    assert!(s.connect.card().is_some() && !s.holds_stream());
+}
+
+/// A press on a shelf tile still fades its hold in over the shelf, from the tile.
+#[test]
+fn a_press_on_a_tile_fades_its_hold_in() {
+    let (mut s, _library, _bus) = on_shelf();
+    frame(&mut s);
+    s.start_connect(intent("steam:570"));
+    let hold = s.connect.launching().expect("a hold");
+    assert_eq!((hold.appear, hold.ground), (0.0, 0.0));
+}
+
+/// A title with no cover arrives in the hold wearing the face its tile wears: the
+/// placeholder draws the title's mark, here its initials, not a blank card.
+#[test]
+fn a_coverless_title_keeps_its_mark_in_the_hold() {
+    let (mut s, _library, _bus) = on_shelf();
+    frame(&mut s);
+    s.start_connect(intent("steam:570"));
+    let fonts = crate::theme::build_fonts().unwrap();
+    let mut surface = skia_safe::surfaces::raster_n32_premul((1280, 800)).unwrap();
+    crate::textprobe::begin();
+    s.render(surface.canvas(), 1280, 800, &fonts, None, None, &[]);
+    let runs = crate::textprobe::end();
+    // The overlays draw last, in a pass of their own.
+    let hold = runs.iter().map(|r| r.layer).max().unwrap_or(0);
+    let held = |text: &str| runs.iter().any(|r| r.layer == hold && r.text == text);
+    assert!(held("Dota 2"), "the hold names the title");
+    let mark = crate::library::initials("Dota 2");
+    assert!(held(&mark), "the hold's card shows no mark: {mark}");
+}
+
+/// A coverless card's face stops at the card's rounded corners, as a poster's does.
+#[test]
+fn a_coverless_card_keeps_its_rounded_corners_in_the_hold() {
+    let (mut s, _library, _bus) = on_shelf();
+    frame(&mut s);
+    s.start_connect(intent("steam:570"));
+    let hold = s.connect.launching_mut().expect("a hold");
+    (hold.flight.pos, hold.flight.vel, hold.appear) = (1.0, 0.0, 1.0);
+    let fonts = crate::theme::build_fonts().unwrap();
+    let mut surface = skia_safe::surfaces::raster_n32_premul((1280, 800)).unwrap();
+    s.render(surface.canvas(), 1280, 800, &fonts, None, None, &[]);
+    let card = crate::shell::overlays::hold_cover_for_test(1280.0, 800.0, 1.0);
+    let px = surface.peek_pixels().unwrap();
+    let at = |x: f32, y: f32| px.get_color((x as i32, y as i32));
+    let face = at(card.left + 24.0, card.top + 24.0);
+    assert_eq!(
+        face,
+        at(card.right - 24.0, card.bottom - 24.0),
+        "the card's face"
+    );
+    for (x, y) in [
+        (card.left + 1.5, card.top + 1.5),
+        (card.right - 1.5, card.top + 1.5),
+        (card.left + 1.5, card.bottom - 1.5),
+        (card.right - 1.5, card.bottom - 1.5),
+    ] {
+        assert_ne!(at(x, y), face, "the face fills the corner at {x}, {y}");
+    }
 }

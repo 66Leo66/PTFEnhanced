@@ -6,6 +6,7 @@ import {
 	deviceName,
 	hasAccess,
 	isStreaming,
+	keyAlgorithmName,
 	type PairedRow,
 	pairedListView,
 	pairedRows,
@@ -13,6 +14,7 @@ import {
 	planesWithRows,
 	renameBody,
 	rowControls,
+	stillOnP256,
 	storedAccess,
 } from "./pairedRows";
 
@@ -78,6 +80,21 @@ test("a Moonlight name is its label, else its certificate subject, else empty", 
 	expect(name({})).toBe("");
 	// pins current behaviour: an empty label does not fall back to the subject.
 	expect(name({ label: "", subject: "CN=x" })).toBe("");
+});
+
+test("a browser's key algorithm is carried as an id and named as the standard writes it", () => {
+	const [row] = pairedRows(
+		[native({ platform: "web", key_algorithm: "p384" })],
+		[],
+	);
+	expect(row?.keyAlgorithm).toBe("p384");
+	expect(keyAlgorithmName("p256")).toBe("P-256");
+	expect(keyAlgorithmName(row?.keyAlgorithm)).toBe("P-384");
+	expect(keyAlgorithmName("mldsa87")).toBe("ML-DSA-87");
+	// An id a newer host sends, and one that names Object's own keys, show nothing.
+	expect(keyAlgorithmName("slhdsa")).toBeUndefined();
+	expect(keyAlgorithmName("constructor")).toBeUndefined();
+	expect(keyAlgorithmName(undefined)).toBeUndefined();
 });
 
 test("a list that has not loaded contributes no rows", () => {
@@ -268,4 +285,13 @@ test("a nameless device's sheet is titled by the start of its fingerprint", () =
 	expect(
 		deviceName(moonlightRow({ name: "", fingerprint: "0123456789abcdef" })),
 	).toBe("0123456789ab");
+});
+
+test("a Punktfunk device on a P-256 key is marked, and nothing else is", () => {
+	expect(stillOnP256(nativeRow({ keyAlgorithm: "p256" }))).toBe(true);
+	expect(stillOnP256(nativeRow({ keyAlgorithm: "mldsa87" }))).toBe(false);
+	expect(stillOnP256(nativeRow({ keyAlgorithm: "p384" }))).toBe(false);
+	// A host before 0.49 names no key, and Moonlight pairs by its own certificate.
+	expect(stillOnP256(nativeRow())).toBe(false);
+	expect(stillOnP256(moonlightRow({ keyAlgorithm: "p256" }))).toBe(false);
 });

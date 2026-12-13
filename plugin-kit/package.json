@@ -1,6 +1,6 @@
 {
 	"name": "@punktfunk/plugin-kit",
-	"version": "0.15.0",
+	"version": "0.17.0",
 	"description": "Effect-based framework for punktfunk plugins: lifecycle runtime, config/state, sync engine, UI serving, CLI scaffold, and browser helpers.",
 	"type": "module",
 	"license": "MIT OR Apache-2.0",
@@ -69,14 +69,15 @@
 		}
 	},
 	"devDependencies": {
-		"@biomejs/biome": "^2.5.15",
+		"@biomejs/biome": "^2.6.9",
 		"@punktfunk/host": "file:../sdk",
-		"@types/bun": "^1.4.2",
-		"@types/react": "^19.3.0",
+		"@types/bun": "^1.4.5",
+		"@types/react": "^19.3.3",
 		"effect": "4.0.1",
 		"typescript": "^7.0.2"
 	},
 	"overrides": {
-		"undici": "^8.12.2"
+		"undici": "^8.12.2",
+		"ws": "^8.23.0"
 	}
 }

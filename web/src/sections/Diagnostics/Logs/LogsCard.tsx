@@ -8,8 +8,10 @@ import {
 	Share2,
 	Trash2,
 } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
 import {
 	type FC,
+	memo,
 	type ReactNode,
 	useEffect,
 	useMemo,
@@ -17,6 +19,7 @@ import {
 	useState,
 } from "react";
 import { DocsLink } from "@/components/docs-link";
+import { ROW, ROW_EXIT } from "@/components/stagger";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -116,7 +119,8 @@ export const LogsCard: FC<{
 	isLoading,
 	onRetry,
 }) => {
-	const [minLevel, setMinLevel] = useState<MinLevel>("DEBUG");
+	// INFO first: a host at debug fills the pane with transport frames. DEBUG is one pick away.
+	const [minLevel, setMinLevel] = useState<MinLevel>("INFO");
 	const [search, setSearch] = useState("");
 	const listRef = useRef<HTMLDivElement>(null);
 
@@ -245,9 +249,12 @@ export const LogsCard: FC<{
 				</div>
 				{/* The one place that teaches "your devices can send their logs here". */}
 				{devicesEmpty && (
-					<p className="-mt-1 text-xs text-muted-foreground">
+					<motion.p
+						variants={ROW}
+						className="-mt-1 text-xs text-muted-foreground"
+					>
 						{m.logs_devices_empty()}
-					</p>
+					</motion.p>
 				)}
 
 				<div className="flex items-center gap-2">
@@ -277,23 +284,36 @@ export const LogsCard: FC<{
 						</SelectContent>
 					</Select>
 				</div>
-				{dropped && (
-					<p role="status" className="text-xs text-muted-foreground">
-						{m.logs_dropped()}
-					</p>
-				)}
+				<AnimatePresence>
+					{dropped && (
+						<motion.p
+							key="dropped"
+							variants={ROW}
+							exit={ROW_EXIT}
+							role="status"
+							className="text-xs text-muted-foreground"
+						>
+							{m.logs_dropped()}
+						</motion.p>
+					)}
+				</AnimatePresence>
 
 				{/* A failing poll while lines are already on screen keeps them there — during a host
 				    restart the last lines before it went away are the interesting ones — but says so,
 				    instead of letting a frozen view read as a quiet host. */}
-				{error != null && rows.length > 0 && (
-					<p
-						role="status"
-						className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive"
-					>
-						{m.logs_stalled()}
-					</p>
-				)}
+				<AnimatePresence>
+					{error != null && rows.length > 0 && (
+						<motion.p
+							key="stalled"
+							variants={ROW}
+							exit={ROW_EXIT}
+							role="status"
+							className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive"
+						>
+							{m.logs_stalled()}
+						</motion.p>
+					)}
+				</AnimatePresence>
 
 				<div
 					ref={listRef}
@@ -332,32 +352,7 @@ export const LogsCard: FC<{
 							)}
 						</div>
 					) : (
-						visible.map((r) => (
-							<div key={r.key} className="whitespace-pre-wrap break-words">
-								<span className="text-muted-foreground">{fmtTime(r.ts)} </span>
-								<span
-									className={cn(
-										"font-medium",
-										LEVEL_CLASS[r.level] ?? "text-muted-foreground",
-									)}
-								>
-									{r.level.padEnd(5)}{" "}
-								</span>
-								{/* Only device rows are tagged. Absence of a tag reads as "this host",
-								    and stamping every host line would double the noise in the common
-								    case where no bundle is loaded at all. */}
-								{/* Theme-aware, unlike LEVEL_CLASS above: one fixed mid shade is legible on
-								    exactly one of the two palettes, and this tag is the thing that has
-								    to stay readable for a merged view to be worth having. */}
-								{r.device && (
-									<span className="text-violet-600 dark:text-violet-400">
-										[{r.device}]{" "}
-									</span>
-								)}
-								<span className="text-muted-foreground">{r.target} </span>
-								<span>{r.msg}</span>
-							</div>
-						))
+						visible.map((r) => <LogLine key={r.key} r={r} />)
 					)}
 				</div>
 
@@ -366,6 +361,37 @@ export const LogsCard: FC<{
 		</Card>
 	);
 };
+
+/**
+ * One log line. Memoised on its row: a poll adds a few rows and keeps the others as the same
+ * objects (`hostRows` caches them), so only the new lines render.
+ */
+const LogLine = memo(({ r }: { r: Row }) => (
+	<div className="whitespace-pre-wrap break-words">
+		<span className="text-muted-foreground">{fmtTime(r.ts)} </span>
+		<span
+			className={cn(
+				"font-medium",
+				LEVEL_CLASS[r.level] ?? "text-muted-foreground",
+			)}
+		>
+			{r.level.padEnd(5)}{" "}
+		</span>
+		{/* Only device rows are tagged. Absence of a tag reads as "this host",
+		    and stamping every host line would double the noise in the common
+		    case where no bundle is loaded at all. */}
+		{/* Theme-aware, unlike LEVEL_CLASS above: one fixed mid shade is legible on
+		    exactly one of the two palettes, and this tag is the thing that has
+		    to stay readable for a merged view to be worth having. */}
+		{r.device && (
+			<span className="text-violet-600 dark:text-violet-400">
+				[{r.device}]{" "}
+			</span>
+		)}
+		<span className="text-muted-foreground">{r.target} </span>
+		<span>{r.msg}</span>
+	</div>
+));
 
 const fmtTime = (ts: number): string => {
 	const d = new Date(ts);

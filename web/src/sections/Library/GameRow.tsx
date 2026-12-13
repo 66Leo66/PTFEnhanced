@@ -1,8 +1,10 @@
 import { Link } from "@tanstack/react-router";
 import { Eye, EyeOff, Trash2 } from "lucide-react";
-import { type FC, useState } from "react";
+import { motion } from "motion/react";
+import { memo, useState } from "react";
 import { useWhose } from "@/api/seat";
 import { LauncherIcon } from "@/components/launcher-icon";
+import { ROW } from "@/components/stagger";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { m } from "@/paraglide/messages";
@@ -21,9 +23,9 @@ import { streamSummary } from "./overrides";
  * and the same two controls a card has. Many more fit a screen than posters do, which is the
  * point of the row view. In selection mode the row is one checkbox. In a profile's view its hide
  * and its own stream settings carry its mark, and a game only it has is marked so in place of
- * its source and deletes rather than hides.
+ * its source and deletes rather than hides. Memoised like the card.
  */
-export const GameRow: FC<GameCardProps> = ({
+export const GameRow = memo(function GameRow({
 	game,
 	onDelete,
 	deleting,
@@ -35,7 +37,7 @@ export const GameRow: FC<GameCardProps> = ({
 	selected = false,
 	onSelect,
 	who,
-}) => {
+}: GameCardProps) {
 	const whose = useWhose(who);
 	const hidden = game.hidden === true;
 	const isCustom = isOperatorOwned(game);
@@ -47,7 +49,10 @@ export const GameRow: FC<GameCardProps> = ({
 		(u): u is string => !!u && !failed[u],
 	);
 	return (
-		<li className="relative flex items-center gap-3 px-card py-2">
+		<motion.li
+			variants={ROW}
+			className="relative flex items-center gap-3 px-card py-2"
+		>
 			<Link
 				to="/library/$gameId"
 				params={{ gameId: game.id }}
@@ -128,7 +133,7 @@ export const GameRow: FC<GameCardProps> = ({
 						title={hideLabel(hidden, whose)}
 						aria-pressed={hidden}
 						disabled={hiding}
-						onClick={onToggleHidden}
+						onClick={() => onToggleHidden(game)}
 					>
 						{hidden ? (
 							<Eye className="size-4" />
@@ -144,7 +149,7 @@ export const GameRow: FC<GameCardProps> = ({
 						className="size-8"
 						aria-label={m.library_delete()}
 						disabled={deleting}
-						onClick={onDelete}
+						onClick={() => onDelete(game)}
 					>
 						<Trash2 className="size-4 text-destructive" />
 					</Button>
@@ -154,10 +159,10 @@ export const GameRow: FC<GameCardProps> = ({
 				<SelectCover
 					title={game.title}
 					selected={selected}
-					onSelect={onSelect}
+					onSelect={() => onSelect(game)}
 					className="items-center justify-end px-card"
 				/>
 			)}
-		</li>
+		</motion.li>
 	);
-};
+});

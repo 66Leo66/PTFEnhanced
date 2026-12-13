@@ -22,11 +22,12 @@ import WidgetKit
 extension StoredHost {
     /// True when a live mDNS advert (`DiscoveredHost`) describes THIS saved host — drives the
     /// "online" indicator and de-dupes the discovered section. The rule is
-    /// `DiscoveredHost.matches(pin:address:port:)`. Online detection is LAN-scoped: a host not
+    /// `DiscoveredHost.matches(pin:pq:address:port:)`. Online detection is LAN-scoped: a host not
     /// advertising on this network (off, or a remote/cross-subnet address) simply won't match —
     /// "not seen", not proven off.
     func matches(_ discovered: DiscoveredHost) -> Bool {
-        discovered.matches(pin: pinnedSHA256?.hexLower, address: address, port: port)
+        discovered.matches(
+            pin: pinnedSHA256?.hexLower, pq: pqPin?.sha256.hexLower, address: address, port: port)
     }
 
     /// A record for a host seen only in its advert, with what the advert carries.
@@ -130,13 +131,24 @@ final class HostStore: ObservableObject {
     /// A session started: stamp it, with what the session itself taught us about the host.
     /// One write, because each one encodes the store and reloads both widgets. A `mgmtPort`
     /// of 0 is not advertised.
-    func markConnected(_ hostID: UUID, mgmtPort: UInt16? = nil, fingerprint: Data? = nil) {
+    func markConnected(
+        _ hostID: UUID, mgmtPort: UInt16? = nil, fingerprint: Data? = nil, pqPin: PQPin? = nil
+    ) {
         guard let i = hosts.firstIndex(where: { $0.id == hostID }) else { return }
         var host = hosts[i]
         host.lastConnected = Date()
         if let mgmtPort, mgmtPort > 0 { host.mgmtPort = mgmtPort }
         if let fingerprint { host.pinnedSHA256 = fingerprint }
+        if let pqPin, host.pinnedSHA256 != nil { host.pqPin = pqPin }
         hosts[i] = host
+    }
+
+    /// The ML-DSA-87 pin a connect that is not a session learned (`PunktfunkConnection.pqPin`).
+    /// Only a paired record keeps one; nil leaves the saved pin; no write when unchanged.
+    func keepPQPin(_ hostID: UUID, _ pin: PQPin?) {
+        guard let pin, let i = hosts.firstIndex(where: { $0.id == hostID }),
+              hosts[i].pinnedSHA256 != nil, hosts[i].pqPin != pin else { return }
+        hosts[i].pqPin = pin
     }
 
     /// Is `host` reachable RIGHT NOW — the one definition of online, used by the pip, the
@@ -242,14 +254,15 @@ final class HostStore: ObservableObject {
                 if !probedOnline.contains(id) { probedOnline.insert(id) }
             }
         }
-        probedOnline = online
+        // An unchanged set publishes nothing: every screen watching the store redraws on a publish.
+        if online != probedOnline { probedOnline = online }
     }
 
     /// Presence while a home is on screen, touch or console: a sweep every `presencePeriod`, each
     /// saved host's name following its live advert, and each reachable paired host's actions,
-    /// screens and running title kept warm on the same beat, so a card's menu is built from a
-    /// settled answer. Every cache is TTL-gated inside. Run it from the home's `.task`; it
-    /// returns when that task is cancelled.
+    /// screens, profile count and running title kept warm on the same beat, so a card's menu is
+    /// built from a settled answer. Every cache is TTL-gated inside. Run it from the home's
+    /// `.task`; it returns when that task is cancelled.
     ///
     /// Each Mac window runs one. A lap that finds a sweep younger than the period skips its
     /// own, so the process probes once per period however many windows are open.
@@ -268,6 +281,7 @@ final class HostStore: ObservableObject {
             for host in hosts where host.pinnedSHA256 != nil && probedOnline.contains(host.id) {
                 power.refresh(host)
                 HostScreenStore.shared.refresh(host)
+                HostProfileStore.shared.refresh(host)
                 nowPlaying.refresh(host)
             }
             try? await Task.sleep(for: .seconds(Self.presencePeriod))
@@ -287,9 +301,13 @@ final class HostStore: ObservableObject {
     }
     #endif
 
-    func pin(_ hostID: UUID, fingerprint: Data) {
+    /// Pair, or trust, this host's certificate, with the ML-DSA-87 pin the pairing gave. One that
+    /// gave none starts the pin over, as the host does with this device's: the next connect
+    /// offers and learns it anew.
+    func pin(_ hostID: UUID, fingerprint: Data, pqPin: PQPin? = nil) {
         guard let i = hosts.firstIndex(where: { $0.id == hostID }) else { return }
         hosts[i].pinnedSHA256 = fingerprint
+        hosts[i].pqPin = pqPin
     }
 
     /// Learn/refresh this host's Wake-on-LAN MAC(s) from its live advert (called while the host is
@@ -374,6 +392,7 @@ final class HostStore: ObservableObject {
     func forgetIdentity(_ host: StoredHost) {
         guard let i = hosts.firstIndex(where: { $0.id == host.id }) else { return }
         hosts[i].pinnedSHA256 = nil
+        hosts[i].pqPin = nil
         clearDefaultHostIfItNames(host)
     }
 

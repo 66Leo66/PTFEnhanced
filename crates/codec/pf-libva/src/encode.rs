@@ -99,8 +99,9 @@ struct Slot {
     wire: i64,
     /// HEVC's picture order count, what its reference picture set names it by.
     poc: i32,
-    /// Cleared by [`Encoder::distrust`]; an untrusted slot is never predicted
-    /// from again, and is replaced in its turn.
+    /// The client may not hold this picture: [`Encoder::distrust`] cleared it, or the
+    /// picture was built on an untrusted one. Never an anchor, and predicted from only
+    /// while no trusted slot is held ([`chain_reference`]).
     trusted: bool,
     /// Part-refreshed picture of an intra refresh wave: resident and predicted from by
     /// the next wave frame, never an RFI anchor. The close is stored clean.
@@ -184,6 +185,10 @@ pub struct Encoder {
     direct: Option<VaSurfaceId>,
     /// The first direct picture has been logged; a field log, not a per-frame one.
     direct_seen: bool,
+    /// `PF_ENC_DEBUG` is set: print each coded segment. Read once at open.
+    debug_segments: bool,
+    /// Where a picture's bytes land: a spare buffer, its contents stale ([`Self::set_au_buffers`]).
+    au_buffer: fn() -> Vec<u8>,
     params: SessionParams,
     /// Frames encoded since the last IDR; `frame_num` in the slice header.
     frame_num: u16,
@@ -300,10 +305,11 @@ impl Encoder {
 
         let supported_rc = probe[1].value;
         let supported_packed = probe[2].value;
+        let vendor = crate::node_vendor_id(std::path::Path::new(&display.path));
         let quality_level = preset(
             matches!(codec, CodecParams::Hevc { .. }),
             entrypoint,
-            crate::node_vendor_id(std::path::Path::new(&display.path)),
+            vendor,
             probe[6].value,
         );
         if let Some(level) = quality_level {
@@ -332,6 +338,7 @@ impl Encoder {
                 let direction = probe[5].value;
                 features.gpb = direction != vahevc::VA_ATTRIB_NOT_SUPPORTED
                     && direction & vahevc::VA_PREDICTION_DIRECTION_BI_NOT_EMPTY != 0;
+                features.exact_size = vendor == Some(PCI_VENDOR_INTEL);
                 Codec::Hevc(HevcParams {
                     common: params,
                     ten_bit,
@@ -442,6 +449,8 @@ impl Encoder {
             staging: None,
             direct: None,
             direct_seen: false,
+            debug_segments: std::env::var_os("PF_ENC_DEBUG").is_some(),
+            au_buffer: Vec::new,
             params,
             frame_num: 0,
             idr_pic_id: 0,
@@ -504,11 +513,6 @@ impl Encoder {
         }
     }
 
-    /// Stop predicting from every slot; the next picture is an IDR.
-    pub fn distrust_all(&mut self) {
-        self.distrust(u32::MAX);
-    }
-
     /// The surface a caller writes its picture into before [`Self::encode`].
     pub fn input_surface(&self) -> VaSurfaceId {
         self.input[self.next_surface]
@@ -523,6 +527,12 @@ impl Encoder {
     /// What the next picture is rate-controlled to.
     pub fn bitrate_bps(&self) -> u32 {
         self.params.bitrate_bps
+    }
+
+    /// Take each picture's buffer from `take`, which may hand back a spent one; its old bytes
+    /// are cleared first. A fresh `Vec` by default.
+    pub fn set_au_buffers(&mut self, take: fn() -> Vec<u8>) {
+        self.au_buffer = take;
     }
 
     /// HDR10 static metadata to carry as an SEI on every HEVC IDR; `None` stops.
@@ -684,15 +694,13 @@ impl Encoder {
     /// hands the finished picture back.
     ///
     /// `force_idr` opens a GOP: SPS and PPS are packed ahead of the slice, so a
-    /// client that joins here has parameter sets. Every other picture is a P
-    /// predicted from the newest trusted slot — or an IDR when there is none.
+    /// client that joins here has parameter sets. Every other picture is a P on
+    /// [`chain_reference`]. Only the caller opens a GOP: with no trusted slot the chain
+    /// goes on untrusted, and an IDR comes unasked only when no picture is held at all.
     pub fn encode(&mut self, force_idr: bool) -> Result<()> {
-        let newest = self
-            .slots()
-            .into_iter()
-            .max_by_key(|&(_, wire)| wire)
+        let reference = chain_reference(&self.slots)
+            .filter(|_| !force_idr)
             .map(|(slot, _)| slot);
-        let reference = if force_idr { None } else { newest };
         self.encode_with(reference, false, None, false)
     }
 
@@ -768,6 +776,10 @@ impl Encoder {
     ) -> Result<()> {
         let coded = self.acquire_coded()?;
         let is_idr = reference.is_none();
+        // A picture built on one the client may not hold is no anchor either. A wave
+        // heals as it sweeps: its pictures are held back by `dirty`, not by trust.
+        let trusted = stripe.is_some()
+            || reference.is_none_or(|r| self.slots[r].is_some_and(|s| s.trusted && !s.dirty));
         let slot_count = self.slots.len();
         // HEVC names the kept pictures in every slice header, so a distrusted
         // picture is dropped by both sides. H.264's long-term indices stay in
@@ -848,7 +860,7 @@ impl Encoder {
             surface: recon,
             wire: self.wire,
             poc,
-            trusted: true,
+            trusted,
             dirty,
         };
         if let Some(old) = self.slots[usize::from(slice.slot)].replace(held) {
@@ -1294,7 +1306,7 @@ impl Encoder {
         self.display.va.check("vaRenderPicture", status)
     }
 
-    /// Copy the picture out of `coded`.
+    /// Copy the picture out of `coded`, into a buffer from [`Self::set_au_buffers`].
     fn read_coded(&self, coded: VaBufferId) -> Result<Vec<u8>> {
         let mut ptr: *mut c_void = std::ptr::null_mut();
         // SAFETY: `coded` is live on this display and `ptr` is written through.
@@ -1305,7 +1317,8 @@ impl Encoder {
         }
 
         let collected = (|| -> Result<Vec<u8>> {
-            let mut out = Vec::new();
+            let mut out = (self.au_buffer)();
+            out.clear();
             let mut seg = ptr.cast::<vah::VaCodedBufferSegment>();
             while !seg.is_null() {
                 // SAFETY: libva guarantees the mapped coded buffer begins with a
@@ -1314,7 +1327,7 @@ impl Encoder {
                 if s.buf.is_null() {
                     bail!("coded segment has no data pointer");
                 }
-                if std::env::var_os("PF_ENC_DEBUG").is_some() {
+                if self.debug_segments {
                     eprintln!(
                         "  segment: size={} bit_offset={} status={:#x}",
                         s.size, s.bit_offset, s.status
@@ -1400,6 +1413,24 @@ pub fn open(params: SessionParams, codec: CodecParams) -> Result<Encoder> {
     let va = crate::Libva::load().context("libva")?;
     let display = Display::open(va).context("no VAAPI display")?;
     Encoder::new(display, params, codec).map_err(|e| anyhow!("{e:#}"))
+}
+
+/// The slot a plain P-frame predicts from, and whether its picture is trusted: the newest
+/// trusted, fully refreshed slot, else the newest of any kind, which the client may not
+/// hold. `None` with no picture held.
+fn chain_reference(slots: &[Option<Slot>]) -> Option<(usize, bool)> {
+    let newest = |trusted: bool| {
+        slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                s.filter(|s| !trusted || (s.trusted && !s.dirty))
+                    .map(|s| (i, s.wire))
+            })
+            .max_by_key(|&(_, wire)| wire)
+            .map(|(slot, _)| (slot, trusted))
+    };
+    newest(true).or_else(|| newest(false))
 }
 
 /// The slot the next P-frame's picture replaces, given the wire each slot holds. Round robin
@@ -1501,6 +1532,30 @@ mod pick_slot_tests {
         wire: i64,
     ) -> usize {
         pick_slot(held.iter().copied(), kept, reference, wire)
+    }
+
+    /// A plain P-frame takes the newest trusted, fully refreshed slot. With none the chain
+    /// goes on from the newest picture of any kind, untrusted, and no IDR comes unasked.
+    #[test]
+    fn the_chain_goes_on_untrusted_when_no_slot_is_trusted() {
+        let slot = |wire, trusted, dirty| {
+            Some(Slot {
+                surface: 0,
+                wire,
+                poc: 0,
+                trusted,
+                dirty,
+            })
+        };
+        assert_eq!(chain_reference(&[None, None]), None);
+        let ring = [
+            slot(5, true, false),
+            slot(7, false, false),
+            slot(6, true, true),
+        ];
+        assert_eq!(chain_reference(&ring), Some((0, true)));
+        let ring = [slot(5, false, false), None, slot(6, true, true)];
+        assert_eq!(chain_reference(&ring), Some((2, false)));
     }
 
     /// A ring of three slots, no acks: wire 0 is the candidate, rotates to the

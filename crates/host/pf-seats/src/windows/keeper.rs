@@ -1,17 +1,20 @@
-//! What `punktfunk-seat-keeper.exe` takes from the supervisor.
+//! What the keeper, `punktfunk-seat-keeper.exe`, uses from this crate.
 //!
-//! The keeper links IronRDP, whose pinned release-candidate crypto cannot share a lockfile
-//! with the host, so it builds in its own workspace and runs as its own process. It reads the
-//! bootstrap the supervisor wrote, asks WTS whether its session still exists, reads the seat
-//! host's disconnect mark in the host root the bootstrap names, and stores the RDP leaf pin;
-//! this module is that surface and nothing else.
+//! The keeper is the small RDP client that signs a seat's account in. It links IronRDP, whose
+//! pinned release-candidate crypto crates can't share a lockfile with the host. So the keeper
+//! builds in a workspace of its own and runs as its own process.
+//!
+//! It does four things through this module: it reads the bootstrap the supervisor wrote, asks
+//! WTS whether its session still exists, reads the seat host's disconnect mark from the host
+//! root that the bootstrap names, and stores the pin of the RDP leaf certificate once
+//! [`machine_pins`] shows the machine holds it. The module is those four and nothing else.
 
 use super::util::{backend_error, require_elevated_admin, WinResult};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
-pub use super::rdp::store_pin;
+pub use super::rdp::{machine_pins, store_pin};
 pub use crate::bootstrap::RdpBootstrap;
 
 /// The keeper's file name, beside `punktfunk-host.exe`.
@@ -84,7 +87,7 @@ pub fn computer_name() -> WinResult<String> {
 /// Trust needs an elevated operator and a listening TermService.
 pub fn require_trust_prerequisites() -> WinResult<()> {
     require_elevated_admin()?;
-    if super::termservice_running()? {
+    if super::backend::termservice_running()? {
         Ok(())
     } else {
         Err(backend_error(

@@ -188,6 +188,11 @@ fn the_person_lane_reaches_what_is_pinned() {
         ("GET", "/api/v1/plugin-access"),
         ("GET", "/api/v1/plugin-access/requests"),
         ("POST", "/api/v1/plugin-access/requests"),
+        // Reached, and refused there: they act for a plugin's own token alone.
+        ("GET", "/api/v1/plugin-access/net/tree"),
+        ("GET", "/api/v1/plugin-access/net/file"),
+        ("PUT", "/api/v1/plugin-access/net/file"),
+        ("POST", "/api/v1/plugin-access/net/change"),
         ("POST", "/api/v1/plugin-access/{plugin}/decide"),
         ("POST", "/api/v1/plugin-access/{plugin}/release"),
         ("GET", "/api/v1/plugins"),
@@ -467,7 +472,11 @@ impl Seats for SessionSeats {
         ))
     }
 
-    fn call(&self, target: &Target, call: Forwarded) -> Answer {
+    fn sent_to(&self, _: &str) -> Option<String> {
+        None
+    }
+
+    fn call(&self, target: &Target, call: Forwarded, _: &crate::seats::Turn) -> Answer {
         self.calls
             .lock()
             .unwrap()

@@ -1,9 +1,12 @@
-//! Seat users: one system-range Linux account per seat, owned by an exact GECOS marker.
+//! Seat users: one Linux account per made seat, in the system uid range, marked as the
+//! supervisor's by its GECOS field.
 //!
-//! The account is created with `useradd -r` so a display manager's greeter never lists it, with
-//! its home under the supervisor's state directory. The GECOS field carries `punktfunk-seat=<id>`; a user is
-//! touched or deleted only when that field matches exactly, so a name that collides with a
-//! person's account is refused instead of adopted.
+//! The account is created with `useradd -r`, so a display manager's greeter never lists it. Its
+//! home is under the supervisor's state directory. Its GECOS field holds `punktfunk-seat=<id>`.
+//!
+//! The supervisor changes or deletes a user only when that field matches exactly. So when a
+//! seat's name collides with a person's account, the supervisor refuses instead of taking the
+//! account over.
 
 use super::{err, run};
 use crate::backend::BackendError;
@@ -180,8 +183,8 @@ pub(super) fn ensure(seat: &Seat, state: &Path) -> Result<Passwd, BackendError> 
         };
     }
     let groups = present_groups()?;
-    let seat_dir = super::shared::seat_dir(state, &seat.id);
-    super::shared::make_dir(&seat_dir, 0o711)
+    let seat_dir = super::layout::seat_dir(state, &seat.id);
+    super::layout::make_dir(&seat_dir, 0o711)
         .map_err(|e| err("seat_dirs", format!("create {}: {e}", seat_dir.display())))?;
     let home = seat_home(state, &seat.id);
     let comment = marker(&seat.id);
@@ -272,7 +275,7 @@ fn is_member(line: &str, account: &str) -> bool {
 
 /// The home `useradd` is given for `id`'s user.
 fn seat_home(state: &Path, id: &SeatId) -> PathBuf {
-    super::shared::seat_dir(state, id).join("home")
+    super::layout::seat_dir(state, id).join("home")
 }
 
 /// The seat id in `passwd`'s marker, whichever seat that is.
@@ -348,9 +351,10 @@ pub(super) fn require_owner(account: &str) -> Result<Passwd, BackendError> {
     }
 }
 
-/// The person a new row may adopt as `account`: an existing ordinary user whom no row holds and
-/// who is not the box owner, the one `door-helper` recorded in `state` or the one the owner's
-/// row names. The uid is read here, from the system, and no caller's.
+/// The person that a new row may adopt as `account`. It must be an existing ordinary user that
+/// no row holds. It must not be the box owner: neither the account that `door-helper` recorded
+/// in `state`, nor the account that the owner's row names. The uid is read here, from the
+/// system, and never taken from a caller.
 pub(super) fn adoptable(
     account: &str,
     ledger: &Ledger,
@@ -963,12 +967,13 @@ mod tests {
     /// Creating a seat takes the names the door and the CLI send and no other, even a valid one.
     #[test]
     fn a_seat_account_is_named_pf_seat_and_its_number() {
-        for good in ["pf-seat-1", "pf-seat-2", "pf-seat-3", "pf-seat-4"] {
-            assert!(check_seat_name(good).is_ok(), "{good}");
+        for n in 1..=MAX_SEATS {
+            let good = format!("pf-seat-{n}");
+            assert!(check_seat_name(&good).is_ok(), "{good}");
         }
         for bad in [
             "pf-seat-0",
-            "pf-seat-5",
+            "pf-seat-9",
             "pf-seat-01",
             "pf-seat-+1",
             "pf-seat-",

@@ -83,7 +83,8 @@ Shape:
    “update one side at a time.”
 3. `## New` / `## Improved` / `## Fixed` / `## Security` — one bullet per fact a user could
    notice, grouped by platform or theme. A group heading collects bullets; it never replaces
-   them.
+   them. A `## Security` bullet ends with `Severity: high.`: the word for its worst flaw, from
+   the table under **Fixed flaws** on the docs page **Security Updates & Support**.
 4. `## Thanks` — every outside author of merged code, by name, with what they built. No bug reporters. No such author, no section.
 5. `## For developers` — CHANGELOG at the tag + `git log vPrev..vThis`.
 
@@ -162,6 +163,31 @@ go stale; prefer a name (`stash_topology_restore_first_wins`) over a twelve-line
 comment.
 
 CI length caps are a backstop, not the style. A four-line war story is still wrong.
+
+### A stranger can read it
+
+Write for a reader who knows the platform and has never seen this project. Short is still
+required. Plain comes first: a comment that fits the caps and needs its author to decode it
+has failed.
+
+- **Every possessive keeps its noun, every sentence its subject.** `the daemon's account`, not
+  `the daemon's`. `Only a made seat has one`, not `a made seat's alone`.
+- **A name says what the thing is.** A mechanism is not named by a figure of speech: `CopyLock`,
+  not `Level`; `apply`, not `cross`.
+- **One word, one meaning.** If `level` is a lock, it is not also a thread, a command and a
+  verb. A platform's own word keeps the platform's meaning: beside logind, say which `seat`.
+- **A coined word is defined before it is used.** Its definition lives in `CONTEXT.md`. A word
+  only one module uses is defined in that module's header.
+- **A module header opens with what the module is for**, in words a newcomer has. The rules
+  come after.
+
+Bad: `The copy writers' lock, and the device lists that lie behind it.`
+Good: `One mutex that every writer of a seat's copied files takes. It also guards the device
+lists.`
+
+Bad: `What runs beside a unit rises and falls in Inner::cross alone, by beside's table.`
+Good: `What must be up while a seat's unit runs, its copies and its pads, is started and stopped
+in one function, from one table.`
 
 ### Caps
 
@@ -318,6 +344,9 @@ press its power button.` + `Docs ↗`
 - Platform differences go in a table or `<Tabs>`, not a paragraph per platform.
 - A troubleshooting entry is `### <symptom as the reader sees it>`, one line of cause, the fix.
 - `<Callout>` only for a step that breaks something when missed. Two per page at most.
+- A flow, a handshake or who-talks-to-whom is a diagram: a `mermaid` fence whose info string
+  is its caption (`docs-site/README.md`). One direction a graph, five boxes across at most,
+  short labels. The diagram shows the shape; the facts stay in the table or steps beside it.
 - A Guide page past 200 lines is two tasks, or it holds reference detail. Split or move it.
 - Every command, flag, env var, path, default and label matches the code at HEAD.
 - Headings are anchors. The console, setup and host logs link them — `check-docs-links.sh`
@@ -414,6 +443,8 @@ Korean".
 - [ ] User-facing fact updated on the docs-site page (not docs/releases/)
 - [ ] New comments state an invariant or a trap, not a recap of the diff
 - [ ] Comments are present-tense live rules, not archaeology or a poem
+- [ ] A stranger can read each new comment: every possessive has its noun, no coined word
+      without a `CONTEXT.md` entry, one meaning per word
 - [ ] Module rustdoc still fits on one screen (CI fails a touched `//!` / `///` at 24 lines)
 - [ ] Touched `//` blocks are at most four lines (CI fails at six), except SAFETY proofs
 - [ ] No new comment that is the only enforcement of a trust boundary

@@ -31,6 +31,8 @@ pub(crate) const UI_ABS_SETUP: libc::c_ulong = 0x401c_5504;
 pub(crate) const UI_SET_EVBIT: libc::c_ulong = 0x4004_5564;
 pub(crate) const UI_SET_KEYBIT: libc::c_ulong = 0x4004_5565;
 pub(crate) const UI_SET_RELBIT: libc::c_ulong = 0x4004_5566;
+/// `_IOW('U', 104, int)`.
+pub(crate) const UI_SET_MSCBIT: libc::c_ulong = 0x4004_5568;
 pub(crate) const UI_SET_FFBIT: libc::c_ulong = 0x4004_556b;
 /// `_IOW('U', 108, char*)`: the device's `phys`, read as a C string.
 const UI_SET_PHYS: libc::c_ulong = 0x4008_556c;
@@ -50,9 +52,11 @@ pub(crate) const EV_SYN: u16 = 0x00;
 pub(crate) const EV_KEY: u16 = 0x01;
 pub(crate) const EV_REL: u16 = 0x02;
 pub(crate) const EV_ABS: u16 = 0x03;
+pub(crate) const EV_MSC: u16 = 0x04;
 pub(crate) const EV_FF: u16 = 0x15;
 const EV_UINPUT: u16 = 0x0101;
 pub(crate) const SYN_REPORT: u16 = 0;
+pub(crate) const MSC_SCAN: u16 = 0x04;
 const UI_FF_UPLOAD: u16 = 1;
 const UI_FF_ERASE: u16 = 2;
 pub(crate) const FF_RUMBLE: u16 = 0x50;
@@ -544,8 +548,12 @@ impl Drop for UinputDevice {
 /// A `/dev/uinput` fd the seat supervisor replays a seat's own uinput requests onto (the
 /// `punktfunk-seats` uinput proxy). Only uinput's by-value and fixed-size requests pass, so
 /// nothing a seat sends reaches the kernel as a pointer; anything else is `EINVAL`. Drop
-/// destroys the device, though systemd's fd store may still hold the fd.
-pub struct ReplayUinput(File);
+/// destroys the device even while systemd's fd store holds a copy of the fd, unless
+/// [`keep_device`](Self::keep_device) ran first.
+pub struct ReplayUinput {
+    file: File,
+    keep_device: bool,
+}
 
 fn einval() -> std::io::Error {
     std::io::Error::from_raw_os_error(libc::EINVAL)
@@ -554,12 +562,24 @@ fn einval() -> std::io::Error {
 impl ReplayUinput {
     /// A fresh `/dev/uinput` fd, non-blocking.
     pub fn open() -> std::io::Result<ReplayUinput> {
-        uapi::open_nonblock("/dev/uinput").map(ReplayUinput)
+        uapi::open_nonblock("/dev/uinput").map(|file| ReplayUinput {
+            file,
+            keep_device: false,
+        })
     }
 
     /// An fd systemd's fd store kept across a restart.
     pub fn adopt(fd: OwnedFd) -> ReplayUinput {
-        ReplayUinput(File::from(fd))
+        ReplayUinput {
+            file: File::from(fd),
+            keep_device: false,
+        }
+    }
+
+    /// Leaves the device to the other copies of this fd: drop then closes this fd alone. The
+    /// kernel destroys the device when the last copy closes.
+    pub fn keep_device(&mut self) {
+        self.keep_device = true;
     }
 
     /// `UI_DEV_CREATE`, `UI_DEV_DESTROY`, or a `UI_SET_*BIT` (not `UI_SET_PHYS`) with `value`.
@@ -569,7 +589,7 @@ impl ReplayUinput {
         if !(bit || req == UI_DEV_CREATE || req == UI_DEV_DESTROY) {
             return Err(einval());
         }
-        uapi::ioctl_value(self.0.as_fd(), req, value.into()).map(drop)
+        uapi::ioctl_value(self.file.as_fd(), req, value.into()).map(drop)
     }
 
     /// A request that copies exactly `N` bytes in, out or both: `UI_DEV_SETUP`, `UI_ABS_SETUP`,
@@ -593,35 +613,37 @@ impl ReplayUinput {
         if !known || uapi::arg_size(req) != N {
             return Err(einval());
         }
-        uapi::ioctl_with(self.0.as_fd(), req, buf)
+        uapi::ioctl_with(self.file.as_fd(), req, buf)
     }
 
     /// `UI_SET_PHYS`, before `UI_DEV_CREATE`: the marker the udev fence reads.
     pub fn set_phys(&self, phys: &str) -> std::io::Result<()> {
         let phys = std::ffi::CString::new(phys).map_err(|_| einval())?;
-        uapi::ioctl_cstr(self.0.as_fd(), UI_SET_PHYS, &phys).map(drop)
+        uapi::ioctl_cstr(self.file.as_fd(), UI_SET_PHYS, &phys).map(drop)
     }
 
     /// Events the kernel queued for the device's creator, `EV_UINPUT` requests among them.
     pub fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
-        (&self.0).read(buf)
+        (&self.file).read(buf)
     }
 
     /// Events, or a legacy `uinput_user_dev` before `UI_DEV_CREATE`.
     pub fn write(&self, buf: &[u8]) -> std::io::Result<usize> {
-        (&self.0).write(buf)
+        (&self.file).write(buf)
     }
 }
 
 impl AsFd for ReplayUinput {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.0.as_fd()
+        self.file.as_fd()
     }
 }
 
 impl Drop for ReplayUinput {
     fn drop(&mut self) {
-        let _ = uapi::ioctl_value(self.0.as_fd(), UI_DEV_DESTROY, 0);
+        if !self.keep_device {
+            let _ = uapi::ioctl_value(self.file.as_fd(), UI_DEV_DESTROY, 0);
+        }
     }
 }
 

@@ -122,6 +122,28 @@ fn resolve_hdr_enabled(
     setting && output_hdr && presentable()
 }
 
+/// `LD_PRELOAD` without Steam's overlay library, or `None` when it names none. The loader
+/// splits the list on colons and spaces.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn preload_without_steam_overlay(preload: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    let entries: Vec<&[u8]> = preload
+        .as_bytes()
+        .split(|b| matches!(b, b':' | b' '))
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    let kept: Vec<&[u8]> = entries
+        .iter()
+        .copied()
+        .filter(|entry| {
+            std::path::Path::new(OsStr::from_bytes(entry)).file_name()
+                != Some(OsStr::new("gameoverlayrenderer.so"))
+        })
+        .collect();
+    (kept.len() < entries.len()).then(|| OsString::from_vec(kept.join(&b':')))
+}
+
 #[cfg(any(target_os = "linux", windows))]
 mod session_main {
     use pf_client_core::gamepad::GamepadService;
@@ -133,12 +155,27 @@ mod session_main {
     use std::sync::Arc;
     use std::time::Duration;
 
-    /// The value following `flag` in argv, if present (`--flag value`).
+    /// The value of `flag` in argv: `--flag=value`, or the element after `--flag` unless that
+    /// is another flag. The first element naming the flag decides, either way.
     pub(crate) fn arg_value(flag: &str) -> Option<String> {
-        std::env::args()
-            .skip_while(|a| a != flag)
-            .nth(1)
-            .filter(|v| !v.starts_with("--"))
+        arg_value_in(std::env::args(), flag)
+    }
+
+    /// [`arg_value`] over `args`, so the rule is testable without the process argv.
+    pub(crate) fn arg_value_in(
+        args: impl IntoIterator<Item = String>,
+        flag: &str,
+    ) -> Option<String> {
+        let mut args = args.into_iter();
+        while let Some(a) = args.next() {
+            if a == flag {
+                return args.next().filter(|v| !v.starts_with("--"));
+            }
+            if let Some(v) = a.strip_prefix(flag).and_then(|r| r.strip_prefix('=')) {
+                return Some(v.to_string());
+            }
+        }
+        None
     }
 
     pub(crate) fn arg_flag(flag: &str) -> bool {
@@ -227,7 +264,8 @@ mod session_main {
             }
         };
         let label = arg_value("--host-label").unwrap_or_else(|| addr.clone());
-        match trust::pair_and_save(&addr, port, &identity, pin, &name, &label, &[]) {
+        let host = pf_client_core::connect::HostTarget::typed(label, addr.clone(), port);
+        match trust::pair_and_save(&[host], &identity, pin, &name) {
             Ok(paired) => {
                 if let Err(e) = paired.saved {
                     eprintln!("couldn't save the host: {e:#}");
@@ -279,13 +317,13 @@ mod session_main {
     /// `--preset <id|name>` — the preset this one session runs with, overriding the host's own
     /// binding for this launch only (never rebinding it): the shells' "Connect with ▸ X" and a
     /// `punktfunk://…&preset=` link both land here. Absent = honor the host's binding;
-    /// `--preset ""` (or a bare `--preset`) forces the global defaults, which is how "Connect
-    /// with ▸ Default settings" reaches a bound host. `--profile` is the pre-rename spelling.
+    /// `--preset ""`, `--preset=` or a bare `--preset` forces the global defaults, which is how
+    /// "Connect with ▸ Default settings" reaches a bound host. `--profile` is the pre-rename
+    /// spelling.
     fn preset_arg() -> Option<String> {
         ["--preset", "--profile"]
             .into_iter()
-            .find(|flag| arg_flag(flag))
-            .map(|flag| arg_value(flag).unwrap_or_default())
+            .find_map(|flag| arg_value(flag).or_else(|| arg_flag(flag).then(String::new)))
     }
 
     /// Handshake budget. `--connect-timeout SECS` overrides the default.
@@ -616,25 +654,50 @@ mod session_main {
         }
     }
 
+    /// Runs this binary again, same argv, without the parts of its launch only a new process
+    /// sheds. Returns when neither applies or the exec fails; the presenter then routes SDL
+    /// itself. The new process finds both in place, so it does not restart again.
+    ///
     /// Inside gamescope with another compositor's `WAYLAND_DISPLAY` (a flatpak binds the
-    /// desktop's `wayland-0`), runs this binary again, same argv, on gamescope's socket name.
-    /// gamescope's WSI layer stays off for a process whose `WAYLAND_DISPLAY` is not
-    /// gamescope's. The new process finds the name in place, so it does not restart again.
-    /// Returns only when the exec fails; the presenter then routes SDL itself.
+    /// desktop's `wayland-0`), it gets gamescope's socket name. gamescope's WSI layer stays
+    /// off for a process whose `WAYLAND_DISPLAY` is not gamescope's.
+    ///
+    /// Steam's overlay library leaves `LD_PRELOAD`. Its hook on SDL's X event poll writes a
+    /// 36-byte record nine times a second into a 512 KiB shared stream, which nothing reads
+    /// under gamescope. Full, 26 minutes in, each write waits 50 ms on the presenter thread.
     #[cfg(target_os = "linux")]
-    fn restart_on_gamescope() {
+    fn restart_for_launch() {
         use std::os::unix::process::CommandExt as _;
-        let Some(name) = pf_client_core::gamescope::foreign() else {
+        let socket = pf_client_core::gamescope::foreign();
+        let preload = std::env::var_os("LD_PRELOAD")
+            .and_then(|list| crate::preload_without_steam_overlay(&list));
+        if socket.is_none() && preload.is_none() {
             return;
-        };
-        tracing::info!(wayland_display = ?name, "restarting on gamescope's socket");
+        }
+        tracing::info!(
+            wayland_display = ?socket,
+            ld_preload = ?preload,
+            "restarting on a clean launch"
+        );
         let mut argv = std::env::args_os();
-        let err = std::process::Command::new("/proc/self/exe")
-            .arg0(argv.next().unwrap_or_default())
-            .args(argv)
-            .env("WAYLAND_DISPLAY", &name)
-            .exec();
-        tracing::warn!(error = %err, "restart on gamescope's socket did not exec");
+        // By its path: the kernel names a process after the file it was started as.
+        let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg0(argv.next().unwrap_or_default()).args(argv);
+        if let Some(name) = &socket {
+            cmd.env("WAYLAND_DISPLAY", name);
+        }
+        match &preload {
+            Some(rest) if rest.is_empty() => {
+                cmd.env_remove("LD_PRELOAD");
+            }
+            Some(rest) => {
+                cmd.env("LD_PRELOAD", rest);
+            }
+            None => {}
+        }
+        let err = cmd.exec();
+        tracing::warn!(error = %err, "restart on a clean launch did not exec");
     }
 
     /// What Steam's launch hands a title and the session must not carry. The SDL device
@@ -787,7 +850,7 @@ mod session_main {
         punktfunk_core::crash::install();
         // Before any Vulkan instance: gamescope's WSI layer reads WAYLAND_DISPLAY once.
         #[cfg(target_os = "linux")]
-        restart_on_gamescope();
+        restart_for_launch();
         // Steam's launch variables go before the Vulkan loader or SDL reads them — ahead of
         // the probe flags below too, so triage sees the environment the stream will run on.
         for var in steam_foreign_vars() {
@@ -1174,6 +1237,28 @@ mod session_main {
         use super::*;
         use trust::StatsVerbosity as V;
 
+        /// A value rides in its flag's element, so a dash-led value stays the value. The
+        /// first element naming the flag decides.
+        #[test]
+        fn a_flag_led_value_stays_the_value() {
+            let value =
+                |args: &[&str], flag: &str| arg_value_in(args.iter().map(|a| a.to_string()), flag);
+            assert_eq!(
+                value(&["--launch=--browse"], "--launch").as_deref(),
+                Some("--browse")
+            );
+            assert_eq!(value(&["--preset="], "--preset").as_deref(), Some(""));
+            assert_eq!(
+                value(&["--launch", "steam:570"], "--launch").as_deref(),
+                Some("steam:570")
+            );
+            assert_eq!(value(&["--launch", "--browse"], "--launch"), None);
+            assert_eq!(value(&["--launch", "--x", "--launch=y"], "--launch"), None);
+            assert_eq!(value(&["--assume=x"], "--as"), None);
+            let spec = ["--connect=--resolved-spec=/x:9777"];
+            assert_eq!(value(&spec, "--resolved-spec"), None);
+        }
+
         /// `--stats` is a floor, never a ceiling: it lifts Off to Normal and leaves every
         /// richer chosen tier alone. Both run modes' presenter options AND the per-launch
         /// params read this one rule, which is the point of having it.
@@ -1246,5 +1331,23 @@ mod tests {
         assert!(!resolve_hdr_enabled(false, true, || panic!()));
         assert!(!resolve_hdr_enabled(true, false, || panic!()));
         assert!(!resolve_hdr_enabled(true, true, || false));
+    }
+
+    // Steam names its overlay once per word size. Whatever else is preloaded stays.
+    #[cfg(unix)]
+    #[test]
+    fn only_steams_overlay_leaves_the_preload_list() {
+        use std::ffi::{OsStr, OsString};
+        let strip = |list: &str| super::preload_without_steam_overlay(OsStr::new(list));
+        assert_eq!(
+            strip("/s/steamrt64/gameoverlayrenderer.so:/s/steamrt32/gameoverlayrenderer.so"),
+            Some(OsString::new())
+        );
+        assert_eq!(
+            strip("/usr/lib/libgamemode.so /s/gameoverlayrenderer.so:/opt/libfoo.so"),
+            Some(OsString::from("/usr/lib/libgamemode.so:/opt/libfoo.so"))
+        );
+        assert_eq!(strip("/usr/lib/libgamemode.so"), None);
+        assert_eq!(strip(""), None);
     }
 }

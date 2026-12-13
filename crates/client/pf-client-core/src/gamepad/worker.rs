@@ -8,19 +8,21 @@ use super::feedback::{hid_plan, is_dualsense, rumble_verdict, HidPlan, HidTarget
 use super::route::{
     ring_on_select_a, route, tap_events, Action, Gates, MenuReads, MenuSettle, PadInput, PadRoute,
 };
-use super::{is_steam_deck, set_valve_hidapi, Ctl, PadReading, ShortcutFired, PAD_TEST};
+use super::{is_steam_deck, set_valve_hidapi, Ctl, PadReading, PadsHook, ShortcutFired, PAD_TEST};
 use crate::menu_nav::{
     ring_sector, MenuEvent, MenuNav, MenuPulse, MenuSample, PadBattery, PadInfo,
 };
 use crate::settings::PAD_SPEAKER_VOLUME_DEFAULT;
 use crate::shortcuts::Binding;
+use crate::switch_rumble;
 use punktfunk_core::audio::pad_mix;
 use punktfunk_core::client::{ActuatorQuirks, NativeClient, RumbleCommand};
 use punktfunk_core::config::GamepadPref;
 use punktfunk_core::input::{gamepad as wire, InputEvent, InputKind};
 use punktfunk_core::quic::{HidOutput, RichInput};
+use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -352,12 +354,18 @@ fn pad_reading(pads: &[(u32, &sdl3::gamepad::Gamepad)]) -> PadReading {
     let mut reading = PadReading::default();
     let mut furthest = -1.0;
     for (_, pad) in pads {
-        for bit in BUTTONS
-            .into_iter()
-            .filter(|&b| pad.button(b))
-            .filter_map(button_bit)
-        {
-            reading.buttons |= bit;
+        let two_pads = pad.touchpads_count() >= 2;
+        for b in BUTTONS.into_iter().filter(|&b| pad.button(b)) {
+            press(&mut reading, two_pads, b);
+        }
+        // SDL numbers a Valve pad's trackpads left, right; a lone touchpad is 0.
+        let order: &[(u16, usize)] = if two_pads {
+            &[(1, 0), (0, 1)]
+        } else {
+            &[(0, 0)]
+        };
+        for &(touchpad, i) in order {
+            reading.fingers[i] = reading.fingers[i].or_else(|| finger(pad, touchpad));
         }
         let axes = AXES.map(|a| (f32::from(pad.axis(a)) / 32767.0).clamp(-1.0, 1.0));
         let reach: f32 = axes.iter().map(|v| v * v).sum();
@@ -367,6 +375,46 @@ fn pad_reading(pads: &[(u32, &sdl3::gamepad::Gamepad)]) -> PadReading {
         }
     }
     reading
+}
+
+/// One held button into the input test's reading. A two-trackpad pad clicks its left pad as
+/// `touchpad` and its right as `misc2` (SDL's Deck and Triton mappings).
+fn press(reading: &mut PadReading, two_pads: bool, b: sdl3::gamepad::Button) {
+    use sdl3::gamepad::Button;
+    match (two_pads, b) {
+        (true, Button::Touchpad) => reading.left_pad = true,
+        (true, Button::Misc2) => reading.buttons |= wire::BTN_TOUCHPAD,
+        _ => reading.buttons |= button_bit(b).unwrap_or(0),
+    }
+}
+
+/// A two-trackpad Steam pad's stick touch: SDL maps the left as `misc3`, the right as `misc4`.
+/// Other pads put real buttons there, with no wire bit.
+fn stick_touch_bit(two_pads: bool, b: sdl3::gamepad::Button) -> Option<u32> {
+    use sdl3::gamepad::Button;
+    match (two_pads, b) {
+        (true, Button::Misc3) => Some(wire::BTN_LS_TOUCH),
+        (true, Button::Misc4) => Some(wire::BTN_RS_TOUCH),
+        _ => None,
+    }
+}
+
+/// Finger 0 on `touchpad`, −1…1 each, +y down; `None` while it is up.
+fn finger(pad: &sdl3::gamepad::Gamepad, touchpad: u16) -> Option<(f32, f32)> {
+    let (mut down, mut x, mut y, mut pressure) = (false, 0.0f32, 0.0f32, 0.0f32);
+    // SAFETY: `pad` keeps the handle open for this call; SDL only writes the four out-params.
+    let ok = unsafe {
+        sdl3::sys::gamepad::SDL_GetGamepadTouchpadFinger(
+            pad.raw(),
+            touchpad.into(),
+            0,
+            &mut down,
+            &mut x,
+            &mut y,
+            &mut pressure,
+        )
+    };
+    (ok && down).then_some((x * 2.0 - 1.0, y * 2.0 - 1.0))
 }
 
 /// SDL sticks are +y = down; the wire (XInput) is +y = up. Triggers 0..32767 → 0..255.
@@ -434,8 +482,15 @@ struct Slot {
     coils_muted: bool,
     /// Raw passthrough for a Steam Controller declared as itself, either generation.
     sc2: Option<crate::sc2_capture::Sc2Capture>,
-    /// The host sent raw writes, so its `0x80` reports own the motors and wire rumble is skipped.
+    /// The host sent raw writes or Switch rumble reports, so those own the motors and wire
+    /// rumble is skipped.
     raw_rumble: bool,
+    /// The host's Switch rumble reports, once one arrives for this Switch Pro.
+    hd: Option<switch_rumble::Pacer>,
+    /// SDL refused a Switch rumble report; wire rumble plays for the rest of the slot's life.
+    hd_refused: bool,
+    /// The last level SDL was given moved a motor, and when it was given.
+    sdl_level: Option<(bool, Instant)>,
 }
 
 impl Slot {
@@ -470,6 +525,9 @@ impl Slot {
             coils_muted: false,
             sc2: None,
             raw_rumble: false,
+            hd: None,
+            hd_refused: false,
+            sdl_level: None,
         }
     }
 
@@ -482,12 +540,27 @@ impl Slot {
 /// The event a rumble update pushes to end the worker's wait; it carries nothing.
 struct RumbleWake;
 
+/// After its rumble is stopped, SDL can still write two rumble reports it queued, 30 ms apart.
+/// The first Switch rumble report waits until both are out and a gap has passed.
+const SDL_SETTLE: Duration = Duration::from_millis(90);
+
+/// When the first Switch rumble report may be written. Only a level SDL may still hold or have
+/// queued makes it wait; a pad SDL never rumbled takes it at once.
+fn hd_start(sdl_level: Option<(bool, Instant)>, now: Instant) -> Instant {
+    match sdl_level {
+        Some((held, at)) if held || now.duration_since(at) < SDL_SETTLE => now + SDL_SETTLE,
+        _ => now,
+    }
+}
+
 pub(super) struct Worker {
     subsystem: sdl3::GamepadSubsystem,
     /// Handed to each attached session: a rumble update ends the event wait at once.
     rumble_wake: Arc<dyn Fn() + Send + Sync>,
     pads_out: Arc<Mutex<Vec<PadInfo>>>,
     active_out: Arc<Mutex<Option<PadInfo>>>,
+    /// Told the count whenever [`Self::publish`] changes it ([`Ctl::PadsHook`]).
+    pads_hook: Option<PadsHook>,
     /// Open only while a session is attached; opening grabs hardware.
     slots: Vec<Slot>,
     /// Menu pads while menu mode is on and no session; mutually exclusive with `slots`.
@@ -528,6 +601,8 @@ pub(super) struct Worker {
     menu_nav: MenuNav,
     menu_tx: async_channel::Sender<MenuEvent>,
     shortcut_tx: async_channel::Sender<ShortcutFired>,
+    /// A menu or shortcut event went out since [`Self::take_posted`].
+    posted: Cell<bool>,
 }
 
 /// The attached session and the open slot SDL's `which` names. Takes the two fields,
@@ -763,6 +838,11 @@ impl Worker {
                 if raw.is_none() {
                     Self::set_slot_sensors(&mut slot, true);
                 }
+                // A stop written now tells whether this pad's SDL takes Switch rumble reports,
+                // before a rumble depends on it.
+                if pref == GamepadPref::SwitchPro {
+                    slot.hd_refused = slot.pad.send_effect(&switch_rumble::NEUTRAL).is_err();
+                }
                 let (audio_caps, bluetooth) = self.pad_audio_caps_for(id, &slot.pad);
                 slot.audio_caps = audio_caps;
                 self.apply_speaker_volume(&slot);
@@ -909,7 +989,17 @@ impl Worker {
         // Raw reports stop first: one landing after the remove would outlive the slot.
         self.slots[i].sc2 = None;
         // Silence before the handle drops; do not depend on SDL at close. Errors if already gone.
+        // SDL's rumble call writes nothing to a pad its own rumble left silent, so a playing
+        // Switch rumble report needs its own stop.
         let _ = self.slots[i].pad.set_rumble(0, 0, 100);
+        let stop_wait = self.slots[i]
+            .hd
+            .as_ref()
+            .and_then(|p| p.stop_wait(Instant::now()));
+        if let Some(wait) = stop_wait {
+            std::thread::sleep(wait);
+            let _ = self.slots[i].pad.send_effect(&switch_rumble::NEUTRAL);
+        }
         let _ = self.slots[i].pad.set_rumble_triggers(0, 0, 100);
         Self::reset_slot_feedback(&mut self.slots[i]);
         if let Some(c) = self.attached.clone() {
@@ -1121,6 +1211,7 @@ impl Worker {
                 }
                 Action::Fire(fired, phase) => {
                     let _ = self.shortcut_tx.try_send((index, fired, phase));
+                    self.posted.set(true);
                 }
                 other => tracing::debug!(?other, "pad action outside an input event"),
             }
@@ -1209,6 +1300,7 @@ impl Worker {
         });
     }
 
+    /// The pad list and the active pad, for the app side; the pads hook hears a new count.
     fn publish(&self) {
         // `pad_info` is open-free; SDL reports power only for an OPEN device. Other pads
         // stay `None` — we cannot know without grabbing hardware that is not ours.
@@ -1231,12 +1323,51 @@ impl Worker {
             fold_deck_shadows(&mut list);
         }
         list.reverse();
-        *self.pads_out.lock().unwrap() = list;
+        let count = list.len();
+        let was = std::mem::replace(&mut *self.pads_out.lock().unwrap(), list).len();
         *self.active_out.lock().unwrap() = self.active_id().and_then(with_battery);
+        if count != was {
+            self.tell_pads(count);
+        }
+    }
+
+    /// The pads hook hears `count`, outside every lock.
+    fn tell_pads(&self, count: usize) {
+        if let Some(hook) = &self.pads_hook {
+            hook(count);
+        }
+    }
+
+    /// A forwarded slot or a menu pad holds a device open.
+    pub(super) fn has_open_pad(&self) -> bool {
+        !self.slots.is_empty() || !self.menu_open.is_empty()
+    }
+
+    /// Menu or shortcut events went out since the last call: a caller that polls for them
+    /// is owed a wake.
+    pub(super) fn take_posted(&self) -> bool {
+        self.posted.replace(false)
     }
 
     /// Polled: nothing reports a battery changing. Menu pads only (the ones the console holds).
+    /// Every loop pass calls this, so the cheap exits come first: finding the active pad asks
+    /// SDL about every pad.
     pub(super) fn battery_poll(&mut self) {
+        if self.menu_open.is_empty() {
+            if self.battery.take().is_some() {
+                self.publish();
+            }
+            self.battery_at = None;
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .battery_at
+            .is_some_and(|t| now.duration_since(t) < BATTERY_POLL)
+        {
+            return;
+        }
+        self.battery_at = Some(now);
         // The UI shows one level, for the pad it calls active; with several open that is the
         // only one worth a poll (`publish` matches it back by id).
         let active = self.active_id();
@@ -1246,20 +1377,8 @@ impl Worker {
             .find(|(id, _)| Some(*id) == active)
             .or_else(|| self.menu_open.first())
         else {
-            if self.battery.take().is_some() {
-                self.publish();
-            }
-            self.battery_at = None;
             return;
         };
-        let now = Instant::now();
-        if self
-            .battery_at
-            .is_some_and(|t| now.duration_since(t) < BATTERY_POLL)
-        {
-            return;
-        }
-        self.battery_at = Some(now);
         let fresh = battery_of(pad).map(|b| (*id, b));
         if fresh != self.battery {
             self.battery = fresh;
@@ -1308,6 +1427,11 @@ impl Worker {
             Ctl::MenuMode(on) => self.on_menu_mode(on),
             Ctl::RingNav(on) => self.set_ring_nav(on),
             Ctl::MenuRumble(pulse) => self.on_menu_rumble(pulse),
+            Ctl::PadsHook(hook) => {
+                self.pads_hook = hook;
+                let count = self.pads_out.lock().unwrap().len();
+                self.tell_pads(count);
+            }
         }
     }
 
@@ -1501,18 +1625,24 @@ impl Worker {
                 Action::Readopt => Self::readopt_slot(slot, Some(&*c), self.gates.system_forward),
                 Action::Fire(fired, phase) => {
                     let _ = self.shortcut_tx.try_send((slot.index, fired, phase));
+                    self.posted.set(true);
                 }
             }
         }
     }
 
-    /// A button as a wire bit, or a Steam pad's trackpad click. `None` for a button with no
-    /// wire bit.
+    /// A button as a wire bit, or a Steam pad's trackpad click or stick touch. `None` for a
+    /// button with no wire bit.
     fn pad_input(slot: &Slot, event: &sdl3::event::Event) -> Option<PadInput> {
         use sdl3::event::Event;
-        let button = |button, down| match Self::steam_click_surface(slot, button) {
-            Some(surface) => Some(PadInput::Click { surface, down }),
-            None => button_bit(button).map(|bit| PadInput::Button { bit, down }),
+        let button = |button, down| {
+            if let Some(surface) = Self::steam_click_surface(slot, button) {
+                return Some(PadInput::Click { surface, down });
+            }
+            if let Some(bit) = stick_touch_bit(slot.is_multi_touchpad(), button) {
+                return Some(PadInput::Touch { bit, down });
+            }
+            button_bit(button).map(|bit| PadInput::Button { bit, down })
         };
         match *event {
             Event::GamepadButtonDown { button: b, .. } => button(b, true),
@@ -1666,6 +1796,7 @@ impl Worker {
         self.menu_nav.poll(&merged, now, &mut out);
         for e in out {
             let _ = self.menu_tx.try_send(e);
+            self.posted.set(true);
         }
     }
 
@@ -1684,6 +1815,7 @@ impl Worker {
         if slot.audio_caps != 0 {
             crate::pad_audio::note_rumble(slot.index, low, high, dur_ms);
         }
+        slot.sdl_level = Some(((low, high) != (0, 0), Instant::now()));
         match slot.pad.set_rumble(low, high, dur_ms) {
             Err(e) => {
                 tracing::warn!(pad = slot.index, low, high, error = %e, "rumble: SDL set_rumble failed")
@@ -1701,8 +1833,10 @@ impl Worker {
 
     /// Single consumer of rumble + HID output. Engine commands are already effective: they
     /// play verbatim, or all drop with rumble off. A raw SC2 hands its motors to the host's
-    /// raw writes. A tier-A pad's coils go to whichever of wire rumble and haptics audio is
-    /// arriving. [`feedback`](super::feedback) decides; this performs.
+    /// raw writes, a Switch Pro to the host's rumble reports; HID output drains first, so a
+    /// level that arrives with the first raw write is dropped, not played. A tier-A pad's coils
+    /// go to whichever of wire rumble and haptics audio is arriving. [`feedback`](super::feedback)
+    /// decides; this performs.
     pub(super) fn render_feedback(&mut self) {
         let Some(connector) = self.attached.clone() else {
             return;
@@ -1710,11 +1844,36 @@ impl Worker {
         for slot in &mut self.slots {
             Self::rearm_coils(slot);
         }
+        while let Ok(hid) = connector.next_hidout(Duration::ZERO) {
+            self.render_hidout(hid);
+        }
         while let Ok(cmd) = connector.next_rumble_command(Duration::ZERO) {
             self.render_rumble(cmd);
         }
-        while let Ok(hid) = connector.next_hidout(Duration::ZERO) {
-            self.render_hidout(hid);
+        let now = Instant::now();
+        for slot in &mut self.slots {
+            Self::write_hd(slot, now);
+        }
+    }
+
+    /// Write the Switch rumble report that is due. A pad whose SDL refuses the effect call
+    /// goes back to wire rumble.
+    fn write_hd(slot: &mut Slot, now: Instant) {
+        let Some(report) = slot.hd.as_mut().and_then(|p| p.due(now)) else {
+            return;
+        };
+        if let Err(e) = slot.pad.send_effect(&report) {
+            tracing::info!(pad = slot.index, error = %e, "Switch rumble report refused");
+            slot.hd = None;
+            slot.hd_refused = true;
+            slot.raw_rumble = false;
+        }
+    }
+
+    /// The host's raw writes own the motors from here on; SDL's held level is dropped.
+    fn host_owns_motors(slot: &mut Slot) {
+        if !std::mem::replace(&mut slot.raw_rumble, true) {
+            let _ = slot.pad.set_rumble(0, 0, 100);
         }
     }
 
@@ -1753,6 +1912,7 @@ impl Worker {
 
     fn render_hidout(&mut self, hid: HidOutput) {
         let idx = hidout_pad(&hid);
+        let rumble = self.rumble;
         let Some(slot) = self.slots.iter_mut().find(|s| s.index == idx) else {
             return;
         };
@@ -1760,6 +1920,7 @@ impl Worker {
             dualsense: is_dualsense(slot.pref),
             audio_caps: slot.audio_caps,
             sc2: slot.sc2.is_some(),
+            switch_hd: rumble && slot.pref == GamepadPref::SwitchPro && !slot.hd_refused,
         };
         match hid_plan(hid, target) {
             HidPlan::Effect(packet) => {
@@ -1772,13 +1933,18 @@ impl Worker {
                 let _ = set_player_leds(&slot.pad, bits);
             }
             HidPlan::Raw { kind, data } => {
-                // The host drives the motors raw from here on; drop SDL's held level.
-                if !std::mem::replace(&mut slot.raw_rumble, true) {
-                    let _ = slot.pad.set_rumble(0, 0, 100);
-                }
+                Self::host_owns_motors(slot);
                 if let Some(cap) = &slot.sc2 {
                     cap.write(kind, data);
                 }
+            }
+            HidPlan::SwitchRumble(report) => {
+                Self::host_owns_motors(slot);
+                let now = Instant::now();
+                let start = hd_start(slot.sdl_level, now);
+                slot.hd
+                    .get_or_insert_with(|| switch_rumble::Pacer::not_before(start))
+                    .take(report, now);
             }
             HidPlan::Ignore => {}
         }
@@ -1828,6 +1994,7 @@ impl Worker {
             rumble_wake: Arc::new(|| {}),
             pads_out,
             active_out,
+            pads_hook: None,
             slots: Vec::new(),
             menu_open: Vec::new(),
             menu_last: None,
@@ -1849,6 +2016,7 @@ impl Worker {
             menu_nav: MenuNav::new(),
             menu_tx,
             shortcut_tx,
+            posted: Cell::new(false),
         }
     }
 }
@@ -1860,9 +2028,11 @@ pub(super) fn run(
     menu_tx: &async_channel::Sender<MenuEvent>,
     shortcut_tx: &async_channel::Sender<ShortcutFired>,
 ) -> Result<(), String> {
-    // Off-main-thread, no video: keep SDL away from signals; poll pads on this thread.
+    // Off-main-thread, no video: keep SDL away from signals; poll pads on this thread. A shell
+    // keeps the system timer at its default: SDL would otherwise hold Windows at 1 ms.
     sdl3::hint::set("SDL_NO_SIGNAL_HANDLERS", "1");
     sdl3::hint::set("SDL_JOYSTICK_THREAD", "1");
+    sdl3::hint::set("SDL_TIMER_RESOLUTION", "0");
     // SDL defaults the Deck HIDAPI on; mere enumeration kills lizard mode.
     set_valve_hidapi(false);
     let sdl = sdl3::init().map_err(|e| e.to_string())?;
@@ -1892,11 +2062,21 @@ pub(super) fn run(
             return Ok(());
         }
 
-        // Wait, don't sleep+poll. 10 ms attached/menu bounds a shortcut hold's and haptic
-        // jitter (`shortcuts::HOLD` is 1 s). Idle wakes at 30 ms for hotplug + ctl.
+        // 10 ms attached/menu bounds a shortcut hold's and haptic jitter (`shortcuts::HOLD` is
+        // 1 s); a rumble update ends SDL's wait at once. With no video device SDL waits by
+        // pumping every 1 ms, so idle sleeps on the control channel and pumps every 30 ms.
         let menu = w.gates.input_route(false).opens_menu_pads();
-        let timeout = Duration::from_millis(if w.attached.is_some() || menu { 10 } else { 30 });
-        if let Some(event) = pump.wait_event_timeout(timeout) {
+        let first = if w.attached.is_some() || menu {
+            pump.wait_event_timeout(Duration::from_millis(10))
+        } else {
+            match ctl.recv_timeout(Duration::from_millis(30)) {
+                Ok(msg) => w.apply_ctl(msg),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+            pump.poll_event()
+        };
+        if let Some(event) = first {
             w.handle_event(event);
             while let Some(event) = pump.poll_event() {
                 w.handle_event(event);
@@ -1908,6 +2088,30 @@ pub(super) fn run(
         w.battery_poll();
         w.render_feedback();
     }
+}
+
+/// The first Switch report waits only while SDL may still write a level of its own.
+#[cfg(test)]
+#[test]
+fn the_first_switch_report_waits_only_for_sdl() {
+    let now = Instant::now();
+    let ms = Duration::from_millis;
+    assert_eq!(hd_start(None, now), now, "SDL never rumbled");
+    assert_eq!(
+        hd_start(Some((true, now - ms(5000))), now),
+        now + SDL_SETTLE,
+        "a held level"
+    );
+    assert_eq!(
+        hd_start(Some((false, now - ms(10))), now),
+        now + SDL_SETTLE,
+        "a queued stop"
+    );
+    assert_eq!(
+        hd_start(Some((false, now - ms(500))), now),
+        now,
+        "a stop long out"
+    );
 }
 
 #[cfg(test)]
@@ -1995,6 +2199,41 @@ mod slot_tests {
         assert_eq!(button_bit(Button::RightPaddle1), Some(wire::BTN_PADDLE1));
         assert_eq!(button_bit(Button::LeftPaddle1), Some(wire::BTN_PADDLE2));
         assert_eq!(button_bit(Button::Misc2), Some(wire::BTN_MISC2));
+    }
+
+    /// The input test reads a two-trackpad pad's clicks as its pads: left as `left_pad`, right
+    /// as the touchpad bit. A one-touchpad pad keeps SDL's meaning.
+    #[test]
+    fn a_two_pad_click_names_its_side() {
+        use sdl3::gamepad::Button;
+        let mut two = PadReading::default();
+        press(&mut two, true, Button::Touchpad);
+        assert!(two.left_pad);
+        assert_eq!(two.buttons, 0);
+        press(&mut two, true, Button::Misc2);
+        assert_eq!(two.buttons, wire::BTN_TOUCHPAD);
+        let mut one = PadReading::default();
+        press(&mut one, false, Button::Touchpad);
+        press(&mut one, false, Button::Misc2);
+        assert!(!one.left_pad);
+        assert_eq!(one.buttons, wire::BTN_TOUCHPAD | wire::BTN_MISC2);
+    }
+
+    /// A Deck's stick touch reaches the wire; a GameCube pad's `misc3` trigger click does not.
+    #[test]
+    fn only_a_two_pad_misc3_and_misc4_are_stick_touch() {
+        use sdl3::gamepad::Button;
+        assert_eq!(
+            stick_touch_bit(true, Button::Misc3),
+            Some(wire::BTN_LS_TOUCH)
+        );
+        assert_eq!(
+            stick_touch_bit(true, Button::Misc4),
+            Some(wire::BTN_RS_TOUCH)
+        );
+        assert_eq!(stick_touch_bit(true, Button::Misc2), None);
+        assert_eq!(stick_touch_bit(false, Button::Misc3), None);
+        assert_eq!(button_bit(Button::Misc3), None);
     }
 
     #[test]
@@ -2294,6 +2533,41 @@ mod ctl_tests {
             drop(tx);
             assert!(!w.drain_ctl(&rx));
             assert!(!w.rumble);
+        });
+    }
+
+    /// The pads hook hears the count when it is installed and again only when the count moves.
+    #[test]
+    fn the_pads_hook_hears_the_count_now_and_on_each_change() {
+        with_worker(|w, tx, rx| {
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let into = heard.clone();
+            let hook: PadsHook = Box::new(move |n| into.lock().unwrap().push(n));
+            tx.send(Ctl::PadsHook(Some(hook))).unwrap();
+            assert!(w.drain_ctl(&rx));
+            assert_eq!(*heard.lock().unwrap(), [0], "the count at once");
+            w.publish();
+            assert_eq!(
+                *heard.lock().unwrap(),
+                [0],
+                "an unchanged count is not news"
+            );
+            w.pads_out.lock().unwrap().push(PadInfo {
+                name: "Pad".into(),
+                key: "045e:0b12:pad".into(),
+                pref: GamepadPref::Auto,
+                steam_virtual: false,
+                battery: None,
+                detail: String::new(),
+                forwarded: true,
+                rumble: true,
+                audio: false,
+            });
+            w.publish();
+            assert_eq!(*heard.lock().unwrap(), [0, 0], "the pad that went");
+            tx.send(Ctl::PadsHook(None)).unwrap();
+            assert!(w.drain_ctl(&rx));
+            assert_eq!(Arc::strong_count(&heard), 1, "the hook was dropped");
         });
     }
 

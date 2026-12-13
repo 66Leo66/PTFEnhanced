@@ -9,6 +9,7 @@ pub(crate) mod companions;
 // Network-facing; same `forbid` as `mod mgmt`.
 #[forbid(unsafe_code)]
 pub(crate) mod discovery;
+pub(crate) mod files;
 // Network-facing; same `forbid` as `mod mgmt`. Tests mutate process env (`set_var` is unsafe in 2024).
 #[cfg_attr(not(test), forbid(unsafe_code))]
 pub(crate) mod identity;
@@ -17,5 +18,6 @@ pub(crate) mod instance;
 pub(crate) mod osinfo;
 pub(crate) mod power;
 pub(crate) mod sleep_inhibit;
+pub(crate) mod sleep_watch;
 #[forbid(unsafe_code)]
 pub(crate) mod wol;

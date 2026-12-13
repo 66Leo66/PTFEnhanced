@@ -3,8 +3,9 @@ title: Seats on Windows
 description: Let several people play on one Windows Server PC at the same time, each on a desktop of their own — what it needs, how to set it up from a fresh install, and what to do when a seat won't start.
 ---
 
-A seat gives a [profile](/docs/profiles) a Windows desktop of its own, so two to four people can
-play on one PC **at the same time**, each with their own games, Steam and saves. Playing at the
+A seat gives a [profile](/docs/profiles) a Windows desktop of its own, so several people can
+play on one PC **at the same time**, each with their own games, Steam and saves.
+[How many](/docs/profiles#how-many-seats) is the host's **Seat limit**. Playing at the
 same time needs **Windows Server** ([Windows 11](#windows-11)). If the people sharing the PC take
 turns, you want [take-turns profiles](/docs/profiles#on-windows) instead, on any edition of Windows.
 
@@ -18,7 +19,7 @@ turns, you want [take-turns profiles](/docs/profiles#on-windows) instead, on any
 | Licences | A Remote Desktop Services CAL for every player: [Microsoft's rules](https://learn.microsoft.com/windows-server/remote/remote-desktop-services/rds-client-access-license). Windows runs 120 days without a licence server. After that, seats sign in only with CALs from [one](https://learn.microsoft.com/windows-server/remote/remote-desktop-services/rds-activate-license-server). **Doctor** counts the days down. |
 | Steam | Installed in its usual folder, `C:\Program Files (x86)\Steam`, and opened once. Seats get their sound from it, and their Steam games. |
 
-Each seat is a Windows account of its own, `pf_seat1` to `pf_seat4`, made and managed by Punktfunk.
+Each seat is a Windows account of its own, `pf_seat1` to `pf_seat8`, made and managed by Punktfunk.
 Nobody signs in to those accounts by hand.
 
 A seat can sign in to an account this PC already has instead: one of its standard accounts, with
@@ -72,7 +73,7 @@ Windows signs the seat in. [Moonlight](/docs/moonlight) and other apps that can'
 play on the owner's desktop. A seat carries the game's sound; a player's microphone doesn't reach
 a seat.
 
-On **Profiles**, a seat's card has **Start**, **Stop** and **End session**. A seat nobody plays on
+On **Profiles**, a seat's card has **Start**, **Stop** and **End stream**. A seat nobody plays on
 stops after **Stop an idle seat after** under **Host** → **Seats**. The rest a seat shares with
 Linux seats is under [What a seat can do](/docs/profiles#what-a-seat-can-do).
 
@@ -154,11 +155,11 @@ Licensing** alone isn't enough: Session Host is its own part of the Remote Deskt
 A seat starting puts it back. If the line stays, turn seats off and on under **Profiles** →
 **Seats**.
 
-### Remote Desktop's certificate has changed
+### Remote Desktop answered with a certificate that isn't this host's
 
-Windows renews the certificate Remote Desktop presents when it expires or the PC is renamed.
-Seats only sign in to the one they recorded. Turn seats off and on under **Profiles** →
-**Seats** to record the new one.
+Seats sign in only to a certificate this PC holds for Remote Desktop, and take up a renewed one
+by themselves. Another program is answering on Remote Desktop's port: close it, then start the
+seat again.
 
 ### The seat didn't start in time
 

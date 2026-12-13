@@ -5,7 +5,8 @@ description: Choose what happens to your screens when a device connects — pres
 
 When a device connects, Punktfunk creates a virtual display at that device's resolution and
 refresh rate and streams it. The **Displays** page of the [web console](/docs/web-console) decides
-what happens around it. A change applies to the next connection.
+what happens around it. A change applies to the next connection; moving a screen on the map can
+apply sooner (see [Up to this many screens at once](#up-to-this-many-screens-at-once)).
 
 The page shows your monitors and streamed screens to scale, with a dashed **Next device** where the
 next device's screen lands. Under the map, **Screens** lists every monitor and streamed screen;
@@ -23,7 +24,7 @@ Click one under **When a device connects**; hover a preset to preview it on the 
 | **Desk PC** | A PC you also use in person | Removed at once | Stay on | Gets its own screen |
 | **Hot-desk** | One person, roaming between their devices | Kept 5 min | Turn off | Is told it's busy |
 | **Workstation** | A multi-monitor daily driver, arranged by you | Kept 5 min | Turn off | Gets its own screen |
-| **Headless box** | A machine with no monitor | Kept until released | Turn off | Takes over |
+| **No monitor** | A machine with no monitor | Kept until released | Turn off | Takes over |
 
 Hot-desk remembers display settings per device and resolution; the others per device.
 
@@ -32,9 +33,9 @@ Hot-desk remembers display settings per device and resolution; the others per de
 rename it, update it to the current settings, or delete it. The built-in presets leave Dedicated game
 sessions as they are.
 
-## Customise
+## Customize
 
-**Customise** asks the questions below that your host acts on, including
+**Customize** asks the questions below that your host acts on, including
 [Dedicated game sessions](#dedicated-game-sessions). Each answer saves at once.
 
 ### After a device disconnects [#keep-alive]
@@ -43,7 +44,7 @@ sessions as they are.
 - **Keep for** a number of seconds (up to 24 hours). A reconnect inside the window drops straight
   back in.
 - **Keep until released**. The screen stays until you click **Release** on it in **Displays**, or
-  **Release all kept**.
+  **Release all kept screens**.
 
 Stopping the stream on the client skips the **Keep for** window and removes the screen at once. A
 dropped connection is noticed after the **Disconnect timeout** (8 s, an advanced setting in
@@ -51,7 +52,9 @@ dropped connection is noticed after the **Disconnect timeout** (8 s, an advanced
 
 **Keep for** keeps counting while the host sleeps: a host that sleeps past the window removes the
 screen a few seconds after it wakes, unless a device reconnects first. On gamescope the game keeps
-running as long as its screen does.
+running as long as its screen does. A screen kept until released stays through a sleep; to
+release it each time the host sleeps, add the hook in
+[Before the host sleeps](/docs/automation#before-the-host-sleeps).
 
 > **Keeping a screen with Turn off keeps your monitors dark after you disconnect**, until the
 > window ends or you release it. On a PC you also use in person, pick **Desk PC**.
@@ -108,7 +111,14 @@ identity each device gets: see [Persistent scaling](#persistent-scaling).
 
 Under **Advanced**: 1 to 16 (default 4). Several devices become monitors of one desktop, side by
 side. Drag a streamed screen on the map to place it; the host then keeps each device where you put
-it. **Arrange automatically**, under **Advanced**, puts them back in a row.
+it. On Linux the screen moves at once, on Windows when the next screen connects or leaves, and a Mac
+host does not move streamed screens from the map. **Arrange automatically**, under **Advanced**,
+places them again: devices side by side, each device's screens as its monitors sit.
+
+A device that streams several screens gets them side by side as its own monitors sit. On KDE
+Plasma, screens you rearrange in System Settings stay there until the device's monitors move or
+it streams a different number of screens. Gamescope shows one screen, so there the device's other
+screens wait until it streams a desktop.
 
 ## Per-device settings
 
@@ -153,7 +163,7 @@ To show every device one of your real monitors instead of a virtual screen, see
 
 ## Dedicated game sessions
 
-**Linux hosts with gamescope installed.** The last question in **Customise**:
+**Linux hosts with gamescope installed.** The last question in **Customize**:
 
 - **Dedicated** (default): each library launch gets its own headless gamescope at the device's
   resolution and refresh, with only the game inside. On KDE and GNOME, this is how a game streams
@@ -194,14 +204,38 @@ misbehaves afterwards, turn this off and replug it.
 
 Set scaling once while streaming and each device gets it back on the next connection.
 
+Windows and macOS hosts give the streamed screen the physical size the picture has on your device,
+so Windows starts it at the scale it picks for a monitor that size. A macOS host draws the screen
+at two pixels to a point, like a Retina display, where the picture is dense enough for it: on an
+iPad, or filling a 27-inch 4K monitor. A device that does not report its screen's size gets a
+screen sized at 96 DPI, which keeps a TV at its couch scale.
+
+With **Match window** on, the size is the window's, and each resize sends the new one. A Windows
+host keeps the scale the screen already has.
+
+A Linux desktop takes a scale, not a size. A KDE Plasma, GNOME, niri, Hyprland or Sway host
+starts the streamed screen at the scale that fits your device's screen: 150% for a 27-inch 4K
+monitor. A scale you set as the table says stays. A device that does not report its screen's size
+starts at 100%.
+
+A device that streams several screens reports each monitor's size, so every screen starts at the
+scale that fits its own monitor: a 27-inch 4K beside a 1440p monitor starts at 150%, the 1440p
+at 100%.
+
+Steam Gaming Mode has no desktop scale: Steam sizes its own interface. A host with
+[`punktfunk-gamescope`](/docs/gamescope#hdr-on-gamescope) tells Steam the size of your device's
+screen, so Steam draws its interface larger on a phone or a handheld than on a monitor or a TV.
+A **UI Scale** you set in Steam's Display settings stays.
+
 | Host | How |
 |---|---|
 | **Windows** | Set scaling in Settings while streaming; Windows remembers it per device. |
 | **KDE Plasma** | Set it in System Settings while streaming; KWin reapplies it per device. |
 | **GNOME** | Set it in Settings while streaming; the host saves it per device and reapplies it. |
 | **niri** | Pick **Scale its screen at** in the device's **Display settings…**; the screen starts at it. |
+| **Hyprland** | Not supported; the streamed screen starts at the scale that fits your device. |
 | **Sway** | Not supported; set the scale in your sway config. |
-| **Umbriel** | Not supported; the streamed screen is always at scale 1. |
+| **Umbriel** | Set `scale` in the output's [config section](/docs/umbriel#output-name). |
 | **mango** | Not supported; the streamed screen runs at scale 1 unless a mango monitor rule names it. |
 
 ## Troubleshooting
@@ -229,7 +263,7 @@ A real monitor is being streamed, and those settings only apply to virtual scree
 
 ### My couch box's TV stayed on the stream after I disconnected
 
-**Headless box** keeps the screen until released. Click **Release** on its row in **Displays**,
+**No monitor** keeps the screen until released. Click **Release** on its row in **Displays**,
 return to Game Mode on the box, or restart the host.
 
 A few display knobs in `host.env` apply only while the console has never saved a display setting;

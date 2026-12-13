@@ -175,34 +175,46 @@ internal fun Settings.streamAsk(
 }
 
 /**
- * The vendor keys the caps line logs ([VideoDecoders.readVendorKeys]), read once per process off
- * the main thread. [readVendorKeysAtStart] starts it with the app; a connect waits for it before
- * the dial, since a box with one hardware decoder can't open the stream's while this holds one.
+ * The decoders' size limits ([VideoDecoders.readSizeLimits]), then the vendor keys the caps line
+ * logs ([VideoDecoders.readVendorKeys]), read once per process off the main thread.
+ * [readVendorKeysAtStart] starts it with the app; a connect waits for it before the dial, since a
+ * box with one hardware decoder can't open the stream's while this holds one.
  */
 private val vendorKeys = CoroutineScope(Dispatchers.IO).async(start = CoroutineStart.LAZY) {
+    VideoDecoders.readSizeLimits()
     VideoDecoders.readVendorKeys()
 }
 
-/** Starts the one vendor-key read, so a connect seldom waits for it. */
+/** Starts the one size-limit and vendor-key read, so composition and a connect seldom wait for it. */
 fun readVendorKeysAtStart() {
     vendorKeys.start()
 }
 
 /**
  * The one place [NativeBridge.nativeConnect] is assembled, for [JniHostNative]. Derives the mode
- * and view ([streamAsk]), HDR and gamepad settings the host needs from [spec]'s settings under its
- * game overrides, keeps the codecs and 10-bit a hardware decoder takes at that mode from one walk
- * of the codec list ([VideoDecoders.snapshot]), waits for the last session's close and the vendor
- * key read, and dials off the main thread. The dial cannot be interrupted, so it runs
+ * and view ([streamAsk]), the picture's size ([pictureSizeMm]), HDR and gamepad settings the host needs
+ * from [spec]'s settings under its game overrides, keeps the codecs and 10-bit a hardware decoder
+ * takes at that mode from one walk of the codec list ([VideoDecoders.snapshot]), waits for the last
+ * session's close and the vendor key read, and dials off the main thread. The dial cannot be interrupted, so it runs
  * `NonCancellable`. [unlock] crosses as byte arrays and is wiped when the native call returns.
  * Returns the session handle, or `0` on failure.
  */
 suspend fun connectToHost(context: Context, spec: DialSpec, unlock: Unlock? = null): Long {
     val settings = spec.settings.underHost(spec.overrides)
-    val (mode, view) = settings.streamAsk(settings.effectiveMode(context), spec.overrides) {
-        nativeDisplayMode(context, secondScreen = settings.secondScreen)
+    val base = settings.effectiveMode(context)
+    val (mode, view) = settings.streamAsk(base, spec.overrides) {
+        val panel = nativeDisplayMode(context, secondScreen = settings.secondScreen)
+        // Under Native or safe area a game's line count also stops at the decoder: the panel's
+        // height in the base's shape, fitted as the base is.
+        if (settings.width > 0 && settings.height > 0 || base.second <= 0) {
+            panel
+        } else {
+            settings.decodable(Triple(panel.second * base.first / base.second, panel.second, panel.third))
+        }
     }
     val (w, h, hz) = mode
+    // The glass the picture lands on, read once: the host sizes its display from it.
+    val mm = pictureSizeMm(context, w to h, settings.videoFit, settings.secondScreen)
     // HDR only where the display shows it: else the host sends SDR, not PQ the panel mis-tone-maps.
     val hdrEnabled = settings.hdrOn(displayHdr(context))
     // 10-bit on its own asks nothing of the PANEL: Main10 at BT.709 decodes and presents on an
@@ -259,6 +271,9 @@ suspend fun connectToHost(context: Context, spec: DialSpec, unlock: Unlock? = nu
             refreshMilliHz = settings.effectiveRefreshMilliHz(context),
             viewWidth = view?.first ?: 0, viewHeight = view?.second ?: 0,
             certPem = spec.identity.certPem, keyPem = spec.identity.privateKeyPem, pinHex = spec.pinHex,
+            // Always offered: core dials on the ML-DSA-87 pin once it is confirmed, else offers this.
+            pqCertPem = spec.identity.pqCertPem, pqKeyPem = spec.identity.pqKeyPem,
+            pqPinHex = spec.pqPin, pqPinConfirmed = spec.pqConfirmed,
             // Zero is Automatic. Under PyroWave any other value is Fixed: the host ignores the
             // number and pins the player's quality.
             bitrateKbps = settings.bitrateKbps, compositorPref = settings.compositor,
@@ -299,6 +314,7 @@ suspend fun connectToHost(context: Context, spec: DialSpec, unlock: Unlock? = nu
             deliveryFlags = spec.deliveryFlags,
             profile = spec.profile,
             hostScreen = settings.hostScreen,
+            displayWidthMm = mm?.first ?: 0, displayHeightMm = mm?.second ?: 0,
         )
         if (!spec.promptsUnlock && unlock == null) return@withContext NativeBridge.nativeConnect(request.toJson())
         try {

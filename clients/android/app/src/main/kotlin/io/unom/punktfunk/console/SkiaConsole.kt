@@ -30,7 +30,6 @@ import io.unom.punktfunk.ProfilesAnswer
 import io.unom.punktfunk.PENDING_POLL_MS
 import io.unom.punktfunk.PROFILE_LOCKED
 import io.unom.punktfunk.PresetStore
-import io.unom.punktfunk.REQUEST_ACCESS_TIMEOUT_MS
 import io.unom.punktfunk.Settings
 import io.unom.punktfunk.SettingsStore
 import io.unom.punktfunk.SpeedTestPhase
@@ -39,6 +38,7 @@ import io.unom.punktfunk.UNLOCK_PASSWORD
 import io.unom.punktfunk.Unlock
 import io.unom.punktfunk.deviceName
 import io.unom.punktfunk.effectiveFor
+import io.unom.punktfunk.launcherFiles
 import io.unom.punktfunk.matches
 import io.unom.punktfunk.pinTitleShortcut
 import io.unom.punktfunk.runSpeedTest
@@ -47,6 +47,7 @@ import io.unom.punktfunk.kit.DsDevice
 import io.unom.punktfunk.kit.Gamepad
 import io.unom.punktfunk.kit.HostText
 import io.unom.punktfunk.kit.NativeBridge
+import io.unom.punktfunk.kit.NativeBridge.ConsolePush
 import io.unom.punktfunk.kit.ProfilePick
 import io.unom.punktfunk.kit.R
 import io.unom.punktfunk.kit.VideoDecoders
@@ -60,8 +61,10 @@ import io.unom.punktfunk.kit.link.HostResolution
 import io.unom.punktfunk.kit.link.StartScreen
 import io.unom.punktfunk.kit.link.host
 import io.unom.punktfunk.kit.library.LibraryClient
+import io.unom.punktfunk.kit.library.MgmtReply
 import io.unom.punktfunk.kit.library.RunningGame
 import io.unom.punktfunk.kit.security.ClientIdentity
+import io.unom.punktfunk.kit.security.HostPins
 import io.unom.punktfunk.kit.security.IdentityHolder
 import io.unom.punktfunk.kit.security.KnownHost
 import io.unom.punktfunk.kit.security.KnownHostStore
@@ -72,6 +75,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 
 /**
  * The Skia console (`crates/client/pf-console-ui`, drawn by native over EGL — design
@@ -123,7 +127,7 @@ object SkiaConsole {
     internal var appContext: Context? = null
         private set
 
-    /** The two cadences: the presence sweep and the command drain. */
+    /** The presence sweep's cadence. */
     private val main = Handler(Looper.getMainLooper())
     internal val ioPool = Executors.newCachedThreadPool { r -> Thread(r, "pf-console-io").apply { isDaemon = true } }
     /** One thread, so pad lists reach the console in the order they were asked for. */
@@ -188,12 +192,15 @@ object SkiaConsole {
      * the native handle (`0` = the console could not be built; [healthy] is false and the touch
      * UI takes over).
      *
-     * @param pendingLink true when a `punktfunk://` URL is waiting to be routed. Explicit intent
-     *   beats the start-screen policy, and the link is handled after composition — so the console
-     *   must not open a shelf first and make the link the second thing that happens.
+     * @param link a `punktfunk://` URL waiting to be routed, taken here so its connect is up
+     *   before the surface draws a frame: as the entry of the console this call builds, else
+     *   through [handleDeepLink]. A console built on a link it refuses opens on the host list.
      */
-    fun ensure(context: Context, initial: Settings, pendingLink: Boolean = false): Long {
-        if (handle != 0L) return handle
+    fun ensure(context: Context, initial: Settings, link: String? = null): Long {
+        if (handle != 0L) {
+            link?.let { handleDeepLink(it); state.now { entryLink = it } }
+            return handle
+        }
         val app = context.applicationContext
         appContext = app
         services = HostServices(KnownHostStore(app), JniHostNative(app))
@@ -238,7 +245,7 @@ object SkiaConsole {
             .put("settings", ConsoleJson.settings(initial, base))
             .put("presets", JSONArray(ConsoleJson.presets(presets)))
             .put("known_hosts", JSONObject(ConsoleJson.knownHosts(services.store.all())))
-            .put("entry", startEntry(initial, pendingLink, presets))
+            .put("entry", startEntry(initial, link, presets))
         // A phone's own shape leads the Aspect row; a TV's panel is a standard one.
         if (!io.unom.punktfunk.isTvDevice(app)) {
             val (panel, safe) = io.unom.punktfunk.panelScreens(app)
@@ -258,15 +265,20 @@ object SkiaConsole {
 
     /**
      * The console's entry screen: `{}` for the host list, `{"library": row}` for the default
-     * host's shelf, `{"stream": row}` to also dial its desktop. Once per process — this runs
-     * inside [ensure], which returns early on every later call.
+     * host's shelf, `{"stream": row}` to also dial its desktop. A [link] this console dials is
+     * its own entry. Once per process — this runs inside [ensure], which returns early on every
+     * later call.
      */
     private fun startEntry(
         s: Settings,
-        pendingLink: Boolean,
+        link: String?,
         presets: List<StreamPreset>,
     ): JSONObject {
-        if (pendingLink) return JSONObject()
+        if (link != null) {
+            val dial = linkAsk(link) as? LinkAsk.Dial ?: return JSONObject()
+            state.now { entryLink = link }
+            return dial.entry
+        }
         val hosts = services.store.all()
         val start = StartScreen.resolve(s.startIn, s.defaultHost, hosts)
         val host = start.host ?: return JSONObject()
@@ -367,30 +379,32 @@ object SkiaConsole {
     }
 
     private fun startServices(app: Context) {
-        identities.ensure()
+        val load = identities.ensure()
         discovery = HostDiscovery.shared(app).also { it.addNetworkListener(onNetworkChanged) }
         resumeDiscovery()
-        // Commands from the console, drained on a short cadence once the identity load ends:
-        // a start entry queues its shelf fetch or desktop dial before that, and a cold-start
-        // link waits in `parkedLink`.
-        main.post(object : Runnable {
-            var codeSent = false
-
-            override fun run() {
-                if (handle == 0L) return
-                // Once, when the identity is there: the console shows it while a request waits.
-                if (!codeSent) identity?.let { id ->
-                    codeSent = true
-                    id.deviceCode()?.let { NativeBridge.nativeConsoleSetDeviceCode(handle, it) }
-                }
-                if (identities.settled) {
-                    state.now { parkedLink.also { parkedLink = null } }?.let(::handleDeepLink)
-                    drainCommands()
-                }
-                main.postDelayed(this, 100)
-            }
-        })
+        // Commands wait in [ConsoleState.heldCmds] until the identity load ends: a start entry
+        // queues its shelf fetch and its connect's profile ask before that.
+        ioPool.execute {
+            runCatching { load.get() }
+            state.launch { identitySettled() }
+        }
         pushHosts()
+    }
+
+    /** The first identity load has ended: run the commands that waited for it, in order. */
+    private fun ConsoleState.identitySettled() {
+        sendDeviceCode()
+        val held = heldCmds ?: return
+        heldCmds = null
+        held.forEach { runCommands(it) }
+    }
+
+    /** Once, when the identity is there: the console shows this device's code while a request waits. */
+    private fun ConsoleState.sendDeviceCode() {
+        if (codeSent) return
+        val id = identity ?: return
+        codeSent = true
+        id.deviceCode()?.let { NativeBridge.nativeConsolePush(handle, ConsolePush.DEVICE_CODE, JSONObject.quote(it)) }
     }
 
     private fun startEventThread() {
@@ -415,6 +429,7 @@ object SkiaConsole {
         onPulse: (String) -> Unit,
         onAnnounce: (String) -> Unit,
         onSaveLauncherFile: (String, String) -> Unit,
+        onSaveLauncherFiles: (List<Pair<String, String>>) -> Unit,
     ) {
         state.now {
             this.onConnected = onConnected
@@ -424,18 +439,22 @@ object SkiaConsole {
             this.onPulse = onPulse
             this.onAnnounce = onAnnounce
             this.onSaveLauncherFile = onSaveLauncherFile
+            this.onSaveLauncherFiles = onSaveLauncherFiles
         }
         resumeDiscovery()
+        watchWhile(attached = true)
         // The touch UI may have paired/forgotten/edited hosts or presets while we were away.
         pushHosts()
         pushKnownHosts()
-        if (handle != 0L) NativeBridge.nativeConsoleSetPresets(handle, ConsoleJson.presets(presetStore.all()))
+        if (handle != 0L) NativeBridge.nativeConsolePush(handle, ConsolePush.PRESETS, ConsoleJson.presets(presetStore.all()))
     }
 
     fun detach() {
         // Parked behind the touch UI, which runs the browse itself: hold it here too and the two
         // screens would both be subscribers, so neither could ever quiet it for a measurement.
         pauseDiscovery()
+        // The touch UI watches its own shelf.
+        watchWhile(attached = false)
         state.now {
             onConnected = null
             onSettingsChange = null
@@ -444,22 +463,27 @@ object SkiaConsole {
             onPulse = null
             onAnnounce = null
             onSaveLauncherFile = null
+            onSaveLauncherFiles = null
         }
     }
 
-    /** The touch UI (or a link) changed settings: the console reads the new snapshot next. */
+    /**
+     * Settings changed, in the touch UI, a link or the console itself: the console reads the new
+     * snapshot next, and the rows follow Auto-wake.
+     */
     fun settingsChanged(s: Settings) {
         state.now { settings = s }
         if (handle == 0L) return
         val prefs = appContext?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val base = prefs?.getString("json", null)?.let { runCatching { JSONObject(it) }.getOrNull() }
-        NativeBridge.nativeConsoleSetSettings(handle, ConsoleJson.settings(s, base).toString())
+        NativeBridge.nativeConsolePush(handle, ConsolePush.SETTINGS, ConsoleJson.settings(s, base).toString())
+        pushHosts()
     }
 
     /** The preset catalog changed (the touch settings edited it). */
     fun presetsChanged() {
         if (handle == 0L) return
-        NativeBridge.nativeConsoleSetPresets(handle, ConsoleJson.presets(presetStore.all()))
+        NativeBridge.nativeConsolePush(handle, ConsolePush.PRESETS, ConsoleJson.presets(presetStore.all()))
         pushHosts()
     }
 
@@ -484,75 +508,72 @@ object SkiaConsole {
         val presets = presetStore.all()
         val pin = pinId?.let { id -> presets.firstOrNull { it.id == id } }
         val entry = JSONObject().put("library", ConsoleJson.hostRow(kh, pin, presets))
-        NativeBridge.nativeConsoleNavigate(handle, entry.toString())
+        NativeBridge.nativeConsolePush(handle, ConsolePush.NAVIGATE, entry.toString())
     }
 
     /**
-     * A `punktfunk://` link while the console is up. Named-by-id and pinned is the one-click
-     * contract (the same dial the console's own Launch takes); anything that would need a trust
-     * decision — or that named the host by a guessable label or address — is a notice here. A link
-     * may never establish trust, the console's Pair screen is reached from the host's tile rather
-     * than from a URL, and the console draws no prompt this shell could ask a question through.
-     * A cold start delivers the link before the identity load ends; it waits for that.
+     * A `punktfunk://` link while the console is up: the console re-roots on the link's shelf
+     * and connects, as a press on that card would. The link [ensure] routed is skipped once.
      */
     fun handleDeepLink(url: String) {
         if (handle == 0L) return
-        val app = appContext ?: return
-        if (!identities.settled) {
-            state.now { parkedLink = url }
-            return
+        if (state.now { entryLink.also { entryLink = null } } == url) return
+        when (val ask = linkAsk(url)) {
+            is LinkAsk.Dial -> NativeBridge.nativeConsolePush(handle, ConsolePush.NAVIGATE, ask.entry.toString())
+            is LinkAsk.Notice -> notice(ask.text)
+            null -> {}
         }
-        val parsed = io.unom.punktfunk.kit.link.DeepLinks.parse(url)
-        if (parsed is io.unom.punktfunk.kit.link.DeepLinkResult.Refused) {
-            if (parsed.error != io.unom.punktfunk.kit.link.LinkError.NOT_OUR_SCHEME) {
-                appContext?.let { notice(parsed.message().words(it.resources)) }
-            }
-            return
+    }
+
+    /** What a link asks of the console: the entry that connects it, or why it does not. */
+    private sealed interface LinkAsk {
+        class Dial(val entry: JSONObject) : LinkAsk
+        class Notice(val text: String) : LinkAsk
+    }
+
+    /**
+     * [url] as the console takes it; null for a URL that is not ours. Named-by-id and pinned is
+     * the one-click contract. Anything that would need a trust decision — or that named the host
+     * by a guessable label or address — is a notice: a link may never establish trust, and the
+     * console's Pair screen is reached from the host's tile, not from a URL.
+     */
+    private fun linkAsk(url: String): LinkAsk? {
+        val app = appContext ?: return null
+        fun no(id: Int, vararg args: Any) = LinkAsk.Notice(app.getString(id, *args))
+        val parsed = DeepLinks.parse(url)
+        if (parsed is DeepLinkResult.Refused) {
+            if (parsed.error == io.unom.punktfunk.kit.link.LinkError.NOT_OUR_SCHEME) return null
+            return LinkAsk.Notice(parsed.message().words(app.resources))
         }
-        val link = (parsed as io.unom.punktfunk.kit.link.DeepLinkResult.Parsed).link
+        val link = (parsed as DeepLinkResult.Parsed).link
         if (link.route != io.unom.punktfunk.kit.link.LinkRoute.CONNECT) {
-            notice(app.getString(R.string.link_route_unsupported, link.route.word))
-            return
+            return no(R.string.link_route_unsupported, link.route.word)
         }
-        val presetRef = link.preset
-        if (presetRef != null) {
-            val (_, resolution) = presetStore.resolve(presetRef)
+        // The link's preset rides as the row's pin: the shelf and the connect are that card's.
+        val pin = link.preset?.let { ref ->
+            val (preset, resolution) = presetStore.resolve(ref)
             if (resolution != io.unom.punktfunk.PresetResolution.FOUND) {
-                notice(app.getString(R.string.link_unknown_preset, presetRef))
-                return
+                return no(R.string.link_unknown_preset, ref)
             }
+            preset
         }
-        when (val resolved = io.unom.punktfunk.kit.link.DeepLinks.resolveHost(link, services.store.all())) {
-            is io.unom.punktfunk.kit.link.HostResolution.Record -> {
+        return when (val resolved = DeepLinks.resolveHost(link, services.store.all())) {
+            is HostResolution.Record -> {
                 val kh = resolved.host
-                if (link.pinConflict(kh)) {
-                    notice(app.getString(R.string.link_pin_conflict, kh.name))
-                    return
-                }
-                if (kh.fpHex.isEmpty() || !kh.paired) {
-                    notice(app.getString(R.string.android_link_pair_first, kh.name))
-                    return
-                }
-                if (resolved is io.unom.punktfunk.kit.link.HostResolution.Confirm) {
-                    notice(app.getString(R.string.android_link_by_id_only, kh.name))
-                    return
-                }
-                state.now {
-                    onLaunch(
+                when {
+                    link.pinConflict(kh) -> no(R.string.link_pin_conflict, kh.name)
+                    kh.fpHex.isEmpty() || !kh.paired -> no(R.string.android_link_pair_first, kh.name)
+                    resolved is HostResolution.Confirm -> no(R.string.android_link_by_id_only, kh.name)
+                    else -> LinkAsk.Dial(
                         JSONObject()
-                            .put("addr", kh.address).put("port", kh.port).put("fp_hex", kh.fpHex)
-                            .put("launch", link.launch ?: JSONObject.NULL)
-                            .put("preset", presetRef?.let { presetStore.resolve(it).first?.id } ?: JSONObject.NULL)
-                            .put("request_access", false),
+                            .put("stream", ConsoleJson.hostRow(kh, pin, presetStore.all()))
+                            .put("launch", link.launch ?: JSONObject.NULL),
                     )
                 }
             }
-            is io.unom.punktfunk.kit.link.HostResolution.Unknown ->
-                notice(app.getString(R.string.android_link_host_unpaired))
-            io.unom.punktfunk.kit.link.HostResolution.Ambiguous ->
-                notice(app.getString(R.string.link_ambiguous_host, link.hostRef))
-            io.unom.punktfunk.kit.link.HostResolution.Unresolvable ->
-                notice(app.getString(R.string.link_host_not_saved))
+            is HostResolution.Unknown -> no(R.string.android_link_host_unpaired)
+            HostResolution.Ambiguous -> no(R.string.link_ambiguous_host, link.hostRef)
+            HostResolution.Unresolvable -> no(R.string.link_host_not_saved)
         }
     }
 
@@ -566,8 +587,9 @@ object SkiaConsole {
         if (h == 0L) return
         val app = appContext
         padPool.execute {
-            NativeBridge.nativeConsoleSetPads(
+            NativeBridge.nativeConsolePush(
                 h,
+                ConsolePush.PADS,
                 ConsoleJson.pads(
                     Gamepad.pads(),
                     driving ?: Gamepad.firstPad(),
@@ -616,8 +638,15 @@ object SkiaConsole {
         true
     }
 
+    /** A captured Steam Controller's whole reading for the input test; false when none is on. */
+    internal fun padTestSc2(test: ConsoleJson.PadTest): Boolean = state.now {
+        if (padTest == null) return@now false
+        if (handle != 0L) NativeBridge.nativeConsolePush(handle, ConsolePush.PAD_TEST, test.json())
+        true
+    }
+
     private fun pushPadTest(test: PadTestReading) {
-        if (handle != 0L) NativeBridge.nativeConsoleSetPadTest(handle, test.json())
+        if (handle != 0L) NativeBridge.nativeConsolePush(handle, ConsolePush.PAD_TEST, test.json())
     }
 
     // ---- model pushers -----------------------------------------------------------------------
@@ -625,11 +654,12 @@ object SkiaConsole {
     private fun pushHosts() {
         if (handle == 0L) return
         refreshHostState()
-        NativeBridge.nativeConsoleSetHosts(
+        NativeBridge.nativeConsolePush(
             handle,
+            ConsolePush.HOSTS,
             ConsoleJson.hostRows(
                 services.store.all(), services.discovered, services.reachable, presetStore.all(),
-                services.hostActions, services.nowPlaying, appContext?.resources, services.screens,
+                state.now { settings.autoWakeEnabled }, services.hostActions, services.nowPlaying, appContext?.resources, services.screens,
             ),
         )
     }
@@ -657,21 +687,21 @@ object SkiaConsole {
             if (now - (services.nowPlayingAt[fp] ?: 0L) >= NOW_PLAYING_TTL_MS) {
                 services.nowPlayingAt[fp] = now
                 ioPool.execute {
-                    val up = LibraryClient.fetchRunning(addr, mgmt, id.certPem, id.privateKeyPem, fp, port)
+                    val up = LibraryClient.fetchRunning(addr, mgmt, id, pins(fp), port)
                     state.launch { recordNowPlaying(fp, up) }
                 }
             }
             if (now - (services.screensAt[fp] ?: 0L) >= SCREENS_TTL_MS) {
                 services.screensAt[fp] = now
                 ioPool.execute {
-                    val found = DisplayTargets.fetch(id, addr, mgmt, fp, port)
+                    val found = DisplayTargets.fetch(id, addr, mgmt, pins(fp), port)
                     state.launch { recordScreens(fp, found) }
                 }
             }
             if (now - (services.hostActionsAt[fp] ?: 0L) < HOST_ACTIONS_TTL_MS) continue
             services.hostActionsAt[fp] = now
             ioPool.execute {
-                val found = HostActions.list(id, addr, mgmt, fp, port)
+                val found = HostActions.list(id, addr, mgmt, pins(fp), port)
                 state.launch {
                     services.hostActions[fp] = found
                     pushHosts()
@@ -701,11 +731,11 @@ object SkiaConsole {
 
     private fun pushKnownHosts() {
         if (handle == 0L) return
-        NativeBridge.nativeConsoleSetKnownHosts(handle, ConsoleJson.knownHosts(services.store.all()))
+        NativeBridge.nativeConsolePush(handle, ConsolePush.KNOWN_HOSTS, ConsoleJson.knownHosts(services.store.all()))
     }
 
     internal fun notice(text: String) {
-        if (handle != 0L) NativeBridge.nativeConsoleNotice(handle, text)
+        if (handle != 0L) NativeBridge.nativeConsolePush(handle, ConsolePush.NOTICE, JSONObject.quote(text))
     }
 
     /** The held launch's refusal in the host's words, read on the hold's own poll: the hold says it. */
@@ -713,7 +743,7 @@ object SkiaConsole {
         val res = appContext?.resources ?: return
         val session = state.now { pendingSession } ?: return
         val said = HostText.launch(NativeBridge.nativeLaunchRefusal(session.handle)) ?: return
-        NativeBridge.nativeConsoleLaunchRefused(handle, said.words(res))
+        NativeBridge.nativeConsolePush(handle, ConsolePush.LAUNCH_REFUSED, JSONObject.quote(said.words(res)))
     }
 
     /** The system keyboard finished: [typed] replaces the field's text, and the field closes. */
@@ -737,7 +767,14 @@ object SkiaConsole {
     // ---- events from the console ---------------------------------------------------------
 
     private fun ConsoleState.onEvent(ev: JSONObject) {
+        // An identity that loads on a later try reaches the console with its next event.
+        sendDeviceCode()
         when {
+            ev.has("cmds") -> {
+                val cmds = ev.getJSONArray("cmds")
+                val held = heldCmds
+                if (held != null) held.add(cmds) else runCommands(cmds)
+            }
             ev.has("action") -> onAction(ev.get("action"))
             ev.has("pulse") -> onPulse?.invoke(ev.optString("pulse"))
             ev.has("edit_text") -> systemEntry = SystemEntry.from(ev.getJSONObject("edit_text"))
@@ -807,6 +844,7 @@ object SkiaConsole {
                 action.optJSONObject("SaveLauncherFile")?.let { a ->
                     onSaveLauncherFile?.invoke(a.optString("title"), a.optString("url"))
                 }
+                action.optJSONObject("SaveLauncherFiles")?.let { saveLauncherFiles(it.optString("url")) }
             }
         }
     }
@@ -835,13 +873,31 @@ object SkiaConsole {
     }
 
     /**
+     * `OverlayAction::SaveLauncherFiles`: a launcher file for each title of the host the link
+     * names, from the shelf the console last cached for it, carrying the link's preset.
+     */
+    private fun saveLauncherFiles(url: String) {
+        val app = appContext ?: return
+        val link = (DeepLinks.parse(url) as? DeepLinkResult.Parsed)?.link ?: return
+        val host = (DeepLinks.resolveHost(link, services.store.all()) as? HostResolution.Record)?.host ?: return
+        ioPool.execute {
+            val games = LibraryCache.standard(app.cacheDir)
+                .load(LibraryCache.keyFor(host, host.fpHex), link.asProfile ?: consoleProfile(host))?.games.orEmpty()
+            val files = launcherFiles(host, games, link.preset)
+            state.launch {
+                if (files.isEmpty()) notice(app.getString(R.string.android_launcher_files_none))
+                else onSaveLauncherFiles?.invoke(files)
+            }
+        }
+    }
+
+    /**
      * `OverlayAction::Launch` — the console asked for a session. The trust decision was the
      * console's (an unpaired host went to its Pair screen first), so this is the dial itself
      * ([HostServices.dial]): pinned by the row's fingerprint, with the host's bound preset or the
-     * pinned card's one-off, the host's overrides for a cached title, and — for the pair screen's
-     * "Request access" — the long approval budget. The password the console's prompt typed rides
-     * the first dial and is wiped once it returns; a `profile-locked` close reopens that prompt.
-     * The result lands on main, beside `CancelConnect`.
+     * pinned card's one-off and the host's overrides for a cached title. The password the
+     * console's prompt typed rides the first dial and is wiped once it returns; a `profile-locked`
+     * close reopens that prompt. The result lands on main, beside `CancelConnect`.
      */
     private fun ConsoleState.onLaunch(a: JSONObject) {
         // Taken first, so a launch that dials nothing still wipes it.
@@ -861,7 +917,6 @@ object SkiaConsole {
         val launchId = a.optString("launch").takeIf { a.has("launch") && !a.isNull("launch") && it.isNotEmpty() }
         val presetId = a.optString("preset").takeIf { a.has("preset") && !a.isNull("preset") && it.isNotEmpty() }
         val profile = a.optString("profile").takeIf { a.has("profile") && !a.isNull("profile") && it.isNotEmpty() }
-        val requestAccess = a.optBoolean("request_access", false)
         val id = identity
         if (id == null) {
             unlock?.wipe()
@@ -882,7 +937,7 @@ object SkiaConsole {
         val spec = DialSpec(
             effective, id, addr, port, fp, launchId,
             dialer = if (launchId != null) "console/library" else "console/desktop",
-            timeoutMs = if (requestAccess) REQUEST_ACCESS_TIMEOUT_MS else CONNECT_TIMEOUT_MS,
+            timeoutMs = CONNECT_TIMEOUT_MS,
             preset = preset,
             profile = profile,
             promptsUnlock = true,
@@ -897,7 +952,7 @@ object SkiaConsole {
         }
         state.launch {
             val dialed = try {
-                services.dial(spec, kh, name, requestAccess, ticket, unlock)
+                services.dial(spec, kh, name, ticket = ticket, unlock = unlock)
             } finally {
                 unlock?.wipe()
             }
@@ -905,8 +960,8 @@ object SkiaConsole {
             if (dialed is HostServices.Cancelled) return@launch
             dial = null
             if (dialed is HostServices.Connected) {
-                // A request-access approval, or a first dial to a host not saved yet, saved what
-                // the host presented, so the next connect is silent.
+                // A first dial to a host not saved yet saved what the host presented, so the next
+                // connect is silent.
                 if (dialed.pinned) {
                     pushHosts(); pushKnownHosts()
                 }
@@ -915,8 +970,8 @@ object SkiaConsole {
                     .copy(launchedFromLibrary = launchId != null, libraryPresetId = presetId)
                 // The console learns the dial landed and keeps the screen while its launch hold
                 // waits on the game; `ShowStream` releases the session. Only the shell knows
-                // whether it holds: a link, a desktop and a launcher tile start none. A console
-                // whose render thread died never sends `ShowStream`, so it holds nothing.
+                // whether it holds: a desktop and a launcher tile start none. A console whose
+                // render thread died never sends `ShowStream`, so it holds nothing.
                 NativeBridge.nativeConsoleSessionPhase(handle, 1, "")
                 val take = onConnected
                 when {
@@ -929,13 +984,8 @@ object SkiaConsole {
                     else -> ioPool.execute { NativeBridge.nativeClose(h) }
                 }
             } else if (dialed is HostServices.Failed) {
-                val token = dialed.token
-                if (token == "profile-unknown" && kh != null) {
-                    HostRecords.savePick(services.store, kh, null)
-                    pushHosts(); pushKnownHosts()
-                }
-                val (phase, message) = failedPhase(token, dialed.said, requestAccess, app.resources)
-                NativeBridge.nativeConsoleSessionPhase(handle, phase, message)
+                // The console decides whether the pick goes: it reads the host's list first.
+                NativeBridge.nativeConsolePush(handle, ConsolePush.DIAL_END, dialEnd(dialed.token, dialed.said, app.resources))
                 resumeDiscovery()
             }
         }
@@ -960,13 +1010,12 @@ object SkiaConsole {
             val json = JSONArray()
                 .put(JSONObject().put("heading", app.getString(R.string.about_third_party_heading)).put("text", notices))
                 .toString()
-            state.launch { if (handle != 0L) NativeBridge.nativeConsoleSetLicenses(handle, json) }
+            state.launch { if (handle != 0L) NativeBridge.nativeConsolePush(handle, ConsolePush.LICENSES, json) }
         }
     }
 
-    /** Runs what the console queued. A unit variant is a bare string, one with fields `{"Name": {…}}`. */
-    private fun drainCommands() {
-        val arr = runCatching { JSONArray(NativeBridge.nativeConsoleDrainCmds(handle)) }.getOrNull() ?: return
+    /** Runs one batch the console queued. A unit variant is a bare string, one with fields `{"Name": {…}}`. */
+    private fun runCommands(arr: JSONArray) {
         for (i in 0 until arr.length()) {
             when (val c = arr.opt(i)) {
                 is String -> commands[c]?.invoke(JSONObject())
@@ -1015,14 +1064,23 @@ object SkiaConsole {
         "PadAction" to { c -> state.now { onPadAction }?.invoke(c.optString("action"), c.optString("pad_key")) },
     )
 
-    /** `ConsoleCmd`s this shell drops: it raises no prompt, so no `PromptAnswer` comes back. */
-    internal val ignoredCommands = setOf("PromptAnswer")
+    /**
+     * `ConsoleCmd`s this shell drops. It raises no prompt, so no `PromptAnswer` comes back. The
+     * native request takes no cancel flag, so a `CancelPair`'s request runs on and still pins.
+     */
+    internal val ignoredCommands = setOf("PromptAnswer", "CancelPair")
 
     /**
      * The stream port of the saved host [fp] pins, where its management API answers without TCP.
      * 0 with no such record: HTTPS alone. A command names the mgmt port, not this.
      */
     internal fun streamPort(fp: String): Int = services.store.getByFp(fp)?.port ?: 0
+
+    /**
+     * What this device holds of the host named [fp], for a management call: its saved pins, else
+     * the name alone, which sends the call out on the P-256 identity.
+     */
+    internal fun pins(fp: String): HostPins = services.store.getByFp(fp)?.pins ?: HostPins(fp)
 
     private fun hostForKey(key: String): KnownHost? {
         val primary = ConsoleJson.hostKey(key)
@@ -1082,7 +1140,7 @@ object SkiaConsole {
     }
 
     private fun pushPresets() {
-        if (handle != 0L) NativeBridge.nativeConsoleSetPresets(handle, ConsoleJson.presets(presetStore.all()))
+        if (handle != 0L) NativeBridge.nativeConsolePush(handle, ConsolePush.PRESETS, ConsoleJson.presets(presetStore.all()))
     }
 
     /** `ConsoleCmd::UnpairHost` — [HostRecords.unpair]. */
@@ -1126,19 +1184,29 @@ object SkiaConsole {
             val answer = if (id == null) {
                 ProfilesAnswer.Failed(identities.blockedMessage())
             } else {
-                HostProfiles.fetch(id, addr, mgmt, fp, streamPort(fp))
+                HostProfiles.fetch(id, addr, mgmt, pins(fp), streamPort(fp))
             }
-            val json = ConsoleJson.profilesAnswer(answer, res)
-            state.launch { if (handle != 0L) NativeBridge.nativeConsoleSetProfiles(handle, fp, json) }
+            val json = JSONObject().put("fp_hex", fp)
+                .put("answer", JSONTokener(ConsoleJson.profilesAnswer(answer, res)).nextValue())
+                .toString()
+            state.launch { if (handle != 0L) NativeBridge.nativeConsolePush(handle, ConsolePush.PROFILES, json) }
         }
     }
 
-    /** `ConsoleCmd::WakeProfile`: start a stopped seat. No answer: the shell polls `FetchProfiles`. */
+    /**
+     * `ConsoleCmd::WakeProfile`: start a stopped seat. A seat that does not start is pushed as
+     * `seat_wake`; one that does is not, and the shell polls `FetchProfiles`.
+     */
     private fun wakeProfile(c: JSONObject) {
         val addr = c.optString("addr"); val mgmt = c.optInt("mgmt"); val fp = c.optString("fp_hex")
         val profile = c.optString("id")
         val id = identity ?: return
-        ioPool.execute { HostProfiles.wake(id, addr, mgmt, fp, profile, streamPort(fp)) }
+        val res = appContext?.resources ?: return
+        ioPool.execute {
+            val json = seatWake(fp, profile, HostProfiles.wake(id, addr, mgmt, pins(fp), profile, streamPort(fp)), res)
+                ?: return@execute
+            state.launch { if (handle != 0L) NativeBridge.nativeConsolePush(handle, ConsolePush.SEAT_WAKE, json) }
+        }
     }
 
     /** `ConsoleCmd::SetProfile`: save (or with no profile, clear) the pick on a host. */
@@ -1169,7 +1237,7 @@ object SkiaConsole {
         }
         val app = appContext ?: return
         ioPool.execute {
-            val message = io.unom.punktfunk.SendLogs.toHost(app, id, addr, mgmt, fp, hostName, streamPort(fp))
+            val message = io.unom.punktfunk.SendLogs.toHost(app, id, addr, mgmt, pins(fp), hostName, streamPort(fp))
             state.launch { notice(message) }
         }
     }
@@ -1200,13 +1268,16 @@ object SkiaConsole {
         }
     }
 
-    private fun advanceSpeed(key: String, p: SpeedTestPhase) {
-        NativeBridge.nativeConsoleAdvanceSpeed(handle, key, ConsoleJson.speedPhase(p))
-    }
+    private fun advanceSpeed(key: String, p: SpeedTestPhase) = pushSpeed(key, ConsoleJson.speedPhase(p))
 
     /** A mid-burst figure for the console's graph. */
-    private fun advanceSpeedProgress(key: String, kbps: Int) {
-        NativeBridge.nativeConsoleAdvanceSpeed(handle, key, ConsoleJson.speedProgress(kbps))
+    private fun advanceSpeedProgress(key: String, kbps: Int) =
+        pushSpeed(key, ConsoleJson.speedProgress(kbps))
+
+    /** [phase], a `SpeedPhase`'s JSON, for the speed test on [key]. */
+    private fun pushSpeed(key: String, phase: String) {
+        val json = JSONObject().put("key", key).put("phase", JSONTokener(phase).nextValue())
+        NativeBridge.nativeConsolePush(handle, ConsolePush.SPEED, json.toString())
     }
 
     /**
@@ -1225,7 +1296,7 @@ object SkiaConsole {
         }
         val res = appContext?.resources ?: return
         ioPool.execute {
-            val message = HostActions.invoke(id, addr, mgmt, fp, hostName, actionId, label, streamPort(fp))
+            val message = HostActions.invoke(id, addr, mgmt, pins(fp), hostName, actionId, label, streamPort(fp))
             state.launch { notice(message.words(res)) }
         }
     }
@@ -1246,8 +1317,8 @@ object SkiaConsole {
         }
         val res = appContext?.resources ?: return
         ioPool.execute {
-            val refused = DisplayTargets.setPick(id, addr, mgmt, fp, pick, label, streamPort(fp))
-            val found = DisplayTargets.fetch(id, addr, mgmt, fp, streamPort(fp))
+            val refused = DisplayTargets.setPick(id, addr, mgmt, pins(fp), pick, label, streamPort(fp))
+            val found = DisplayTargets.fetch(id, addr, mgmt, pins(fp), streamPort(fp))
             state.launch {
                 services.screensAt[fp] = android.os.SystemClock.elapsedRealtime()
                 recordScreens(fp, found)
@@ -1284,11 +1355,11 @@ object SkiaConsole {
         val req = c.optJSONObject("req") ?: JSONObject()
         val id = identity
         if (id == null) {
-            NativeBridge.nativeConsoleSetPair(handle, ConsoleJson.pairFailed(req, identities.blockedMessage()))
+            NativeBridge.nativeConsolePush(handle, ConsolePush.PAIR, ConsoleJson.pairFailed(req, identities.blockedMessage()))
             return
         }
         val gen = services.pairings.next()
-        NativeBridge.nativeConsoleSetPair(handle, ConsoleJson.pairBusy(req))
+        NativeBridge.nativeConsolePush(handle, ConsolePush.PAIR, ConsoleJson.pairBusy(req))
         ioPool.execute {
             val paired = ask(id, addr, port)
             state.launch {
@@ -1303,13 +1374,14 @@ object SkiaConsole {
                             ?: live.firstOrNull { it.fingerprint.equals(fp, true) }?.name
                             ?: live.firstOrNull { it.fingerprint == null && it.host == addr && it.port == port }?.name
                             ?: addr
-                        services.trustPaired(addr, port, hostName, fp)
+                        services.trustPaired(addr, port, hostName, paired)
                         pushHosts(); pushKnownHosts()
-                        NativeBridge.nativeConsoleSetPair(handle, ConsoleJson.pairPaired(req, fp))
+                        NativeBridge.nativeConsolePush(handle, ConsolePush.PAIR, ConsoleJson.pairPaired(req, fp))
                     }
                     is HostServices.Paired.Failed ->
-                        NativeBridge.nativeConsoleSetPair(
+                        NativeBridge.nativeConsolePush(
                             handle,
+                            ConsolePush.PAIR,
                             ConsoleJson.pairFailed(req, (appContext ?: return@launch).getString(wording(paired.token))),
                         )
                 }
@@ -1336,8 +1408,9 @@ object SkiaConsole {
                 isOnline = { services.answers(kh, services.discovered.firstOrNull { kh.matches(it) }, 900) },
                 cancelled = { handle == 0L },
             ) { seconds, timedOut, online ->
-                NativeBridge.nativeConsoleSetWake(
+                NativeBridge.nativeConsolePush(
                     handle,
+                    ConsolePush.WAKE,
                     ConsoleJson.wakeStatus(req, key, name, seconds, timedOut, online, thenConnect),
                 )
             }
@@ -1362,16 +1435,32 @@ object SkiaConsole {
 }
 
 /**
- * The console's phase code and message for a dial refused with [token]: 5 forgets the pick and
- * asks the box's list again, 7 reopens the password prompt under the host's own sentence ([said],
- * empty for none), and 2 shows any other failure.
+ * The console's `seat_wake` push for a wake of profile [id]'s seat the host answered with
+ * [reply]: a 403 is the host refusing this device the seat, anything else but a success says
+ * why in [reply]'s words. `null`: the seat is starting.
  */
-internal fun failedPhase(token: String, said: String, requestAccess: Boolean, res: Resources): Pair<Int, String> =
-    when (token) {
-        PROFILE_LOCKED -> 7 to said
-        else -> (if (token == "profile-unknown") 5 else 2) to
-            said.ifEmpty { res.getString(ConnectErrors.connectMessage(token, requestAccess)) }
+internal fun seatWake(fp: String, id: String, reply: MgmtReply, res: Resources): String? {
+    val answer: Any = when {
+        reply is MgmtReply.Answer && reply.ok -> return null
+        reply is MgmtReply.Answer && reply.code == 403 -> "Refused"
+        else -> JSONObject().put("Failed", reply.why.words(res))
     }
+    return JSONObject().put("fp_hex", fp).put("id", id).put("answer", answer).toString()
+}
+
+/**
+ * The console's `dial_end` push for a dial that failed with [token]: the host's own sentence
+ * ([said], empty for none), else this app's words for the token. A `profile-locked` close keeps
+ * the host's sentence as it is, so the prompt reopens under it or bare. The console reads a token
+ * that names no refusal as a plain failure, and `crypto` as a pin that no longer matches.
+ */
+internal fun dialEnd(token: String, said: String, res: Resources): String {
+    val msg = when (token) {
+        PROFILE_LOCKED -> said
+        else -> said.ifEmpty { res.getString(ConnectErrors.connectMessage(token, requestAccess = false)) }
+    }
+    return JSONObject().put("msg", msg).put("refused", token).put("trust_rejected", token == "crypto").toString()
+}
 
 /** One pad's held buttons and axes, by the names the console's `PadTestState` reads. */
 internal class PadTestReading {

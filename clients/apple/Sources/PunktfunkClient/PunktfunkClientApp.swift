@@ -32,8 +32,8 @@ struct PunktfunkClientApp: App {
         Self.warmAtLaunch()
     }
 
-    /// The identity's first load is blocking Keychain work, and most of its callers sit on the
-    /// main actor. Loaded here, off it, they find both halves cached. The decoder probes and the
+    /// The identities' first load is blocking Keychain work, and most of their callers sit on the
+    /// main actor. Loaded here, off it, they find both cached. The decoder probes and the
     /// presenter's pipelines follow: each is a one-off decode or shader compile that would
     /// otherwise sit on the first connect.
     private static func warmAtLaunch() {
@@ -41,9 +41,8 @@ struct PunktfunkClientApp: App {
         if ScreenshotMode.isActive { return }
         #endif
         DispatchQueue.global(qos: .utility).async {
-            if let identity = (try? ClientIdentityStore.shared.load())?.identity {
-                LibraryClient.warmIdentity(identity)
-            }
+            _ = try? ClientIdentityStore.shared.load()
+            _ = try? ClientIdentityStore.postQuantum.load()
             _ = MetalWaveletDecoder.supported
             _ = AV1.hardwareDecodeSupported
             _ = Stage444Probe.hwDecode444_8bit
@@ -123,10 +122,11 @@ struct PunktfunkClientApp: App {
         }
         .defaultSize(width: 720, height: 540)
         Settings {
-            // A separate scene — `.tint` does not cross scene boundaries, so re-apply the brand
-            // tint here or the Preferences window falls back to the (unreliable) asset accent.
+            // A separate scene: tint and font do not cross scene boundaries, so both are applied
+            // again here. Without them the window falls back to the asset accent and system type.
             SettingsView()
                 .tint(.brand)
+                .font(.geist(13, relativeTo: .body))
         }
         #endif
     }

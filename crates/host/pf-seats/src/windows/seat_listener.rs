@@ -1,12 +1,17 @@
-//! The seat listener: a copy of Remote Desktop's `RDP-Tcp` on loopback port 3390 whose
-//! sessions load `pf_seat_audio.dll`, the enumerator that gives each seat its pads' audio
-//! endpoints (`pf_driver_proto::seat_audio`). The keeper connects here when it is
-//! [`configured`], and to 3389 otherwise.
+//! The seat listener: a second Remote Desktop listener, on loopback port 3390, for seats.
 //!
-//! TermService opens and closes a listener as its key appears and goes, so nothing restarts.
-//! The DLL loads into every process of a seat session at that process's bitness: the x64 build
-//! goes to `System32\punktfunk` and the x86 one to `SysWOW64\punktfunk` under one name, which
-//! WOW64 redirects. A new build gets a new name, since a loaded one cannot be replaced.
+//! It is a copy of Remote Desktop's `RDP-Tcp` listener. Sessions that come in through it load
+//! `pf_seat_audio.dll`, the enumerator that gives each seat the audio endpoints of its pads
+//! (`pf_driver_proto::seat_audio`). The keeper connects here when the listener is
+//! [`configured`], and to port 3389 otherwise.
+//!
+//! TermService opens a listener when its registry key appears and closes it when the key goes,
+//! so nothing has to restart. That makes the order matter: the firewall rules that block the
+//! port from every address but loopback go in first, and the listener is written once they are.
+//!
+//! The DLL loads into every process of a seat session, at that process's bitness. The x64 build
+//! goes to `System32\punktfunk` and the x86 build to `SysWOW64\punktfunk`, under one name, which
+//! WOW64 redirects. A new build gets a new name, because a loaded DLL can't be replaced.
 
 use super::enable::run;
 use pf_driver_proto::seat_audio::{LISTENER, LISTENER_PORT};
@@ -16,8 +21,9 @@ use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ, KEY_WOW64_64KE
 use winreg::types::ToRegValue;
 use winreg::{RegKey, RegValue};
 
-const WINSTATIONS: &str = r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations";
-const STOCK: &str = "RDP-Tcp";
+pub(super) const WINSTATIONS: &str =
+    r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations";
+pub(super) const STOCK: &str = "RDP-Tcp";
 /// Set on the listener this module writes; [`remove`] deletes no other.
 const MARKER: &str = "PunktfunkSeatListener";
 /// Values the seat listener sets itself rather than copying.
@@ -28,7 +34,8 @@ const OWN_VALUES: [&str; 4] = [
     MARKER,
 ];
 const DLL: &str = "pf_seat_audio";
-const RULES: [(&str, &str); 2] = [
+/// The firewall rules that block the listener's port, by name and protocol.
+pub(super) const RULES: [(&str, &str); 2] = [
     ("punktfunk seat listener (TCP)", "TCP"),
     ("punktfunk seat listener (UDP)", "UDP"),
 ];
@@ -36,18 +43,39 @@ const RULES: [(&str, &str); 2] = [
 const NOT_LOOPBACK: &str = "0.0.0.0-126.255.255.255,128.0.0.0-255.255.255.255,::,\
     ::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
 
-/// Bring the DLLs, the listener and its firewall rules up to date with `host_path`'s install.
-/// Writes nothing that already matches, so live seat sessions see no change.
+/// Bring the DLLs, the firewall rules and the listener up to date with `host_path`'s install.
+/// The rules go in before the listener is written, because its port opens at once. When they
+/// can't, no listener is written, a listener already in place is disabled, and [`configured`]
+/// is false. Writes nothing that already matches, so live seat sessions see no change.
 pub(super) fn ensure(host_path: &Path) -> Result<(), String> {
     if !cfg!(target_arch = "x86_64") {
         // Windows 11 on ARM64 would need an ARM64X build for its emulated x64 processes.
         return Ok(());
     }
     let dll = deploy(host_path)?;
+    if let Err(cause) = block_network() {
+        disable_listener();
+        return Err(cause);
+    }
     write_listener(&dll).map_err(|e| format!("write the {LISTENER} listener: {e}"))?;
     sweep(&native_dir(), Some(&dll));
     sweep(&wow_dir(), Some(&dll));
-    block_network()
+    Ok(())
+}
+
+/// Switch off the listener already in place, whose block rules are missing and can't be added.
+/// A listener without [`MARKER`] is not ours and stays.
+fn disable_listener() {
+    let ours = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(
+        format!(r"{WINSTATIONS}\{LISTENER}"),
+        KEY_ALL_ACCESS | KEY_WOW64_64KEY,
+    );
+    if let Ok(ours) = ours
+        && ours.get_value::<u32, _>(MARKER).ok() == Some(1)
+        && let Err(error) = ours.set_value("fEnableWinStation", &0_u32)
+    {
+        tracing::warn!(%error, "seat listener stays enabled without its rules");
+    }
 }
 
 /// The listener [`ensure`] wrote is in place and enabled on [`LISTENER_PORT`]. Never on ARM64,
@@ -70,7 +98,8 @@ pub(super) fn configured() -> bool {
             })
 }
 
-/// Remove the listener, its rules and the DLLs. A DLL still loaded goes at the next restart.
+/// Remove the listener, then its rules and the DLLs. A listener whose key doesn't go keeps both,
+/// so its port never stays open without the rules. A DLL still loaded goes at the next restart.
 pub(super) fn remove() {
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let ours = hklm
@@ -81,11 +110,12 @@ pub(super) fn remove() {
         .and_then(|key| key.get_value::<u32, _>(MARKER))
         .is_ok_and(|marker| marker == 1);
     if ours
-        && let Ok(stations) =
-            hklm.open_subkey_with_flags(WINSTATIONS, KEY_ALL_ACCESS | KEY_WOW64_64KEY)
-        && let Err(e) = stations.delete_subkey_all(LISTENER)
+        && let Err(e) = hklm
+            .open_subkey_with_flags(WINSTATIONS, KEY_ALL_ACCESS | KEY_WOW64_64KEY)
+            .and_then(|stations| stations.delete_subkey_all(LISTENER))
     {
         tracing::warn!(error = %e, "seat listener key did not go");
+        return;
     }
     for (name, _) in RULES {
         let _ = run(

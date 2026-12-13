@@ -86,3 +86,23 @@ function recordLoginFailure(ip: string, now: number): void {
 export function recordLoginSuccess(ip: string): void {
 	byIp.delete(ip);
 }
+
+/** Whether the console writes its sign-in lines. `PUNKTFUNK_UI_SIGNIN_LOG=0` turns them off. */
+export function signInLogOn(): boolean {
+	return !/^(0|false)$/i.test(process.env.PUNKTFUNK_UI_SIGNIN_LOG ?? "");
+}
+
+/** Log a wrong password and the lockout it armed. A request refused during a lockout was never
+ * counted and is not logged, so a flood writes `GLOBAL_FAIL_THRESHOLD` lines a window at most. */
+export function logWrongPassword(
+	ip: string,
+	what: string,
+	now = Date.now(),
+): void {
+	if (!signInLogOn()) return;
+	const wait = (byIp.get(ip)?.lockedUntil ?? 0) - now;
+	const lock = wait > 0 ? `, locked out for ${Math.ceil(wait / 1000)} s` : "";
+	console.warn(
+		`[punktfunk-web] ${what} refused: wrong password from ${ip}${lock}`,
+	);
+}
