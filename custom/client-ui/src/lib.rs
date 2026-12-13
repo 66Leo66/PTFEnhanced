@@ -1,11 +1,13 @@
 //! Shared cross-platform `egui` UI (`custom/client-ui`) for Windows, Android, and i(Pad)OS clients.
 
+mod benchmark;
 mod connection;
 mod displays;
 pub mod fonts;
 pub mod i18n;
 pub mod launcher;
 pub mod modals;
+mod network;
 pub mod overlay;
 pub mod pfg1;
 pub mod state;
@@ -35,6 +37,11 @@ pub fn render_ui(
     }
     let mut actions = Vec::new();
     if state.in_stream {
+        if state.overlay.sidebar_open || state.overlay.connecting_stage.is_some() {
+            if let Some(path) = state.connection.path_mut() {
+                path.refresh(et_telemetry);
+            }
+        }
         overlay::render_stream_overlay(ctx, state, &mut actions);
     } else {
         launcher::render_launcher(ctx, state, data, et_status, et_telemetry, &mut actions);

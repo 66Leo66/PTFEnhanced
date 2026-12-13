@@ -228,9 +228,23 @@ fn fresh_verdict(key: PathKey, target_wire_mtu: Option<usize>) -> Option<u16> {
     Some(v.udp_budget)
 }
 
-/// Proven jumbo, else an env pin below 1500, else learned budget, else family default.
-/// Tested core of [`negotiated_shard_payload`].
+/// A tunnel can carry control while losing every full-sized video packet.
+/// Apply a nonzero client limit from the first packet. FEC needs even shards.
 fn resolve(
+    env_wire_mtu: Option<usize>,
+    learned_udp_budget: Option<u16>,
+    jumbo: JumboStart,
+    peer: IpAddr,
+) -> usize {
+    let path = path_payload(env_wire_mtu, learned_udp_budget, jumbo, peer);
+    match usize::from(jumbo.client_ceiling) {
+        0 => path,
+        cap => path.min((cap & !1).max(punktfunk_core::config::MIN_SHARD_PAYLOAD)),
+    }
+}
+
+/// Prefer proven jumbo, then an explicit small MTU, a learned limit or the family default.
+fn path_payload(
     env_wire_mtu: Option<usize>,
     learned_udp_budget: Option<u16>,
     jumbo: JumboStart,
@@ -666,6 +680,56 @@ mod tests {
         assert_eq!(
             resolve(None, None, NO_JUMBO, V6),
             mtu1500_shard_payload_for(V6)
+        );
+    }
+
+    #[test]
+    fn tunnel_ceiling_applies_before_the_first_video_packet() {
+        use punktfunk_core::quic::{
+            EASYTIER_DEFAULT_WIRE_MTU, EASYTIER_MAX_WIRE_MTU, EASYTIER_MIN_WIRE_MTU,
+        };
+        for (ip, overhead) in [(V4, 28), (V6, 48)] {
+            for mtu in [
+                EASYTIER_DEFAULT_WIRE_MTU,
+                EASYTIER_MIN_WIRE_MTU,
+                EASYTIER_MAX_WIRE_MTU,
+            ] {
+                let ceiling = shard_payload_for_wire_mtu(usize::from(mtu), ip);
+                for (env, learned, path) in [
+                    (None, None, NO_JUMBO),
+                    (None, Some(1472), NO_JUMBO),
+                    (Some(1450), None, NO_JUMBO),
+                    (Some(9000), None, proven_jumbo()),
+                ] {
+                    let path = JumboStart {
+                        client_ceiling: ceiling as u16,
+                        ..path
+                    };
+                    let first = resolve(env, learned, path, ip);
+                    assert_eq!(first, ceiling, "wire {mtu}, peer {ip}");
+                    assert!(sealed_datagram_bytes(first) + overhead <= usize::from(mtu));
+                    assert_eq!(grow_to(1472, first, first, None, ip), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tunnel_limit_preserves_smaller_path_budgets_and_even_geometry() {
+        let cap = |client_ceiling| JumboStart {
+            client_ceiling,
+            ..NO_JUMBO
+        };
+        assert_eq!(resolve(None, None, cap(1167), V4), 1166);
+        assert_eq!(resolve(None, Some(1200), cap(1166), V4), 1154);
+        assert_eq!(resolve(Some(1200), None, cap(1166), V4), 1126);
+        assert_eq!(
+            resolve(None, None, cap(1), V4),
+            punktfunk_core::config::MIN_SHARD_PAYLOAD
+        );
+        assert_eq!(
+            resolve(None, None, cap(0), V4),
+            mtu1500_shard_payload_for(V4)
         );
     }
 

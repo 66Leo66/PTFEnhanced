@@ -866,6 +866,7 @@ fn render_host_detail(
                                 view_only_override: Some(true),
                             });
                         }
+                        crate::benchmark::button(ui, state, addr, actions);
                         if !host.is_paired()
                             && icon_text_button(
                                 ui,
@@ -955,6 +956,7 @@ fn render_host_detail(
                             remove_idx = Some(idx);
                         }
                     });
+                    crate::benchmark::panel(ui, state, addr);
                 });
             ui.add_space(6.0);
         }
@@ -1219,7 +1221,8 @@ fn render_host_detail(
         }
     });
 
-    let load = updated.default_stream_prefs.display_mode.is_existing_monitor()
+    let load = !state.testing_address()
+        && updated.default_stream_prefs.display_mode.is_existing_monitor()
         && matches!(state.monitors, crate::connection::MonitorList::Idle)
         && state.connecting_modal.is_none()
         && state.pairing_modal.is_none()
@@ -1229,7 +1232,7 @@ fn render_host_detail(
     }
     if load
         && !actions.iter().any(|a| {
-            matches!(a, UiAction::ConnectAuto { .. } | UiAction::ConnectSpecific { .. })
+            matches!(a, UiAction::ConnectAuto { .. } | UiAction::ConnectSpecific { .. } | UiAction::TestAddress(_))
         })
     {
         actions.push(UiAction::RefreshDisplays);

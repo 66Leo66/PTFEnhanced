@@ -315,6 +315,7 @@ pub enum UiAction {
     },
     CancelConnect,
     RefreshDisplays,
+    TestAddress(String),
     SubmitMasterPair {
         attempt: PairingAttempt,
         host_id: String,
@@ -425,6 +426,7 @@ pub struct AppUiState {
     // Custom virtual display resolution draft for Host Detail
     pub custom_res_w: String,
     pub custom_res_h: String,
+    pub(crate) benchmark: Option<crate::benchmark::Benchmark>,
     pub(crate) monitors: crate::connection::MonitorList,
     pub(crate) connection: crate::connection::Connections,
 
@@ -468,6 +470,7 @@ impl AppUiState {
             banner_error: None,
             custom_res_w: "1920".to_string(),
             custom_res_h: "1080".to_string(),
+            benchmark: None,
             monitors: Default::default(),
             connection: Default::default(),
             selected_et_id: None,
@@ -524,6 +527,7 @@ impl AppUiState {
             self.custom_res_w = width.to_string();
             self.custom_res_h = height.to_string();
         }
+        self.benchmark = None;
         self.monitors = Default::default();
     }
 
@@ -558,6 +562,10 @@ impl AppUiState {
         }
         if self.connecting_modal.is_some() {
             self.cancel_connect();
+            return true;
+        }
+        if self.testing_address() {
+            self.benchmark = None;
             return true;
         }
         if self.address_draft.is_some() {

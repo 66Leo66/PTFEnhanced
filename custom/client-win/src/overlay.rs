@@ -146,7 +146,7 @@ impl PtfEnhancedOverlay {
 
     fn drain_bg_events(&mut self) {
         self.needs_redraw |= self.ui_state.checking_route();
-        if let Some(spec) = self.ui_state.poll_connection(&self.store) {
+        if let Some(spec) = self.ui_state.poll_connection(&self.store, &self.orchestrator) {
             self.queue_launch(spec);
         }
         while let Ok(ev) = self.bg_rx.try_recv() {
@@ -247,6 +247,9 @@ impl PtfEnhancedOverlay {
                         pending: None,
                         error_message: None,
                     });
+                }
+                UiAction::TestAddress(id) => {
+                    self.ui_state.test_address(&self.store, &self.orchestrator, id);
                 }
                 UiAction::RefreshDisplays => {
                     self.ui_state.refresh_displays(&self.store, &self.orchestrator);
@@ -705,9 +708,10 @@ impl Overlay for PtfEnhancedOverlay {
                 self.held_hotkey = None;
                 self.inputs = None;
                 self.ui_state.overlay.sidebar_open = false;
+                self.ui_state.banner_error = outcome.console_banner(None)
+                    .map(|reason| self.ui_state.stream_failure(&reason));
                 self.ui_state.overlay.set_connecting_stage(None);
                 self.ui_state.route_ended(&self.store, &self.orchestrator);
-                self.ui_state.banner_error = outcome.console_banner(None);
             }
             SessionPhase::LaunchRefused(message) => {
                 self.ui_state.banner_error = Some(message.to_owned());

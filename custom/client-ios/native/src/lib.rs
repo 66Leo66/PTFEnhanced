@@ -335,10 +335,10 @@ impl IosCustomRuntime {
     }
 
     pub fn on_stream_ended(&mut self, error_msg: &str) {
-        self.set_in_stream(false, "", "");
         if !error_msg.trim().is_empty() {
-            self.ui_state.banner_error = Some(error_msg.trim().to_string());
+            self.ui_state.banner_error = Some(self.ui_state.stream_failure(error_msg.trim()));
         }
+        self.set_in_stream(false, "", "");
     }
 
     pub fn update_telemetry(&mut self, t: StreamHudTelemetry) {
@@ -396,7 +396,7 @@ impl IosCustomRuntime {
     }
 
     fn drain_bg_events(&mut self) {
-        if let Some(spec) = self.ui_state.poll_connection(&self.store) {
+        if let Some(spec) = self.ui_state.poll_connection(&self.store, &self.orchestrator) {
             self.queue_launch(spec);
         }
         while let Ok(ev) = self.bg_rx.try_recv() {
@@ -662,6 +662,9 @@ impl IosCustomRuntime {
                             error_message: None,
                         });
                     }
+                }
+                UiAction::TestAddress(id) => {
+                    self.ui_state.test_address(&self.store, &self.orchestrator, id);
                 }
                 UiAction::RefreshDisplays => {
                     self.ui_state.refresh_displays(&self.store, &self.orchestrator);
