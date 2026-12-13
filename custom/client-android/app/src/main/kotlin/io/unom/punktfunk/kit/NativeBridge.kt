@@ -74,6 +74,7 @@ object NativeBridge {
     ): String?
     external fun nativeVideoStatsSample(handle: Long): FloatArray?
 
+    external fun nativeSyncPlayback(level: Int): Float
     external fun nativeStartAudio(handle: Long, lowLatencyMode: Boolean, isTv: Boolean)
     external fun nativeStopAudio(handle: Long)
 

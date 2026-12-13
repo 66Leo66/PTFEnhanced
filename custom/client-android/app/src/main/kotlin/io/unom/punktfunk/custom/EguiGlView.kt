@@ -16,6 +16,7 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import io.unom.punktfunk.kit.NativeBridge
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
@@ -402,6 +403,7 @@ class EguiGlView(
     }
 
     private inner class RendererImpl : Renderer {
+        private var peak = 0f
         private var fbWidth = 1
         private var fbHeight = 1
         private var maxTexSize = 4096
@@ -465,7 +467,7 @@ class EguiGlView(
 
         override fun onDrawFrame(gl: GL10?) {
             val density = resources.displayMetrics.density.coerceAtLeast(1f)
-            val pkt = CustomUiBridge.nativeRenderGlFrame(fbWidth, fbHeight, density, maxTexSize)
+            val pkt = CustomUiBridge.nativeRenderGlFrame(fbWidth, fbHeight, density, maxTexSize, peak)
             if (pkt.size < HEADER_BYTES) return
 
             val buf = ByteBuffer.wrap(pkt).order(ByteOrder.LITTLE_ENDIAN)
@@ -474,6 +476,9 @@ class EguiGlView(
 
             val repaintDelayMs = buf.int
             val flags = buf.int
+            if (lastInStream || (flags and FLAG_IN_STREAM) != 0) {
+                peak = NativeBridge.nativeSyncPlayback((flags ushr PLAYBACK_SHIFT) and 0xff)
+            }
             val ppp = buf.float.coerceAtLeast(0.5f)
             val texSetCount = buf.int
             val texFreeCount = buf.int
@@ -688,6 +693,7 @@ class EguiGlView(
         private const val PACKET_MAGIC = 0x31474650
         private const val HEADER_BYTES = 28
         private const val VERTEX_STRIDE = 20
+        private const val PLAYBACK_SHIFT = 8
         private const val FLAG_WANTS_KEYBOARD = 1 shl 0
         private const val FLAG_IN_STREAM = 1 shl 1
         private const val FLAG_SIDEBAR_OPEN = 1 shl 2

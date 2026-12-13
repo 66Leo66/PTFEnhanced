@@ -1,6 +1,7 @@
 # PTFEnhanced (`custom/`)
 
-All custom client, UI, EasyTier (`no-tun`), and packaging code lives strictly under `custom/` to guarantee conflict-free upstream merges from `https://git.unom.io/unom/punktfunk`.
+Keep fork-specific UI, EasyTier integration and packaging under `custom/`.
+Use small hooks in shared crates where the presenter or decoder owns the data.
 
 `crates/host/pf-vdisplay` and `crates/host/pf-driver-proto` are **never modified** so official signed UMDF2 drivers are reused untouched (Secure Boot stays ON).
 
@@ -8,6 +9,9 @@ All custom client, UI, EasyTier (`no-tun`), and packaging code lives strictly un
 
 - `custom/client-core`: Shared Rust core — `HostEntry` with ordered multi-address `Direct` / `EasyTier` endpoints sharing one pinned credential, sequential failover + per-address connect + immediate stop-on-auth-error, strict `no_tun = true` EasyTier TOML sanitizer with dynamic localhost UDP `[[port_forward]]`, on-demand startup + configurable warm keepalive, EasyTier MTU cap (`1200–1280` B), and codec policy.
 - `custom/client-ui`: Shared Rust `egui` UI — PTFEnhanced dark theme, OS CJK fallback fonts, Hosts Launcher Home, Host Detail & Multi-Address List, Connecting Progress & Master-Password Pairing modals, EasyTier TOML Manager, Settings + Android 13+ sideload Accessibility onboarding, and In-Stream AssistiveTouch auto-dimming draggable edge dock + tabbed slide-over sidebar + Stats HUD.
+- `custom/playback` applies gain after decoding and measures peaks for the visible meter.
+  The fork enables `punktfunk-core/enhanced-playback` in its decoder builds.
+  Android links the decoder and UI separately, so use `custom/packaging/build-android-apk.sh` to build both.
 - `custom/client-win`: Single portable Windows/Desktop executable (`ptfenhanced-client.exe`, zero WinUI 3 / MSIX / WebView2 / JRE) built on SDL3 + Vulkan (`pf-presenter`) + hardware decode + WASAPI + double-buffered Vulkan `egui` overlay pass.
 - `custom/client-android`: Thin Kotlin Android app (minSdk 29 / `arm64-v8a`) hosting zero-copy `SurfaceView` / `AMediaCodec` + `AAudio`, transparent on-demand `egui` overlay (`pf-custom-android-ui`), `ACTION_OPEN_DOCUMENT` `.toml` picker, `InputMethodManager` bridge, foreground-only `KeyCaptureService` (`AccessibilityService`), and Android 13+ restricted-settings onboarding.
 - `custom/client-ios`: Thin UIKit + Metal iOS/iPadOS 17+ app (`arm64`, unsigned sideloadable `.ipa`) combining unified Rust staticlib (`pf-custom-ios-native`: `punktfunk-ffi` + Skia-free console stubs + `custom/client-ui` `PFG1` + strict `no-tun` EasyTier) with upstream `PunktfunkKit` (VideoToolbox/Metal, `AVAudioEngine`, `GCMouse` + `prefersPointerLocked`, `GCKeyboard`, `GamepadCapture`, `ClipboardSync`), CoreText system CJK font loading, and `UIDocumentPickerViewController` `.toml` import.
@@ -20,6 +24,13 @@ Quick opens the keyboard or desktop window controls and manages View only, the m
 Input holds shortcuts, touch and mouse modes. Video holds display selection and live quality.
 Stats shows the active route, connection details and performance overlay controls.
 Each tab scrolls separately. Hide and Disconnect stay visible.
+
+## Stream audio
+
+In Quick, switch Stream audio off or adjust the slider from 0 to 100%.
+The setting applies to this app until you quit. Muting keeps the slider value.
+The bars show the last 1.2 seconds of local Opus or PCM playback, after volume adjustment.
+System volume, the host's speakers and the microphone stay independent.
 
 ## PC keyboard
 
@@ -99,7 +110,7 @@ punktfunk-host revoke-all-credentials
 ```bash
 # Core protocol, DRS, and custom client unit/headless-UI tests
 cargo test -p punktfunk-core --features quic --lib -- drs master_pair pake registry reject
-cargo test -p pf-custom-client-core -p pf-custom-client-ui -p pf-custom-android-ui
+cargo test -p pf-custom-client-core -p pf-custom-client-ui -p pf-custom-playback -p pf-custom-android-ui
 
 # Host master-password, limiter, and API tests
 cargo test -p punktfunk-host -- master_password message_ids mgmt::tests::routes native_pairing

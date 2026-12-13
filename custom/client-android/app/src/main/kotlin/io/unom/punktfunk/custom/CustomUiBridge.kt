@@ -55,6 +55,7 @@ object CustomUiBridge {
         width: Int,
         height: Int,
         density: Float,
-        maxTextureSide: Int
+        maxTextureSide: Int,
+        peak: Float
     ): ByteArray
 }

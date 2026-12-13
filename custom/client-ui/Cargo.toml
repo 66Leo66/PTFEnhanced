@@ -11,10 +11,15 @@ authors.workspace = true
 name = "pf_custom_client_ui"
 
 [dependencies]
+pf-custom-playback = { path = "../playback" }
 pf-l10n = { path = "../../l10n", features = ["client"] }
 pf-custom-client-core = { path = "../client-core" }
 egui = "0.31"
 tracing = "0.1"
+
+[dev-dependencies]
+opus = "0.4"
+punktfunk-core = { path = "../../crates/core/punktfunk-core", features = ["quic", "enhanced-playback"] }
 
 [lints]
 workspace = true
