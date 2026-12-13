@@ -16,6 +16,7 @@ default = []
 easytier-embed = ["dep:easytier", "dep:easytier-core", "dep:tokio"]
 
 [dependencies]
+pf-client-core = { path = "../../crates/client/pf-client-core", default-features = false }
 punktfunk-core = { path = "../../crates/core/punktfunk-core", features = ["quic", "serde"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

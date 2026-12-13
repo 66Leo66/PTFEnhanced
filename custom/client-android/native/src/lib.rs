@@ -9,20 +9,17 @@ use egui::{
     TouchDeviceId, TouchId, TouchPhase, ViewportId,
 };
 use pf_custom_client_core::{
-    AuthErrorKind, ClientStore, ConnectOutcome, ConnectProgress, ConnectTarget, EasyTierManager,
-    FailoverOrchestrator, HostAddress, LiveNativeDialer, MouseMode, PortForwardLease,
-    ResolutionPref, StatsHudMode, StreamPrefs,
+    route::Launch, AuthErrorKind, ClientStore, ConnectTarget, EasyTierManager, FailoverOrchestrator,
+    MouseMode, ResolutionPref, StatsHudMode,
 };
 use pf_custom_client_ui::{
     apply_mobile_metrics, apply_ptfenhanced_theme, fonts, render_ui, AppUiState, AppUpdatePhase,
-    ConnectingModalState, PairingCompletion, PairingMethod, PairingModalState,
+    PairingCompletion, PairingMethod, PairingModalState,
     PlatformKind, SafeInsets, SpecialKeyCombo, StreamConnectStage, StreamHudTelemetry, UiAction,
 };
-use punktfunk_core::config::Mode;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 #[cfg(target_os = "android")]
 use std::sync::{Mutex, OnceLock};
@@ -104,29 +101,6 @@ pub enum AndroidUiBridgeAction {
 }
 
 enum BgEvent {
-    ConnectProgress(ConnectProgress),
-    ConnectReady {
-        host_name: String,
-        route_label: String,
-        dial_host: String,
-        dial_port: u16,
-        fp_hex: String,
-        prefs: StreamPrefs,
-        wire_mtu_cap: u16,
-        easytier_lease: Option<PortForwardLease>,
-    },
-    ConnectNeedsAuth {
-        view_only_override: Option<bool>,
-        host_id: String,
-        host_name: String,
-        address: HostAddress,
-        kind: AuthErrorKind,
-        prefer_pin: bool,
-        message: String,
-        pinned_fp: Option<String>,
-        easytier_lease: Option<PortForwardLease>,
-    },
-    ConnectFailed(String),
     PairFinished(PairingCompletion),
     EasyTierDone(Option<String>),
 }
@@ -151,8 +125,6 @@ pub struct AndroidCustomRuntime {
     force_reupload_textures: bool,
     bg_tx: mpsc::Sender<BgEvent>,
     bg_rx: mpsc::Receiver<BgEvent>,
-    connect_cancel: Option<Arc<AtomicBool>>,
-    active_et_lease: Option<PortForwardLease>,
     last_screen_dp: (f32, f32),
 }
 
@@ -201,8 +173,6 @@ impl AndroidCustomRuntime {
             force_reupload_textures: true,
             bg_tx,
             bg_rx,
-            connect_cancel: None,
-            active_et_lease: None,
             last_screen_dp: (360.0, 800.0),
         })
     }
@@ -223,11 +193,6 @@ impl AndroidCustomRuntime {
 
     /// Handle Android system back gesture / button. Returns `true` if consumed in-app.
     pub fn handle_back(&mut self) -> bool {
-        if self.ui_state.connecting_modal.is_some() {
-            if let Some(flag) = self.connect_cancel.take() {
-                flag.store(true, Ordering::SeqCst);
-            }
-        }
         self.ui_state.handle_back()
     }
 
@@ -394,9 +359,7 @@ impl AndroidCustomRuntime {
         }
         if !in_stream {
             self.ui_state.overlay.set_connecting_stage(None);
-            if let Some(lease) = self.active_et_lease.take() {
-                self.easytier.release_session(&lease.et_net_id);
-            }
+            self.ui_state.route_ended(&self.store, &self.orchestrator);
         }
     }
 
@@ -408,9 +371,6 @@ impl AndroidCustomRuntime {
     }
 
     pub fn update_telemetry(&mut self, t: StreamHudTelemetry) {
-        if t.fps > 0 {
-            self.ui_state.overlay.set_connecting_stage(None);
-        }
         self.ui_state.overlay.telemetry = t;
     }
 
@@ -418,132 +378,57 @@ impl AndroidCustomRuntime {
         self.ui_state.overlay.toggle_sidebar()
     }
 
+    fn queue_launch(&mut self, spec: Launch) {
+        let Launch {
+            host_name, route_label, dial_host, dial_port, fp_hex, prefs, wire_mtu_cap, ..
+        } = spec;
+        let (cert_pem, key_pem) = self.store.identity_owned();
+        let wire_policy = prefs.to_wire_policy();
+        let (req_width, req_height) = match prefs.viewport() {
+            ResolutionPref::Native => (0, 0),
+            ResolutionPref::Custom { width, height } => (width, height),
+        };
+        self.pending_bridge_actions
+            .push(AndroidUiBridgeAction::LaunchStream {
+                host_name,
+                route_label,
+                dial_host,
+                dial_port,
+                fp_hex,
+                cert_pem,
+                key_pem,
+                device_name: self.store.data().settings.device_name.clone(),
+                bitrate_kbps: prefs.initial_bitrate_kbps(),
+                max_fps: wire_policy.max_fps,
+                scale_pct: wire_policy.scale_pct,
+                bandwidth_mode: wire_policy.bandwidth_mode,
+                target_kbps: wire_policy.target_kbps,
+                hevc_444: prefs.hevc_444,
+                game_capture: prefs.mouse_mode == MouseMode::GameCapture,
+                touch_mode: prefs.touch_mode.as_wire_str(),
+                view_only: prefs.view_only,
+                host_screen: prefs.display_mode.to_host_screen_wish(),
+                req_width,
+                req_height,
+                clipboard_sync: prefs.clipboard_sync,
+                mic_enabled: prefs.microphone_enabled,
+                stats_hud: match prefs.stats_hud {
+                    StatsHudMode::Off => "off",
+                    StatsHudMode::Compact => "compact",
+                    StatsHudMode::Detailed => "detailed",
+                },
+                wire_mtu_cap: wire_mtu_cap.unwrap_or(0),
+            });
+    }
+
     fn drain_bg_events(&mut self) {
+        if let Some(spec) = self.ui_state.poll_connection(&self.store) {
+            self.queue_launch(spec);
+        }
         while let Ok(ev) = self.bg_rx.try_recv() {
             match ev {
-                BgEvent::ConnectProgress(p) => {
-                    if let Some(modal) = self.ui_state.connecting_modal.as_mut() {
-                        if let Some(existing) =
-                            modal.steps.iter_mut().find(|s| s.address_id == p.address_id)
-                        {
-                            *existing = p;
-                        } else {
-                            modal.steps.push(p);
-                        }
-                    }
-                }
-                BgEvent::ConnectReady {
-                    host_name,
-                    route_label,
-                    dial_host,
-                    dial_port,
-                    fp_hex,
-                    prefs,
-                    wire_mtu_cap,
-                    easytier_lease,
-                } => {
-                    self.ui_state.connecting_modal = None;
-                    self.ui_state.banner_error = None;
-                    self.ui_state.in_stream = true;
-                    self.ui_state.overlay.sidebar_open = false;
-                    self.ui_state.overlay.begin_stream(prefs.clone());
-                    self.ui_state.overlay.telemetry.host_name = host_name.clone();
-                    self.ui_state.overlay.telemetry.route_label = route_label.clone();
-                    self.ui_state
-                        .overlay
-                        .set_connecting_stage(Some(StreamConnectStage::EstablishingSession));
-                    self.active_et_lease = easytier_lease;
-
-                    let (cert_pem, key_pem) = self.store.identity_owned();
-                    let wire_policy = prefs.to_wire_policy();
-                    let (req_width, req_height) = match prefs.resolution {
-                        ResolutionPref::Native => (0, 0),
-                        ResolutionPref::Custom { width, height } => (width, height),
-                    };
-                    self.pending_bridge_actions
-                        .push(AndroidUiBridgeAction::LaunchStream {
-                            host_name,
-                            route_label,
-                            dial_host,
-                            dial_port,
-                            fp_hex,
-                            cert_pem,
-                            key_pem,
-                            device_name: self.store.data().settings.device_name.clone(),
-                            bitrate_kbps: prefs.initial_bitrate_kbps(),
-                            max_fps: wire_policy.max_fps,
-                            scale_pct: wire_policy.scale_pct,
-                            bandwidth_mode: wire_policy.bandwidth_mode,
-                            target_kbps: wire_policy.target_kbps,
-                            hevc_444: prefs.hevc_444,
-                            game_capture: prefs.mouse_mode == MouseMode::GameCapture,
-                            touch_mode: prefs.touch_mode.as_wire_str(),
-                            view_only: prefs.view_only,
-                            host_screen: prefs.display_mode.to_host_screen_wish(),
-                            req_width,
-                            req_height,
-                            clipboard_sync: prefs.clipboard_sync,
-                            mic_enabled: prefs.microphone_enabled,
-                            stats_hud: match prefs.stats_hud {
-                                StatsHudMode::Off => "off",
-                                StatsHudMode::Compact => "compact",
-                                StatsHudMode::Detailed => "detailed",
-                            },
-                            wire_mtu_cap,
-                        });
-                }
-                BgEvent::ConnectNeedsAuth {
-                    view_only_override,
-                    host_id,
-                    host_name,
-                    address,
-                    kind,
-                    prefer_pin,
-                    message,
-                    pinned_fp,
-                    easytier_lease,
-                } => {
-                    self.ui_state.connecting_modal = None;
-                    if let Some(lease) = easytier_lease {
-                        self.easytier.release_session(&lease.et_net_id);
-                    }
-                    let prev_ttl = self
-                        .store
-                        .host(&host_id)
-                        .map(|h| h.last_ttl_choice)
-                        .unwrap_or_default();
-                    self.ui_state.pairing_modal = Some(PairingModalState {
-                        host_id,
-                        host_name,
-                        address,
-                        reason: kind,
-                        method: if prefer_pin {
-                            PairingMethod::HostPin
-                        } else {
-                            PairingMethod::MasterPassword
-                        },
-                        verified_fingerprint: pinned_fp,
-                        password_input: String::new(),
-                        pin_input: String::new(),
-                        reveal_password: false,
-                        ttl_choice: prev_ttl,
-                        view_only_override,
-                        pending: None,
-                        error_message: (!message.is_empty()).then_some(message),
-                    });
-                }
-                BgEvent::ConnectFailed(msg) => {
-                    self.ui_state.connecting_modal = None;
-                    self.ui_state.banner_error = Some(msg);
-                }
                 BgEvent::PairFinished(done) => {
-                    if let Some((host_id, target, view_only_override)) = self
-                        .ui_state
-                        .finish_pairing(done, &mut self.store.data_mut().hosts)
-                    {
-                        let _ = self.store.save();
-                        self.start_connect(host_id, target, view_only_override);
-                    }
+                    self.ui_state.resume_pairing(done, &mut self.store, &self.orchestrator);
                 }
                 BgEvent::EasyTierDone(err) => {
                     if let Some(msg) = err {
@@ -560,140 +445,13 @@ impl AndroidCustomRuntime {
         target: ConnectTarget,
         view_only_override: Option<bool>,
     ) {
-        let Some(host) = self.store.host(&host_id).cloned() else {
-            return;
-        };
-        let profiles = self.store.data().easytier_profiles.clone();
-        let settings = self.store.data().settings.clone();
-        let identity = self.store.identity_owned();
-        let mut prefs = host.default_stream_prefs.clone();
-        if let Some(vo) = view_only_override {
-            prefs.view_only = vo;
-        }
-        let lang = self.ui_state.active_lang;
-        let mode_label = match (&target, prefs.view_only) {
-            (ConnectTarget::AutoFailover, true) => {
-                pf_custom_client_ui::i18n::tr(lang, "Auto Failover · View-Only", "自动故障转移 · 仅观看")
-                    .to_string()
-            }
-            (ConnectTarget::AutoFailover, false) => {
-                pf_custom_client_ui::i18n::tr(lang, "Sequential Failover", "自动顺序故障转移")
-                    .to_string()
-            }
-            (ConnectTarget::SpecificAddress(_), true) => {
-                pf_custom_client_ui::i18n::tr(lang, "Direct Address · View-Only", "指定地址 · 仅观看")
-                    .to_string()
-            }
-            (ConnectTarget::SpecificAddress(_), false) => {
-                pf_custom_client_ui::i18n::tr(lang, "Direct Address Connect", "指定地址连接")
-                    .to_string()
-            }
-        };
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.connect_cancel = Some(cancel.clone());
-        self.ui_state.banner_error = None;
-        self.ui_state.connecting_modal = Some(ConnectingModalState {
-            host_id: host.id.clone(),
-            host_name: host.name.clone(),
-            mode_label,
-            steps: Vec::new(),
-        });
-
-        let orch = self.orchestrator.clone();
-        let tx = self.bg_tx.clone();
-        std::thread::Builder::new()
-            .name("ptfenhanced-android-connect".into())
-            .spawn(move || {
-                let dialer = LiveNativeDialer;
-                let tx_prog = tx.clone();
-                let outcome = orch.connect(
-                    &dialer,
-                    &host,
-                    target,
-                    &profiles,
-                    &prefs,
-                    &settings,
-                    Mode::exact(1920, 1080, 60_000),
-                    punktfunk_core::quic::CODEC_H264 | punktfunk_core::quic::CODEC_HEVC,
-                    (&identity.0, &identity.1),
-                    cancel,
-                    move |p| {
-                        let _ = tx_prog.send(BgEvent::ConnectProgress(p));
-                    },
-                );
-                match outcome {
-                    ConnectOutcome::Connected {
-                        connection,
-                        address,
-                        easytier_lease,
-                    } => {
-                        let fp_hex: String = connection
-                            .host_fingerprint
-                            .iter()
-                            .map(|b| format!("{b:02x}"))
-                            .collect();
-                        let (dial_host, dial_port, route_label, wire_mtu_cap) = match &address {
-                            HostAddress::Direct { host, port, .. } => {
-                                (host.clone(), *port, format!("Direct · {host}"), 0)
-                            }
-                            HostAddress::EasyTier { et_net_id, .. } => {
-                                let lease = easytier_lease.as_ref().expect("easytier lease");
-                                let net_name = profiles
-                                    .iter()
-                                    .find(|p| p.id == *et_net_id)
-                                    .map(|p| p.name.as_str())
-                                    .unwrap_or("EasyTier");
-                                (
-                                    lease.local_addr.ip().to_string(),
-                                    lease.local_addr.port(),
-                                    format!("EasyTier · {net_name}"),
-                                    settings.clamped_easytier_mtu(),
-                                )
-                            }
-                        };
-                        let _ = tx.send(BgEvent::ConnectReady {
-                            host_name: host.name,
-                            route_label,
-                            dial_host,
-                            dial_port,
-                            fp_hex,
-                            prefs,
-                            wire_mtu_cap,
-                            easytier_lease,
-                        });
-                    }
-                    ConnectOutcome::NeedsAuth {
-                        address,
-                        kind,
-                        prefer_pin,
-                        message,
-                        easytier_lease,
-                    } => {
-                        let _ = tx.send(BgEvent::ConnectNeedsAuth {
-                            view_only_override,
-                            host_id: host.id,
-                            host_name: host.name,
-                            address,
-                            kind,
-                            prefer_pin,
-                            message,
-                            pinned_fp: host.pinned_fingerprint,
-                            easytier_lease,
-                        });
-                    }
-                    ConnectOutcome::AllFailed { attempts } => {
-                        let summary = attempts
-                            .into_iter()
-                            .map(|(a, r)| format!("• {a}: {r}"))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let _ = tx.send(BgEvent::ConnectFailed(summary));
-                    }
-                    ConnectOutcome::Cancelled => {}
-                }
-            })
-            .ok();
+        self.ui_state.start_connect(
+            &self.store,
+            &self.orchestrator,
+            host_id,
+            target,
+            view_only_override,
+        );
     }
 
     /// Run one egui pass and encode a compact little-endian GL draw-list packet for `EguiGlView`.
@@ -762,7 +520,7 @@ impl AndroidCustomRuntime {
         }
 
         let mut repaint_delay_ms = compute_repaint_delay_ms(&out);
-        let bg_busy = self.ui_state.connecting_modal.is_some()
+        let bg_busy = self.ui_state.checking_route()
             || self.ui_state.overlay.connecting_stage.is_some()
             || self
                 .ui_state
@@ -930,15 +688,17 @@ impl AndroidCustomRuntime {
                             reveal_password: false,
                             ttl_choice: host.last_ttl_choice,
                             view_only_override: None,
+                            resume_prefs: None,
                             pending: None,
                             error_message: None,
                         });
                     }
                 }
+                UiAction::RefreshDisplays => {
+                    self.ui_state.refresh_displays(&self.store, &self.orchestrator);
+                }
                 UiAction::CancelConnect => {
-                    if let Some(flag) = self.connect_cancel.take() {
-                        flag.store(true, Ordering::SeqCst);
-                    }
+                    self.ui_state.cancel_connect();
                 }
                 UiAction::SubmitMasterPair {
                     attempt,
@@ -1085,7 +845,7 @@ impl AndroidCustomRuntime {
                     });
                 }
                 UiAction::DisconnectStream => {
-                    self.set_in_stream(false, "", "");
+                    self.ui_state.overlay.sidebar_open = false;
                     bridge_actions.push(AndroidUiBridgeAction::Disconnect);
                 }
                 UiAction::SidebarToggled(_)
@@ -1572,9 +1332,6 @@ mod jni_exports {
         let _ = env.with_env(|env| -> jni::errors::Result<()> {
             let codec_str = codec.try_to_string(env).unwrap_or_default();
             with_runtime(|rt| {
-                if fps > 0 {
-                    rt.ui_state.overlay.set_connecting_stage(None);
-                }
                 let t = &mut rt.ui_state.overlay.telemetry;
                 t.rtt_ms = rtt_ms.max(0) as u32;
                 t.bitrate_mbps = bitrate_mbps.max(0.0);
@@ -1683,6 +1440,14 @@ mod tests {
 
         rt.set_in_stream(true, "Desk", "Direct");
         rt.set_stream_stage(4);
+        rt.update_telemetry(StreamHudTelemetry {
+            fps: 60,
+            ..Default::default()
+        });
+        assert_eq!(
+            rt.ui_state.overlay.connecting_stage,
+            Some(StreamConnectStage::WaitingFirstFrame)
+        );
         assert!(rt.overlay_consumes_pointer(400.0, 400.0, true));
         rt.set_stream_stage(0);
 

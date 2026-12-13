@@ -215,6 +215,8 @@ pub enum DisplayModePref {
     /// Disable attached host physical monitors and create a virtual display at the chosen resolution.
     #[default]
     VirtualExclusive,
+    /// Choose an available display after the host confirms access.
+    AskEachTime,
     /// Attach and view an existing physical host monitor without modifying host display topology.
     /// `connector: None` targets the host's primary active physical monitor (`monitor:auto`).
     ExistingMonitor {
@@ -228,6 +230,7 @@ impl DisplayModePref {
     pub fn to_host_screen_wish(&self) -> String {
         match self {
             Self::VirtualExclusive => "only".to_string(),
+            Self::AskEachTime => String::new(),
             Self::ExistingMonitor { connector } => {
                 let target = connector
                     .as_deref()
@@ -351,6 +354,15 @@ impl Default for StreamPrefs {
 }
 
 impl StreamPrefs {
+    /// Each monitor uses the client viewport. The virtual size stays saved for later.
+    pub fn viewport(&self) -> ResolutionPref {
+        if self.display_mode.is_existing_monitor() {
+            ResolutionPref::Native
+        } else {
+            self.resolution
+        }
+    }
+
     /// Convert into the `punktfunk/2` live [`StreamPolicy`] wire frame.
     pub fn to_wire_policy(&self) -> StreamPolicy {
         let (bandwidth_mode, target_kbps) = match self.bandwidth_mode {

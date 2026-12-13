@@ -7,22 +7,19 @@ use crate::vk_overlay::EguiVkSurface;
 use anyhow::Result;
 use pf_client_core::settings::StatsVerbosity;
 use pf_custom_client_core::{
-    AuthErrorKind, ClientStore, ConnectOutcome, ConnectProgress, ConnectTarget, EasyTierManager,
-    FailoverOrchestrator, HostAddress, LiveNativeDialer, MouseMode, PortForwardLease,
-    StatsHudMode, StreamPrefs,
+    route::Launch, AuthErrorKind, ClientStore, ConnectTarget, EasyTierManager, FailoverOrchestrator,
+    MouseMode, StatsHudMode,
 };
 use pf_custom_client_ui::{
-    apply_ptfenhanced_theme, fonts, render_ui, AppUiState, ConnectingModalState, PairingCompletion,
+    apply_ptfenhanced_theme, fonts, render_ui, AppUiState, PairingCompletion,
     PairingMethod, PairingModalState, PlatformKind, StreamConnectStage, UiAction,
 };
 use pf_presenter::overlay::{
     CustomStreamCommand, FrameCtx, Overlay, OverlayAction, OverlayFrame, PointerButton,
     PointerInput, RingInput, SessionPhase, SharedDevice,
 };
-use punktfunk_core::config::Mode;
 use punktfunk_core::hud::StatsSnapshot;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,35 +44,7 @@ fn detect_os_locale() -> Option<String> {
     None
 }
 
-/// Resolved stream launch specification handed from `PtfEnhancedOverlay` to `run_browse`'s callback.
-#[derive(Clone, Debug)]
-pub struct PendingLaunchSpec {
-    pub host_name: String,
-    pub dial_host: String,
-    pub dial_port: u16,
-    pub address: HostAddress,
-    pub route_label: String,
-    pub fp_hex: String,
-    pub prefs: StreamPrefs,
-    pub wire_mtu_cap: Option<u16>,
-    pub easytier_lease: Option<PortForwardLease>,
-}
-
 enum BgEvent {
-    ConnectProgress(ConnectProgress),
-    ConnectReady(PendingLaunchSpec),
-    ConnectNeedsAuth {
-        view_only_override: Option<bool>,
-        host_id: String,
-        host_name: String,
-        address: HostAddress,
-        kind: AuthErrorKind,
-        prefer_pin: bool,
-        message: String,
-        pinned_fp: Option<String>,
-        easytier_lease: Option<PortForwardLease>,
-    },
-    ConnectFailed(String),
     PairFinished(PairingCompletion),
     EasyTierDone(Option<String>),
     TomlPicked {
@@ -85,7 +54,7 @@ enum BgEvent {
 }
 
 /// Shared launch mailbox between `PtfEnhancedOverlay` and `main.rs`'s `run_browse` callback.
-pub type LaunchMailbox = Arc<Mutex<Option<PendingLaunchSpec>>>;
+pub type LaunchMailbox = Arc<Mutex<Option<Launch>>>;
 
 pub struct PtfEnhancedOverlay {
     store: ClientStore,
@@ -106,8 +75,6 @@ pub struct PtfEnhancedOverlay {
     pending_actions: VecDeque<OverlayAction>,
     pending_custom: VecDeque<CustomStreamCommand>,
     launch_mailbox: LaunchMailbox,
-    active_et_lease: Option<PortForwardLease>,
-    connect_cancel: Option<Arc<AtomicBool>>,
     bg_tx: mpsc::Sender<BgEvent>,
     bg_rx: mpsc::Receiver<BgEvent>,
     cached_frame: Option<OverlayFrame>,
@@ -150,8 +117,6 @@ impl PtfEnhancedOverlay {
             pending_actions: VecDeque::new(),
             pending_custom: VecDeque::new(),
             launch_mailbox,
-            active_et_lease: None,
-            connect_cancel: None,
             bg_tx,
             bg_rx,
             cached_frame: None,
@@ -162,97 +127,33 @@ impl PtfEnhancedOverlay {
         }
     }
 
+    fn queue_launch(&mut self, spec: Launch) {
+        self.needs_redraw = true;
+        self.pending_custom
+            .push_back(CustomStreamCommand::SetViewOnly(spec.prefs.view_only));
+        let launch = OverlayAction::Launch {
+            addr: spec.dial_host.clone(),
+            port: spec.dial_port,
+            fp_hex: spec.fp_hex.clone(),
+            launch: None,
+            title: spec.host_name.clone(),
+            preset: None,
+            profile: None,
+        };
+        *self.launch_mailbox.lock().unwrap() = Some(spec);
+        self.pending_actions.push_back(launch);
+    }
+
     fn drain_bg_events(&mut self) {
+        self.needs_redraw |= self.ui_state.checking_route();
+        if let Some(spec) = self.ui_state.poll_connection(&self.store) {
+            self.queue_launch(spec);
+        }
         while let Ok(ev) = self.bg_rx.try_recv() {
             self.needs_redraw = true;
             match ev {
-                BgEvent::ConnectProgress(p) => {
-                    if let Some(modal) = self.ui_state.connecting_modal.as_mut() {
-                        if let Some(existing) =
-                            modal.steps.iter_mut().find(|s| s.address_id == p.address_id)
-                        {
-                            *existing = p;
-                        } else {
-                            modal.steps.push(p);
-                        }
-                    }
-                }
-                BgEvent::ConnectReady(spec) => {
-                    self.ui_state.connecting_modal = None;
-                    self.ui_state.in_stream = true;
-                    self.ui_state.overlay.begin_stream(spec.prefs.clone());
-                    self.ui_state.overlay.telemetry.host_name = spec.host_name.clone();
-                    self.ui_state.overlay.telemetry.route_label = spec.route_label.clone();
-                    self.ui_state
-                        .overlay
-                        .set_connecting_stage(Some(StreamConnectStage::EstablishingSession));
-                    self.active_et_lease = spec.easytier_lease.clone();
-                    self.pending_custom
-                        .push_back(CustomStreamCommand::SetViewOnly(spec.prefs.view_only));
-                    let launch = OverlayAction::Launch {
-                        addr: spec.dial_host.clone(),
-                        port: spec.dial_port,
-                        fp_hex: spec.fp_hex.clone(),
-                        launch: None,
-                        title: spec.host_name.clone(),
-                        preset: None,
-                        profile: None,
-                    };
-                    *self.launch_mailbox.lock().unwrap() = Some(spec);
-                    self.pending_actions.push_back(launch);
-                }
-                BgEvent::ConnectNeedsAuth {
-                    view_only_override,
-                    host_id,
-                    host_name,
-                    address,
-                    kind,
-                    prefer_pin,
-                    message,
-                    pinned_fp,
-                    easytier_lease,
-                } => {
-                    self.ui_state.connecting_modal = None;
-                    if let Some(lease) = easytier_lease {
-                        self.easytier.release_session(&lease.et_net_id);
-                    }
-                    let prev_ttl = self
-                        .store
-                        .host(&host_id)
-                        .map(|h| h.last_ttl_choice)
-                        .unwrap_or_default();
-                    self.ui_state.pairing_modal = Some(PairingModalState {
-                        host_id,
-                        host_name,
-                        address,
-                        reason: kind,
-                        method: if prefer_pin {
-                            PairingMethod::HostPin
-                        } else {
-                            PairingMethod::MasterPassword
-                        },
-                        verified_fingerprint: pinned_fp,
-                        password_input: String::new(),
-                        pin_input: String::new(),
-                        reveal_password: false,
-                        ttl_choice: prev_ttl,
-                        view_only_override,
-                        pending: None,
-                        error_message: (!message.is_empty()).then_some(message),
-                    });
-                }
-                BgEvent::ConnectFailed(msg) => {
-                    self.ui_state.connecting_modal = None;
-                    self.ui_state.banner_error = Some(msg);
-                }
                 BgEvent::PairFinished(done) => {
-                    if let Some((host_id, target, view_only_override)) = self
-                        .ui_state
-                        .finish_pairing(done, &mut self.store.data_mut().hosts)
-                    {
-                        let _ = self.store.save();
-                        self.start_connect(host_id, target, view_only_override);
-                    }
+                    self.ui_state.resume_pairing(done, &mut self.store, &self.orchestrator);
                 }
                 BgEvent::EasyTierDone(err) => {
                     if let Some(msg) = err {
@@ -272,138 +173,13 @@ impl PtfEnhancedOverlay {
         target: ConnectTarget,
         view_only_override: Option<bool>,
     ) {
-        let Some(host) = self.store.host(&host_id).cloned() else {
-            return;
-        };
-        let profiles = self.store.data().easytier_profiles.clone();
-        let settings = self.store.data().settings.clone();
-        let identity = self.store.identity_owned();
-        let mut prefs = host.default_stream_prefs.clone();
-        if let Some(vo) = view_only_override {
-            prefs.view_only = vo;
-        }
-        let lang = self.ui_state.active_lang;
-        let mode_label = match (&target, prefs.view_only) {
-            (ConnectTarget::AutoFailover, true) => {
-                pf_custom_client_ui::i18n::tr(lang, "Auto Failover · View-Only", "自动故障转移 · 仅观看")
-                    .to_string()
-            }
-            (ConnectTarget::AutoFailover, false) => {
-                pf_custom_client_ui::i18n::tr(lang, "Sequential Failover", "自动顺序故障转移")
-                    .to_string()
-            }
-            (ConnectTarget::SpecificAddress(_), true) => {
-                pf_custom_client_ui::i18n::tr(lang, "Direct Address · View-Only", "指定地址 · 仅观看")
-                    .to_string()
-            }
-            (ConnectTarget::SpecificAddress(_), false) => {
-                pf_custom_client_ui::i18n::tr(lang, "Direct Address Connect", "指定地址连接")
-                    .to_string()
-            }
-        };
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.connect_cancel = Some(cancel.clone());
-        self.ui_state.connecting_modal = Some(ConnectingModalState {
-            host_id: host.id.clone(),
-            host_name: host.name.clone(),
-            mode_label,
-            steps: Vec::new(),
-        });
-
-        let orch = self.orchestrator.clone();
-        let tx = self.bg_tx.clone();
-        std::thread::Builder::new()
-            .name("ptfenhanced-connect".into())
-            .spawn(move || {
-                let dialer = LiveNativeDialer;
-                let tx_prog = tx.clone();
-                let outcome = orch.connect(
-                    &dialer,
-                    &host,
-                    target,
-                    &profiles,
-                    &prefs,
-                    &settings,
-                    Mode::exact(1920, 1080, 60_000),
-                    punktfunk_core::quic::CODEC_H264
-                        | punktfunk_core::quic::CODEC_HEVC
-                        | punktfunk_core::quic::CODEC_AV1,
-                    (&identity.0, &identity.1),
-                    cancel,
-                    move |p| {
-                        let _ = tx_prog.send(BgEvent::ConnectProgress(p));
-                    },
-                );
-                match outcome {
-                    ConnectOutcome::Connected {
-                        connection,
-                        address,
-                        easytier_lease,
-                    } => {
-                        let fp_hex = hex::encode(connection.host_fingerprint);
-                        let (dial_host, dial_port, route_label, wire_mtu_cap) = match &address {
-                            HostAddress::Direct { host, port, .. } => {
-                                (host.clone(), *port, format!("Direct · {host}"), None)
-                            }
-                            HostAddress::EasyTier { et_net_id, .. } => {
-                                let lease = easytier_lease.as_ref().expect("easytier lease");
-                                let net_name = profiles
-                                    .iter()
-                                    .find(|p| p.id == *et_net_id)
-                                    .map(|p| p.name.as_str())
-                                    .unwrap_or("EasyTier");
-                                (
-                                    lease.local_addr.ip().to_string(),
-                                    lease.local_addr.port(),
-                                    format!("EasyTier · {net_name}"),
-                                    Some(settings.clamped_easytier_mtu()),
-                                )
-                            }
-                        };
-                        let _ = tx.send(BgEvent::ConnectReady(PendingLaunchSpec {
-                            host_name: host.name,
-                            dial_host,
-                            dial_port,
-                            address,
-                            route_label,
-                            fp_hex,
-                            prefs,
-                            wire_mtu_cap,
-                            easytier_lease,
-                        }));
-                    }
-                    ConnectOutcome::NeedsAuth {
-                        address,
-                        kind,
-                        prefer_pin,
-                        message,
-                        easytier_lease,
-                    } => {
-                        let _ = tx.send(BgEvent::ConnectNeedsAuth {
-                            view_only_override,
-                            host_id: host.id,
-                            host_name: host.name,
-                            address,
-                            kind,
-                            prefer_pin,
-                            message,
-                            pinned_fp: host.pinned_fingerprint,
-                            easytier_lease,
-                        });
-                    }
-                    ConnectOutcome::AllFailed { attempts } => {
-                        let summary = attempts
-                            .into_iter()
-                            .map(|(a, r)| format!("• {a}: {r}"))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let _ = tx.send(BgEvent::ConnectFailed(summary));
-                    }
-                    ConnectOutcome::Cancelled => {}
-                }
-            })
-            .ok();
+        self.ui_state.start_connect(
+            &self.store,
+            &self.orchestrator,
+            host_id,
+            target,
+            view_only_override,
+        );
     }
 
     fn execute_actions(&mut self, actions: Vec<UiAction>) {
@@ -467,14 +243,16 @@ impl PtfEnhancedOverlay {
                         reveal_password: false,
                         ttl_choice: host.last_ttl_choice,
                         view_only_override: None,
+                        resume_prefs: None,
                         pending: None,
                         error_message: None,
                     });
                 }
+                UiAction::RefreshDisplays => {
+                    self.ui_state.refresh_displays(&self.store, &self.orchestrator);
+                }
                 UiAction::CancelConnect => {
-                    if let Some(flag) = self.connect_cancel.take() {
-                        flag.store(true, Ordering::SeqCst);
-                    }
+                    self.ui_state.cancel_connect();
                     self.pending_actions.push_back(OverlayAction::CancelConnect);
                 }
                 UiAction::SubmitMasterPair {
@@ -928,9 +706,7 @@ impl Overlay for PtfEnhancedOverlay {
                 self.inputs = None;
                 self.ui_state.overlay.sidebar_open = false;
                 self.ui_state.overlay.set_connecting_stage(None);
-                if let Some(lease) = self.active_et_lease.take() {
-                    self.easytier.release_session(&lease.et_net_id);
-                }
+                self.ui_state.route_ended(&self.store, &self.orchestrator);
                 self.ui_state.banner_error = outcome.console_banner(None);
             }
             SessionPhase::LaunchRefused(message) => {
@@ -989,9 +765,11 @@ impl Overlay for PtfEnhancedOverlay {
                 t.drs_scale_pct = pct;
             }
         }
-        if snap.presented.unwrap_or(0) > 0 || snap.received > 0 || t.fps > 0 {
-            self.ui_state.overlay.set_connecting_stage(None);
-        }
+        self.needs_redraw = true;
+    }
+
+    fn first_frame_presented(&mut self) {
+        self.ui_state.overlay.set_connecting_stage(None);
         self.needs_redraw = true;
     }
 

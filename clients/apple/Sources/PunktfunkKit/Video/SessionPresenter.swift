@@ -232,6 +232,15 @@ final class SessionPresenter {
     #endif
 
     private var pump: StreamPump?
+    var hasPresentedVideo: Bool {
+        if metalLayer != nil { return stage2?.hasPresentedVideo == true }
+        guard let baseLayer else { return false }
+        if #available(iOS 17.4, tvOS 17.4, macOS 14.4, visionOS 1.1, *) {
+            return baseLayer.isReadyForDisplay
+        }
+        return baseLayer.sampleBufferRenderer.status == .rendering
+    }
+
     private var stage2: Stage2Pipeline?
     private var stage2Link: CADisplayLink?
     /// iOS: runs `pushHeadroom` twice a second. Headroom follows brightness and posts no change

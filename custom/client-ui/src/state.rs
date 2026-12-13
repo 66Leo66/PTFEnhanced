@@ -139,6 +139,7 @@ pub struct PairingModalState {
     pub pin_input: String,
     pub reveal_password: bool,
     pub ttl_choice: CredentialTtlChoice,
+    pub resume_prefs: Option<StreamPrefs>,
     pub pending: Option<PairingAttempt>,
     pub error_message: Option<String>,
 }
@@ -313,6 +314,7 @@ pub enum UiAction {
         prefer_pin: bool,
     },
     CancelConnect,
+    RefreshDisplays,
     SubmitMasterPair {
         attempt: PairingAttempt,
         host_id: String,
@@ -423,7 +425,8 @@ pub struct AppUiState {
     // Custom virtual display resolution draft for Host Detail
     pub custom_res_w: String,
     pub custom_res_h: String,
-    pub monitor_connector_draft: String,
+    pub(crate) monitors: crate::connection::MonitorList,
+    pub(crate) connection: crate::connection::Connections,
 
     // EasyTier TOML editor state
     pub selected_et_id: Option<String>,
@@ -465,7 +468,8 @@ impl AppUiState {
             banner_error: None,
             custom_res_w: "1920".to_string(),
             custom_res_h: "1080".to_string(),
-            monitor_connector_draft: String::new(),
+            monitors: Default::default(),
+            connection: Default::default(),
             selected_et_id: None,
             et_name_draft: String::new(),
             et_toml_draft: String::new(),
@@ -480,11 +484,11 @@ impl AppUiState {
     }
 
     /// A cancelled or replaced dialog owns no completion, even for the same endpoint.
-    pub fn finish_pairing(
+    pub(crate) fn finish_pairing(
         &mut self,
         done: PairingCompletion,
         hosts: &mut [HostEntry],
-    ) -> Option<(String, ConnectTarget, Option<bool>)> {
+    ) -> Option<crate::connection::Attempt> {
         let modal = self.pairing_modal.as_mut()?;
         if !Arc::ptr_eq(&modal.pending.as_ref()?.0, &done.attempt.0) {
             return None;
@@ -502,10 +506,11 @@ impl AppUiState {
         host.pinned_fingerprint = Some(info.host_fingerprint_hex);
         host.credential_expires_at = info.expires_unix;
         host.last_ttl_choice = done.ttl;
-        Some((
+        Some(crate::connection::Attempt::new(
             modal.host_id,
             ConnectTarget::SpecificAddress(modal.address.id().to_owned()),
             modal.view_only_override,
+            modal.resume_prefs.unwrap_or_else(|| host.default_stream_prefs.clone()),
         ))
     }
 
@@ -519,13 +524,7 @@ impl AppUiState {
             self.custom_res_w = width.to_string();
             self.custom_res_h = height.to_string();
         }
-        if let pf_custom_client_core::DisplayModePref::ExistingMonitor { ref connector } =
-            host.default_stream_prefs.display_mode
-        {
-            self.monitor_connector_draft = connector.clone().unwrap_or_default();
-        } else {
-            self.monitor_connector_draft.clear();
-        }
+        self.monitors = Default::default();
     }
 
     pub fn select_easytier_profile(&mut self, profile: &EasyTierNetworkProfile) {
@@ -558,7 +557,7 @@ impl AppUiState {
             return true;
         }
         if self.connecting_modal.is_some() {
-            self.connecting_modal = None;
+            self.cancel_connect();
             return true;
         }
         if self.address_draft.is_some() {

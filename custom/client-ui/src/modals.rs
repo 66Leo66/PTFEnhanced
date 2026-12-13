@@ -98,7 +98,9 @@ fn render_connecting_modal(
                 .drag_to_scroll(true)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        if state.connection.picker.is_none() {
+                            ui.spinner();
+                        }
                         ui.add_space(4.0);
                         ui.vertical(|ui| {
                             ui.label(RichText::new(&modal.host_name).size(16.0).strong());
@@ -111,7 +113,10 @@ fn render_connecting_modal(
                     });
                     ui.add_space(12.0);
 
-                    for step in &modal.steps {
+                    if state.connection.picker.is_some() {
+                        crate::displays::prompt(ui, state, actions);
+                    }
+                    for step in modal.steps.iter().filter(|_| state.connection.picker.is_none()) {
                         let failed = step.failed_reason.is_some();
                         let (bg, fg, badge_icon, badge_txt) = if failed {
                             (
@@ -188,7 +193,7 @@ fn render_connecting_modal(
                         .clicked()
                         {
                             actions.push(UiAction::CancelConnect);
-                            state.connecting_modal = None;
+                            state.cancel_connect();
                         }
                     });
                 });

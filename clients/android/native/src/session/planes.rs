@@ -349,6 +349,20 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeStopVideo(
     })
 }
 
+/// Give late surface callbacks a quarter second after submission to confirm display.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeVideoReady(
+    _env: EnvUnowned,
+    _this: JObject,
+    handle: jlong,
+) -> jboolean {
+    jni_guard(false, || {
+        SESSIONS.get(handle).is_some_and(|h| {
+            h.stats.video_ready(std::time::Duration::from_millis(250))
+        })
+    })
+}
+
 /// A codec create or stop takes well under a second when the device's decoder service works.
 const DECODER_STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
