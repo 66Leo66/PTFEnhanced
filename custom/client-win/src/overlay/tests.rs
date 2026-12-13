@@ -26,8 +26,24 @@ fn telemetry_does_not_reveal_video_before_the_first_present() {
     );
     app.first_frame_presented();
     assert!(app.ui_state.overlay.connecting_stage.is_none());
+    app.ui_state.overlay.sidebar_open = true;
+    app.session_phase(SessionPhase::Reconnecting("retry"));
+    assert!(!app.ui_state.overlay.sidebar_open);
+    assert!(app.ui_state.wants_pointer_release());
+    assert_eq!(
+        app.ui_state.overlay.connecting_notice.as_deref(),
+        Some("retry")
+    );
+    let start = app.ui_state.overlay.stage_started_at;
+    assert!(start.is_some());
+    app.session_phase(SessionPhase::Reconnecting("again"));
+    assert_eq!(app.ui_state.overlay.stage_started_at, start);
     app.session_phase(SessionPhase::Streaming);
-    assert!(app.ui_state.overlay.connecting_stage.is_some());
+    assert!(app.ui_state.overlay.connecting_notice.is_none());
+    assert_eq!(
+        app.ui_state.overlay.connecting_stage,
+        Some(StreamConnectStage::WaitingFirstFrame)
+    );
     app.session_phase(SessionPhase::Ended(
         pf_client_core::connect::ConnectOutcome::Cancelled,
     ));

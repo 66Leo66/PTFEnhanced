@@ -724,7 +724,14 @@ impl Overlay for PtfEnhancedOverlay {
             SessionPhase::LaunchRefused(message) => {
                 self.ui_state.banner_error = Some(message.to_owned());
             }
-            SessionPhase::Reconnecting(_) => self.inputs = None,
+            SessionPhase::Reconnecting(reason) => {
+                self.inputs = None;
+                self.held_hotkey = None;
+                let overlay = &mut self.ui_state.overlay;
+                overlay.sidebar_open = false;
+                overlay.set_connecting_stage(Some(StreamConnectStage::EstablishingSession));
+                overlay.connecting_notice = Some(reason.to_owned());
+            }
             SessionPhase::AwaitingApproval => {}
         }
     }

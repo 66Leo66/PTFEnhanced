@@ -58,8 +58,9 @@ pub struct StreamOverlayState {
     pub host_supports_stream_policy: bool,
     /// Desktop fullscreen state mirrored from `pf-presenter`.
     pub is_fullscreen: bool,
-    /// Non-empty during the black-screen bring-up phase before the first decoded frame.
+    /// The first presented picture ends the wait on each connection.
     pub connecting_stage: Option<StreamConnectStage>,
+    pub connecting_notice: Option<String>,
     pub stage_started_at: Option<Instant>,
     /// Last rendered sidebar panel rect in logical dp (for mouse-vs-touch hit testing).
     pub last_sidebar_rect: Option<Rect>,
@@ -86,6 +87,7 @@ impl Default for StreamOverlayState {
             host_supports_stream_policy: true,
             is_fullscreen: false,
             connecting_stage: None,
+            connecting_notice: None,
             stage_started_at: None,
             last_sidebar_rect: None,
             last_dock_rect: None,
@@ -161,6 +163,7 @@ impl StreamOverlayState {
             self.stage_started_at = None;
         }
         self.connecting_stage = stage;
+        self.connecting_notice = None;
     }
 
     /// Top inset (dp) reserved above the video surface for the desktop windowed toolbar.
@@ -370,8 +373,9 @@ fn render_connecting_stage_card(
                             theme::PRIMARY_CONTAINER,
                             theme::ON_PRIMARY_CONTAINER,
                         );
+                        let notice = state.overlay.connecting_notice.as_deref();
                         ui.label(
-                            RichText::new(stage.label(lang))
+                            RichText::new(notice.unwrap_or_else(|| stage.label(lang)))
                                 .size(13.5)
                                 .strong()
                                 .color(theme::TEXT_PRIMARY),
