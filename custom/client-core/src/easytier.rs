@@ -1,8 +1,7 @@
 //! Strict `no-tun` EasyTier TOML sanitizer and on-demand warm-keepalive runtime manager.
 //!
-//! Enforces `flags.no_tun = true`, clears TUN IPv4/DHCP settings, isolates/disables conflicting
-//! local RPC portals, and dynamically injects a localhost UDP `[[port_forward]]` rule so
-//! `punktfunk-core` dials `127.0.0.1:<ephemeral_port>` with zero TUN drivers or `VpnService`.
+//! Keep the mesh address or request DHCP. Each stream dials a loopback UDP
+//! forward on the embedded network without changing host interfaces.
 
 use crate::model::EasyTierNetworkProfile;
 use anyhow::{anyhow, Context, Result};
@@ -98,6 +97,7 @@ pub struct SanitizedEasyTierConfig {
     pub remote_target: Option<String>,
     pub sanitized_toml: String,
     pub extracted_virtual_ip: Option<String>,
+    pub p2p_disabled: bool,
 }
 
 /// Bounded timing and stability thresholds for pre-stream EasyTier P2P warmup.
@@ -408,6 +408,7 @@ fn sanitize_easytier_toml_inner(
         remote_target,
         sanitized_toml,
         extracted_virtual_ip,
+        p2p_disabled,
     })
 }
 
@@ -680,7 +681,6 @@ async fn collect_easytier_telemetry(
         let mut max_loss: Option<f32> = None;
         let mut protos: BTreeSet<String> = BTreeSet::new();
         let mut has_active_direct = false;
-        let mut fallback_remote_label: Option<String> = None;
 
         if let Some(snap) = snap {
             for conn in &snap.conns {
@@ -699,13 +699,6 @@ async fn collect_easytier_telemetry(
                     if let Some(tunnel) = conn.tunnel.as_ref() {
                         if !tunnel.tunnel_type.is_empty() {
                             protos.insert(tunnel.tunnel_type.to_ascii_uppercase());
-                        }
-                        if fallback_remote_label.is_none() {
-                            if let Some(remote) = tunnel.remote_addr.as_ref() {
-                                if !remote.url.is_empty() {
-                                    fallback_remote_label = Some(remote.url.clone());
-                                }
-                            }
                         }
                     }
                 }
@@ -735,7 +728,6 @@ async fn collect_easytier_telemetry(
         let hostname = route
             .map(|r| r.hostname.trim().to_string())
             .filter(|h| !h.is_empty())
-            .or(fallback_remote_label)
             .unwrap_or_else(|| format!("peer-{pid}"));
 
         let nat_type = route
@@ -1067,6 +1059,7 @@ struct ManagedSlot {
     instance: Box<dyn RunningInstance>,
     raw_toml: String,
     active_sessions: usize,
+    p2p_disabled: bool,
     manual_warm: bool,
     idle_since: Option<Instant>,
     forwards: HashMap<(String, u16), SocketAddr>,
@@ -1159,13 +1152,16 @@ impl EasyTierManager {
 
         let sanitized = sanitize_easytier_toml_for_warmup(profile)?;
         let instance = self.backend.start(&sanitized)?;
-        let _ = instance.trigger_p2p(None);
+        if !sanitized.p2p_disabled {
+            let _ = instance.trigger_p2p(None);
+        }
         let mut slots = self.slots.lock().unwrap();
         slots.insert(
             profile.id.clone(),
             ManagedSlot {
                 instance,
                 raw_toml: profile.raw_toml.clone(),
+                p2p_disabled: sanitized.p2p_disabled,
                 active_sessions: 0,
                 manual_warm: true,
                 idle_since: None,
@@ -1182,11 +1178,14 @@ impl EasyTierManager {
         let slot = slots
             .get(et_net_id)
             .ok_or_else(|| anyhow!("EasyTier profile '{et_net_id}' is not running"))?;
+        if slot.p2p_disabled {
+            return Ok(0);
+        }
         slot.instance.trigger_p2p(target_ip)
     }
 
-    /// Trigger lazy P2P for `target_ip` and wait within bounded limits for a relay→P2P switch
-    /// and initial ping/loss spike to settle before opening the video stream.
+    /// Give a direct route time to settle. A relay-only profile is ready
+    /// as soon as its destination is reachable.
     pub fn stabilize_target_peer<F>(
         &self,
         et_net_id: &str,
@@ -1212,17 +1211,18 @@ impl EasyTierManager {
             }
 
             let now = Instant::now();
-            let snapshot = {
+            let (snapshot, p2p_disabled) = {
                 let slots = self.slots.lock().unwrap();
                 let Some(slot) = slots.get(et_net_id) else {
                     return P2pStabilizeOutcome::TelemetryUnavailable;
                 };
-                if last_trigger.is_none_or(|t| now.saturating_duration_since(t) >= cfg.trigger_interval)
+                if !slot.p2p_disabled
+                    && last_trigger.is_none_or(|t| now.saturating_duration_since(t) >= cfg.trigger_interval)
                 {
                     let _ = slot.instance.trigger_p2p(Some(ipv4));
                     last_trigger = Some(now);
                 }
-                slot.instance.refresh_telemetry()
+                (slot.instance.refresh_telemetry(), slot.p2p_disabled)
             };
 
             let Some(tel) = snapshot else {
@@ -1234,6 +1234,9 @@ impl EasyTierManager {
                 .iter()
                 .find(|p| p.mesh_ipv4.as_deref() == Some(target_ip.trim()));
 
+            if p2p_disabled && peer.is_some_and(|p| !p.is_p2p) {
+                return P2pStabilizeOutcome::RelayFallback;
+            }
             match tracker.observe(now, started, &tel.local_nat_type, peer, cfg) {
                 StabilityDecision::AlreadyStableP2p { proto, rtt_ms } => {
                     return P2pStabilizeOutcome::AlreadyStableP2p { proto, rtt_ms };
@@ -1379,6 +1382,7 @@ impl EasyTierManager {
             ManagedSlot {
                 instance,
                 raw_toml: profile.raw_toml.clone(),
+                p2p_disabled: sanitized.p2p_disabled,
                 active_sessions: 1,
                 manual_warm: preserve_manual_warm,
                 idle_since: None,
@@ -1820,6 +1824,8 @@ disable_rpc_portal = true
             ..base.clone()
         };
         let out_dis = sanitize_easytier_toml_for_warmup(&disabled).unwrap();
+        assert!(out_dis.p2p_disabled);
+        assert!(!out.p2p_disabled);
         let parsed_dis: toml::Table = toml::from_str(&out_dis.sanitized_toml).unwrap();
         assert!(!parsed_dis["flags"]
             .as_table()

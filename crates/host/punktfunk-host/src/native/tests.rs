@@ -1086,6 +1086,26 @@ fn a_punktfunk_2_session_streams_end_to_end() {
     host.join().unwrap().unwrap();
 }
 
+/// Video fits the tunnel from the first frame, even when both sockets are on loopback.
+#[test]
+fn a_tunnel_limit_reaches_the_first_video_frame() {
+    let _registry = crate::session_status::tests::registry_lock();
+    let _serial = SESSION_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mtu = punktfunk_core::quic::EASYTIER_DEFAULT_WIRE_MTU;
+    let (client, host) = synthetic_session(19893, Punktfunk1Source::Synthetic, |p| {
+        punktfunk_core::client::ConnectParams {
+            max_wire_mtu: Some(mtu),
+            ..p
+        }
+    });
+    let frame = client.next_frame(HANG);
+    let payload = usize::from(client.shard_payload);
+    drop(client);
+    host.join().unwrap().unwrap();
+    assert!(frame.is_ok(), "the client receives video");
+    assert!(punktfunk_core::config::sealed_datagram_bytes(payload) + 28 <= usize::from(mtu));
+}
+
 /// A `Start` that asks for probes only gets a session that serves every probe in full,
 /// back to back, and shows no video: nothing was built to show.
 #[test]

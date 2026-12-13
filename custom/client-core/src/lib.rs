@@ -4,6 +4,7 @@
 //! `no-tun` EasyTier TOML sanitization and lifecycle management, and sequential failover
 //! with immediate stop-on-auth-error semantics.
 
+pub mod benchmark;
 pub mod displays;
 pub mod easytier;
 pub mod failover;

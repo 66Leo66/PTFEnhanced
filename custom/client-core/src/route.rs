@@ -18,6 +18,17 @@ pub struct Forward {
     lease: PortForwardLease,
 }
 
+impl Forward {
+    pub(crate) fn direct_peer(&self) -> Option<bool> {
+        let snapshot = self.manager.telemetry(&self.lease.et_net_id)?;
+        snapshot
+            .peers
+            .iter()
+            .find(|p| p.mesh_ipv4.as_deref() == Some(&self.lease.remote_et_ip))
+            .map(|p| p.is_p2p)
+    }
+}
+
 impl Drop for Forward {
     fn drop(&mut self) {
         self.manager.release_session(&self.lease.et_net_id);

@@ -40,7 +40,7 @@ impl Attempt {
 
 struct Active {
     host_id: String,
-    address_id: String,
+    path: crate::network::Path,
     _forward: Option<Forward>,
 }
 
@@ -52,6 +52,16 @@ pub(crate) struct Connections {
     pub choice: Option<DisplayModePref>,
     active: Option<Active>,
     switch: bool,
+}
+
+impl Connections {
+    pub fn path(&self) -> Option<&crate::network::Path> {
+        self.active.as_ref().map(|a| &a.path)
+    }
+
+    pub fn path_mut(&mut self) -> Option<&mut crate::network::Path> {
+        self.active.as_mut().map(|a| &mut a.path)
+    }
 }
 
 #[derive(Default)]
@@ -80,6 +90,9 @@ impl MonitorList {
 
 impl AppUiState {
     pub fn refresh_displays(&mut self, store: &ClientStore, orch: &Arc<FailoverOrchestrator>) {
+        if self.testing_address() {
+            return;
+        }
         if self.connection.picker.is_some() {
             if let Some(attempt) = self.connection.attempt.take() {
                 self.probe(store, orch, attempt);
@@ -154,6 +167,7 @@ impl AppUiState {
 
     fn probe(&mut self, store: &ClientStore, orch: &Arc<FailoverOrchestrator>, attempt: Attempt) {
         self.cancel_connect();
+        self.benchmark = None;
         self.monitors = MonitorList::Idle;
         let Some(host) = store.host(&attempt.host_id) else {
             return;
@@ -196,14 +210,21 @@ impl AppUiState {
     }
 
     pub fn checking_route(&self) -> bool {
-        self.connection.probe.is_some() || matches!(self.monitors, MonitorList::Loading(_))
+        self.testing_address()
+            || self.connection.probe.is_some()
+            || matches!(self.monitors, MonitorList::Loading(_))
     }
 
     /// Only the current receiver can open a pairing dialog, a picker or a stream.
-    pub fn poll_connection(&mut self, store: &ClientStore) -> Option<Launch> {
+    pub fn poll_connection(
+        &mut self,
+        store: &ClientStore,
+        orch: &FailoverOrchestrator,
+    ) -> Option<Launch> {
         if self.selected_host_id.is_none() {
             self.monitors = MonitorList::Idle;
         }
+        self.poll_benchmark(store);
         self.monitors.update();
         if let Some(choice) = self.connection.choice.take() {
             return self.launch_choice(choice);
@@ -271,7 +292,23 @@ impl AppUiState {
                     error_message: (!message.is_empty()).then_some(message),
                 });
             }
-            ProbeEvent::Failed(reason) => self.banner_error = Some(reason),
+            ProbeEvent::Failed(reason) => {
+                self.banner_error =
+                    Some(
+                        if let Some(addr) = modal.steps.last().and_then(|step| {
+                            host.addresses.iter().find(|a| a.id() == step.address_id)
+                        }) {
+                            let mtu = addr
+                                .is_easytier()
+                                .then(|| store.data().settings.clamped_easytier_mtu());
+                            let mut path = crate::network::Path::new(addr.clone(), mtu);
+                            path.refresh(&|id| orch.easytier().telemetry(id));
+                            path.access_failure(self.active_lang, &reason)
+                        } else {
+                            reason
+                        },
+                    );
+            }
             ProbeEvent::Progress(_) => unreachable!(),
         }
         self.cancel_connect();
@@ -284,11 +321,19 @@ impl AppUiState {
             return None;
         }
         let Route {
-            launch, forward, ..
+            mut launch,
+            forward,
+            ..
         } = *self.connection.picker.take()?;
+        if let pf_custom_client_core::HostAddress::Direct { host, .. } = &launch.address {
+            launch.route_label = format!(
+                "{} · {host}",
+                self.active_lang.message(m::enhanced_path_direct)
+            );
+        }
         self.connection.active = Some(Active {
             host_id: modal.host_id.clone(),
-            address_id: launch.address.id().to_owned(),
+            path: crate::network::Path::new(launch.address.clone(), launch.wire_mtu_cap),
             _forward: forward,
         });
         self.cancel_connect();
@@ -328,7 +373,7 @@ impl AppUiState {
         prefs.display_mode = DisplayModePref::AskEachTime;
         Some(Attempt::new(
             active.host_id,
-            ConnectTarget::SpecificAddress(active.address_id),
+            ConnectTarget::SpecificAddress(active.path.address.id().to_string()),
             Some(prefs.view_only),
             prefs,
         ))
@@ -387,6 +432,25 @@ pub(crate) mod tests {
         DisplayModePref::ExistingMonitor {
             connector: Some(id.into()),
         }
+    }
+
+    #[test]
+    fn an_interrupted_route_names_the_address_stage_and_last_measurement() {
+        let mut app = waiting(&StreamPrefs::default());
+        app.overlay.telemetry.bitrate_mbps = 60.0;
+        app.launch_choice(monitor("DP-1")).unwrap();
+        assert_eq!(app.overlay.telemetry.bitrate_mbps, 0.0);
+        app.overlay
+            .set_connecting_stage(Some(StreamConnectStage::WaitingFirstFrame));
+        let message = app.stream_failure("disconnected");
+        assert!(message.contains("192.168.1.2:9777"));
+        assert!(message.contains(m::enhanced_path_check_video()));
+        app.overlay.telemetry.bitrate_mbps = 4.0;
+        assert!(app
+            .stream_failure("disconnected")
+            .contains(m::enhanced_path_check_display()));
+        app.finish_route();
+        assert_eq!(app.stream_failure("disconnected"), "disconnected");
     }
 
     #[test]

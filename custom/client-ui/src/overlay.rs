@@ -124,6 +124,7 @@ impl StreamOverlayState {
 
     pub fn begin_stream(&mut self, prefs: StreamPrefs) {
         self.live_prefs = prefs;
+        self.telemetry = StreamHudTelemetry { drs_scale_pct: 100, ..Default::default() };
         self.mic_error = None;
         self.clipboard_error = false;
     }
@@ -226,7 +227,7 @@ fn render_desktop_window_bar(
                         .color(theme::TEXT_PRIMARY),
                 );
                 if !t.route_label.is_empty() {
-                    let route_icon = if t.route_label.contains("EasyTier") {
+                    let route_icon = if state.connection.path().is_some_and(|p| p.address.is_easytier()) {
                         "◈"
                     } else {
                         "⚡"
@@ -373,6 +374,12 @@ fn render_connecting_stage_card(
                         .size(11.5)
                         .color(theme::TEXT_MUTED),
                     );
+                    if elapsed_secs >= 8.0 {
+                        if let Some(path) = state.connection.path() {
+                            let hint = path.advice(lang, Some(stage), &state.overlay.telemetry);
+                            ui.add(egui::Label::new(RichText::new(hint).size(12.5).color(theme::WARNING_FG)).wrap());
+                        }
+                    }
                     ui.add_space(12.0);
                     if icon_text_button(
                         ui,
@@ -747,6 +754,8 @@ fn render_slide_over_sidebar(
                     ui.label(RichText::new(hint).size(11.5).color(theme::TEXT_MUTED));
                     ui.separator();
                 }
+
+                crate::network::sidebar(ui, state);
 
                 // Network & Quality
                 ui.label(
