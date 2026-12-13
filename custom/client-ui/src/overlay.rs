@@ -45,6 +45,7 @@ pub struct StreamHudTelemetry {
 pub struct StreamOverlayState {
     pub sidebar_open: bool,
     pub sidebar_tab: SidebarTab,
+    pub(crate) keyboard: crate::keyboard::Keyboard,
     pub dock_edge: DockEdge,
     /// Normalized vertical center (`0.08..=0.92`) along the anchored edge.
     pub dock_y_ratio: f32,
@@ -71,6 +72,7 @@ impl Default for StreamOverlayState {
         Self {
             sidebar_open: false,
             sidebar_tab: SidebarTab::default(),
+            keyboard: Default::default(),
             dock_edge: DockEdge::Right,
             dock_y_ratio: 0.25,
             last_dock_interaction: Instant::now(),
@@ -125,6 +127,7 @@ impl StreamOverlayState {
 
     pub fn begin_stream(&mut self, prefs: StreamPrefs) {
         self.sidebar_tab = SidebarTab::default();
+        self.keyboard.close();
         self.live_prefs = prefs;
         self.telemetry = StreamHudTelemetry { drs_scale_pct: 100, ..Default::default() };
         self.mic_error = None;
@@ -145,6 +148,7 @@ impl StreamOverlayState {
     }
 
     pub fn toggle_sidebar(&mut self) -> bool {
+        self.keyboard.close();
         self.sidebar_open = !self.sidebar_open;
         self.last_dock_interaction = Instant::now();
         self.sidebar_open
@@ -185,9 +189,16 @@ pub fn render_stream_overlay(
         render_connecting_stage_card(ctx, state, top_bar_h, actions);
     }
 
+    if state.overlay.live_prefs.view_only || state.overlay.connecting_stage.is_some() {
+        state.overlay.keyboard.close();
+    }
     if state.overlay.sidebar_open {
         state.overlay.last_dock_rect = None;
-        crate::sidebar::render(ctx, state, top_bar_h, actions);
+        if state.overlay.keyboard.visible() {
+            crate::keyboard::render(ctx, state, top_bar_h, actions);
+        } else {
+            crate::sidebar::render(ctx, state, actions);
+        }
     } else {
         state.overlay.last_sidebar_rect = None;
         // Desktop windowed mode places the Menu button outside the stream in the top bar;

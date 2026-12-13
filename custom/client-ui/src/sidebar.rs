@@ -4,10 +4,10 @@ use crate::launcher::{render_live_video, render_mouse_mode_controls, render_touc
 use crate::widgets::{
     icon_text_button, icon_toggle_row, sidebar_action_button, status_badge, ButtonTone,
 };
-use crate::{theme, AppUiState, DockEdge, Lang, PlatformKind, SpecialKeyCombo, UiAction};
+use crate::{theme, AppUiState, DockEdge, Lang, PlatformKind, UiAction};
 use egui::{
-    pos2, vec2, Align2, Color32, FontId, Frame, Margin, Order, Pos2, Rect, RichText, ScrollArea,
-    Sense, Stroke, Ui, WidgetInfo, WidgetType,
+    pos2, vec2, Align2, Color32, FontId, Frame, Margin, Pos2, Rect, RichText, ScrollArea, Sense,
+    Stroke, Ui, WidgetInfo, WidgetType,
 };
 use pf_custom_client_core::StatsHudMode;
 use pf_l10n::{client as m, common};
@@ -231,11 +231,10 @@ fn quick(ui: &mut Ui, state: &mut AppUiState, actions: &mut Vec<UiAction>) {
             .wrap(),
         );
     }
-    if state.platform.is_mobile() {
-        ui.add_enabled_ui(!prefs.view_only, |ui| {
-            system_keyboard(ui, lang, actions);
-        });
-    } else {
+    ui.add_enabled_ui(!prefs.view_only, |ui| {
+        keyboards(ui, lang, state.platform, &mut overlay.keyboard, actions);
+    });
+    if !state.platform.is_mobile() {
         let label = if overlay.is_fullscreen {
             m::enhanced_sidebar_window
         } else {
@@ -290,40 +289,67 @@ fn quick(ui: &mut Ui, state: &mut AppUiState, actions: &mut Vec<UiAction>) {
     });
 }
 
-fn system_keyboard(ui: &mut Ui, lang: Lang, actions: &mut Vec<UiAction>) {
+fn keyboards(
+    ui: &mut Ui,
+    lang: Lang,
+    platform: PlatformKind,
+    keyboard: &mut crate::keyboard::Keyboard,
+    actions: &mut Vec<UiAction>,
+) {
+    if platform.is_mobile() {
+        let btn = sidebar_action_button(
+            ui,
+            "⌨",
+            lang.message(m::enhanced_sidebar_system_keys),
+            ButtonTone::Secondary,
+        );
+        if btn.clicked() {
+            actions.push(UiAction::ToggleSoftKeyboard);
+        }
+    }
     if sidebar_action_button(
         ui,
         "⌨",
-        lang.message(m::enhanced_sidebar_system_keys),
+        lang.message(m::enhanced_pc_keys),
         ButtonTone::Secondary,
     )
     .clicked()
     {
-        actions.push(UiAction::ToggleSoftKeyboard);
+        keyboard.open();
+        if platform.is_mobile() {
+            actions.push(UiAction::HideSoftKeyboard);
+        }
+        ui.ctx().request_repaint();
     }
 }
 
 fn input(ui: &mut Ui, state: &mut AppUiState, actions: &mut Vec<UiAction>) {
     let lang = state.active_lang;
     let prefs = &mut state.overlay.live_prefs;
-    if state.platform.is_mobile() {
-        ui.add_enabled_ui(!prefs.view_only, |ui| {
-            system_keyboard(ui, lang, actions);
-            ui.strong(lang.message(m::player_shortcuts));
-            ui.horizontal_wrapped(|ui| {
-                for (combo, icon, label) in [
-                    (SpecialKeyCombo::Esc, "⎋", "Esc"),
-                    (SpecialKeyCombo::Win, "⊞", "Win"),
-                    (SpecialKeyCombo::AltTab, "⇄", "Alt+Tab"),
-                    (SpecialKeyCombo::CtrlAltDel, "🛡", "Ctrl+Alt+Del"),
-                ] {
-                    if icon_text_button(ui, icon, label, ButtonTone::Secondary).clicked() {
-                        actions.push(UiAction::SendSpecialKey(combo));
-                    }
+    ui.add_enabled_ui(!prefs.view_only, |ui| {
+        keyboards(
+            ui,
+            lang,
+            state.platform,
+            &mut state.overlay.keyboard,
+            actions,
+        );
+        ui.strong(lang.message(m::player_shortcuts));
+        ui.horizontal_wrapped(|ui| {
+            for (vks, icon, label) in [
+                (&[0x1B][..], "⎋", "Esc"),
+                (&[0x5B], "⊞", "Win"),
+                (&[0x12, 0x09], "⇄", "Alt+Tab"),
+                (&[0x11, 0x12, 0x2E], "🛡", "Ctrl+Alt+Del"),
+            ] {
+                if icon_text_button(ui, icon, label, ButtonTone::Secondary).clicked() {
+                    actions.push(UiAction::SendChord(vks.to_vec()));
                 }
-            });
+            }
         });
-        ui.separator();
+    });
+    ui.separator();
+    if state.platform.is_mobile() {
         if render_touch_mode_controls(ui, lang, prefs) {
             actions.push(UiAction::SetTouchMode(prefs.touch_mode));
         }
@@ -438,12 +464,7 @@ fn stats(ui: &mut Ui, state: &mut AppUiState, actions: &mut Vec<UiAction>) {
     crate::network::sidebar(ui, state);
 }
 
-pub(crate) fn render(
-    ctx: &egui::Context,
-    state: &mut AppUiState,
-    top_bar_h: f32,
-    actions: &mut Vec<UiAction>,
-) {
+pub(crate) fn render(ctx: &egui::Context, state: &mut AppUiState, actions: &mut Vec<UiAction>) {
     let screen = ctx.screen_rect();
     let insets = state.safe_insets;
     let left = state.overlay.dock_edge == DockEdge::Left;
@@ -493,31 +514,19 @@ pub(crate) fn render(
                 });
         });
 
-    let sidebar_rect = side_resp.response.rect;
-    state.overlay.last_sidebar_rect = Some(sidebar_rect);
+    state.overlay.last_sidebar_rect = Some(side_resp.response.rect);
+    backdrop(ctx, state, actions);
+}
 
-    // Click/tap outside the sidebar panel closes it (does not overlap the sidebar or desktop top bar).
-    let backdrop_rect = match state.overlay.dock_edge {
-        DockEdge::Left => Rect::from_min_max(
-            Pos2::new(sidebar_rect.right(), screen.top() + top_bar_h),
-            screen.max,
-        ),
-        DockEdge::Right => Rect::from_min_max(
-            Pos2::new(screen.left(), screen.top() + top_bar_h),
-            Pos2::new(sidebar_rect.left(), screen.bottom()),
-        ),
-    };
-    if backdrop_rect.width() > 4.0 && backdrop_rect.height() > 4.0 {
-        egui::Area::new("ptfenhanced_sidebar_backdrop".into())
-            .order(Order::Background)
-            .fixed_pos(backdrop_rect.min)
-            .movable(false)
-            .show(ctx, |ui| {
-                let (_, resp) = ui.allocate_exact_size(backdrop_rect.size(), Sense::click());
-                if resp.clicked() && state.overlay.sidebar_open {
-                    actions.push(UiAction::SidebarToggled(state.overlay.toggle_sidebar()));
-                    ctx.request_repaint();
-                }
-            });
-    }
+// Use the space left by this frame's panels. A floating area can still own its previous bounds.
+pub(crate) fn backdrop(ctx: &egui::Context, state: &mut AppUiState, actions: &mut Vec<UiAction>) {
+    egui::CentralPanel::default()
+        .frame(Frame::NONE)
+        .show(ctx, |ui| {
+            let resp = ui.interact(ui.max_rect(), ui.id().with("dismiss"), Sense::click());
+            if resp.clicked() && state.overlay.sidebar_open {
+                actions.push(UiAction::SidebarToggled(state.overlay.toggle_sidebar()));
+                ctx.request_repaint();
+            }
+        });
 }

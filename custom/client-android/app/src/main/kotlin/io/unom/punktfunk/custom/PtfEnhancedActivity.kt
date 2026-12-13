@@ -1263,33 +1263,14 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         return false
     }
 
-    private fun sendSpecialCombo(combo: String) {
+    private fun sendChord(keys: JSONArray?) {
         val h = sessionHandle
-        if (h == 0L || viewOnlyMode) return
-        when (combo) {
-            "esc" -> {
-                NativeBridge.nativeSendKey(h, 0x1B, true, 0)
-                NativeBridge.nativeSendKey(h, 0x1B, false, 0)
-            }
-            "win" -> {
-                NativeBridge.nativeSendKey(h, 0x5B, true, 0)
-                NativeBridge.nativeSendKey(h, 0x5B, false, 0)
-            }
-            "alt_tab" -> {
-                NativeBridge.nativeSendKey(h, 0x12, true, 0)
-                NativeBridge.nativeSendKey(h, 0x09, true, 0)
-                NativeBridge.nativeSendKey(h, 0x09, false, 0)
-                NativeBridge.nativeSendKey(h, 0x12, false, 0)
-            }
-            "ctrl_alt_del" -> {
-                NativeBridge.nativeSendKey(h, 0x11, true, 0)
-                NativeBridge.nativeSendKey(h, 0x12, true, 0)
-                NativeBridge.nativeSendKey(h, 0x2E, true, 0)
-                NativeBridge.nativeSendKey(h, 0x2E, false, 0)
-                NativeBridge.nativeSendKey(h, 0x12, false, 0)
-                NativeBridge.nativeSendKey(h, 0x11, false, 0)
-            }
-        }
+        if (!streamingForeground || h == 0L || viewOnlyMode || keys == null) return
+        if (keys.length() !in 1..9) return
+        val vks = IntArray(keys.length()) { keys.optInt(it) }
+        if (vks.any { it !in 1..254 }) return
+        for (vk in vks) NativeBridge.nativeSendKey(h, vk, true, 0)
+        for (i in vks.indices.reversed()) NativeBridge.nativeSendKey(h, vks[i], false, 0)
     }
 
     private fun handleUiActions(actionsJson: String) {
@@ -1322,7 +1303,8 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 }
                 "set_keyboard_access" -> keyboardAccess.choose(obj.optBoolean("enabled"))
                 "toggle_soft_keyboard" -> overlayView.showSoftKeyboard(forStream = true)
-                "send_special_key" -> sendSpecialCombo(obj.optString("combo"))
+                "hide_soft_keyboard" -> overlayView.hideSoftKeyboard()
+                "send_chord" -> sendChord(obj.optJSONArray("vks"))
                 "update_stream_policy" -> {
                     val h = sessionHandle
                     if (h != 0L) {

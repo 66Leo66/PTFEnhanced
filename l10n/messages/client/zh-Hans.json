@@ -90,5 +90,10 @@
 	"player_shortcuts": "快捷键",
 	"player_bitrate_kbps": "码率",
 	"player_bitrate_kbps_automatic": "自动",
-	"player_bitrate_kbps_fixed": "固定"
+	"player_bitrate_kbps_fixed": "固定",
+	"enhanced_pc_keys": "电脑键盘",
+	"enhanced_pc_keys_hint": "先选修饰键，再按目标键。",
+	"enhanced_pc_keys_clear": "清除",
+	"enhanced_pc_keys_selected": "已选修饰键",
+	"enhanced_pc_keys_layout": "美式布局"
 }

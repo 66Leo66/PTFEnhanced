@@ -39,15 +39,6 @@ pub enum ActiveTab {
     Settings,
 }
 
-/// One-tap desktop key combos exposed in the Android in-stream sidebar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpecialKeyCombo {
-    Esc,
-    Win,
-    AltTab,
-    CtrlAltDel,
-}
-
 /// Bring-up stage displayed during the black-screen phase before the first decoded video frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamConnectStage {
@@ -362,7 +353,8 @@ pub enum UiAction {
     ToggleFullscreen,
     SetFullscreen(bool),
     ToggleSoftKeyboard,
-    SendSpecialKey(SpecialKeyCombo),
+    HideSoftKeyboard,
+    SendChord(Vec<u8>),
     ReleaseMouse,
     DisconnectStream,
 }

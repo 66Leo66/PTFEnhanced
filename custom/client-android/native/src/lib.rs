@@ -15,7 +15,7 @@ use pf_custom_client_core::{
 use pf_custom_client_ui::{
     apply_mobile_metrics, apply_ptfenhanced_theme, fonts, render_ui, AppUiState, AppUpdatePhase,
     PairingCompletion, PairingMethod, PairingModalState,
-    PlatformKind, SafeInsets, SpecialKeyCombo, StreamConnectStage, StreamHudTelemetry, UiAction,
+    PlatformKind, SafeInsets, StreamConnectStage, StreamHudTelemetry, UiAction,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -73,8 +73,9 @@ pub enum AndroidUiBridgeAction {
         enabled: bool,
     },
     ToggleSoftKeyboard,
-    SendSpecialKey {
-        combo: &'static str,
+    HideSoftKeyboard,
+    SendChord {
+        vks: Vec<u8>,
     },
     UpdateStreamPolicy {
         max_fps: u32,
@@ -807,15 +808,13 @@ impl AndroidCustomRuntime {
                 UiAction::ToggleSoftKeyboard => {
                     bridge_actions.push(AndroidUiBridgeAction::ToggleSoftKeyboard)
                 }
-                UiAction::SendSpecialKey(combo) => {
-                    bridge_actions.push(AndroidUiBridgeAction::SendSpecialKey {
-                        combo: match combo {
-                            SpecialKeyCombo::Esc => "esc",
-                            SpecialKeyCombo::Win => "win",
-                            SpecialKeyCombo::AltTab => "alt_tab",
-                            SpecialKeyCombo::CtrlAltDel => "ctrl_alt_del",
-                        },
-                    });
+                UiAction::HideSoftKeyboard => {
+                    bridge_actions.push(AndroidUiBridgeAction::HideSoftKeyboard);
+                }
+                UiAction::SendChord(vks) => {
+                    if self.ui_state.in_stream && !self.ui_state.overlay.live_prefs.view_only {
+                        bridge_actions.push(AndroidUiBridgeAction::SendChord { vks });
+                    }
                 }
                 UiAction::UpdateLiveStreamPrefs(prefs) => {
                     let p = prefs.to_wire_policy();
@@ -1458,7 +1457,17 @@ mod tests {
             AndroidCustomRuntime::open_with_locale(dir.clone(), Some("Tab"), Some("zh-CN"))
                 .unwrap();
 
+        let keys = || UiAction::SendChord(vec![0xA2, 0xA0, 0x24]);
+        assert!(rt.process_actions(vec![keys()]).is_empty());
         rt.set_in_stream(true, "Desk", "Direct");
+        rt.ui_state.overlay.live_prefs.view_only = true;
+        assert!(rt.process_actions(vec![keys()]).is_empty());
+        rt.ui_state.overlay.live_prefs.view_only = false;
+        let actions = rt.process_actions(vec![UiAction::HideSoftKeyboard, keys()]);
+        assert_eq!(
+            serde_json::to_value(actions).unwrap(),
+            serde_json::json!([{"type": "hide_soft_keyboard"}, {"type": "send_chord", "vks": [162, 160, 36]}])
+        );
         rt.set_stream_stage(4);
         rt.update_telemetry(StreamHudTelemetry {
             fps: 60,

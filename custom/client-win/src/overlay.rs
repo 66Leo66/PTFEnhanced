@@ -487,7 +487,14 @@ impl PtfEnhancedOverlay {
                 | UiAction::OpenAndroidAccessibilitySettings
                 | UiAction::SetAndroidKeyboardAccess(_)
                 | UiAction::ToggleSoftKeyboard
-                | UiAction::SendSpecialKey(_) => {}
+                | UiAction::HideSoftKeyboard => {}
+                UiAction::SendChord(vks) => {
+                    if self.ui_state.in_stream && !self.ui_state.overlay.live_prefs.view_only {
+                        if let Some(inputs) = &self.inputs {
+                            inputs.chord(&vks);
+                        }
+                    }
+                }
             }
         }
     }

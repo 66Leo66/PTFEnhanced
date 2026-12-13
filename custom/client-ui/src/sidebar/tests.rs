@@ -186,3 +186,98 @@ fn scrolling_video_keeps_quick_controls_and_header_in_place() {
     menu.frame(vec![]);
     assert!(menu.label("View only").top() > tab.bottom());
 }
+
+#[test]
+fn pc_keyboard_routes_navigation_shortcuts_and_preserves_the_ime() {
+    for platform in [
+        PlatformKind::Android,
+        PlatformKind::Ios,
+        PlatformKind::Desktop,
+    ] {
+        let mut menu = Menu::new(platform, vec2(840.0, 390.0));
+        menu.state.safe_insets = SafeInsets {
+            left: 46.0,
+            right: 46.0,
+            bottom: 20.0,
+            top: 0.0,
+        };
+        if platform.is_mobile() {
+            assert!(matches!(
+                menu.click("System keyboard").as_slice(),
+                [UiAction::ToggleSoftKeyboard]
+            ));
+        }
+        let open = menu.click("PC keyboard");
+        if platform.is_mobile() {
+            assert!(matches!(open.as_slice(), [UiAction::HideSoftKeyboard]));
+        } else {
+            assert!(open.is_empty());
+        }
+        assert!(menu.click("Ctrl").is_empty());
+        assert!(menu.click("Alt").is_empty());
+        assert!(
+            matches!(menu.click("Del").as_slice(), [UiAction::SendChord(v)] if v == &[0xA2,0xA4,0x2E])
+        );
+        assert!(matches!(menu.click("Home").as_slice(), [UiAction::SendChord(v)] if v == &[0x24]));
+        assert!(menu.click("Shift").is_empty());
+        assert!(
+            matches!(menu.click("!").as_slice(), [UiAction::SendChord(v)] if v == &[0xA0,b'1'])
+        );
+        assert!(menu.click("Win").is_empty());
+        assert!(matches!(menu.click("Send").as_slice(), [UiAction::SendChord(v)] if v == &[0x5B]));
+        assert!(menu.click("Ctrl").is_empty());
+        assert!(menu.click("Clear").is_empty());
+        assert!(matches!(menu.click("↓").as_slice(), [UiAction::SendChord(v)] if v == &[0x28]));
+        assert!(menu.click("Alt").is_empty());
+        menu.state.handle_back();
+        assert!(!menu.state.overlay.keyboard.visible());
+        menu.state.handle_back();
+        menu.frame(vec![]);
+        menu.click("PC keyboard");
+        assert!(matches!(menu.click("Tab").as_slice(), [UiAction::SendChord(v)] if v == &[0x09]));
+        menu.state.overlay.live_prefs.view_only = true;
+        assert!(menu.frame(vec![]).is_empty());
+        assert!(!menu.state.overlay.keyboard.visible());
+        assert!(menu.click("PC keyboard").is_empty());
+    }
+}
+
+#[test]
+fn scrolling_a_narrow_keyboard_cannot_send_the_key_under_the_drag() {
+    let mut menu = Menu::new(PlatformKind::Android, vec2(320.0, 620.0));
+    menu.click("PC keyboard");
+    menu.frame(vec![]);
+    menu.frame(vec![]);
+    let start = menu.label("F6").center();
+    let end = start - vec2(193.0, 0.0);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    assert!(menu
+        .frame(vec![Event::PointerMoved(start), button(start, true)])
+        .is_empty());
+    for i in 1..=6 {
+        assert!(menu
+            .frame(vec![Event::PointerMoved(start.lerp(end, i as f32 / 6.0))])
+            .is_empty());
+    }
+    assert!(menu.frame(vec![button(end, false)]).is_empty());
+    for _ in 0..30 {
+        menu.frame(vec![]);
+    }
+    assert!(
+        menu.labels.iter().any(|(text, _)| text == "F12"),
+        "{:?}",
+        menu.labels
+    );
+    let above = pos2(100.0, 50.0);
+    menu.frame(vec![Event::PointerMoved(above), button(above, true)]);
+    assert!(matches!(
+        menu.frame(vec![button(above, false)]).as_slice(),
+        [UiAction::SidebarToggled(false)]
+    ));
+    assert!(!menu.state.overlay.keyboard.visible());
+}

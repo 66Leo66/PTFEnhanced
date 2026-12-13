@@ -5,6 +5,7 @@ mod connection;
 mod displays;
 pub mod fonts;
 pub mod i18n;
+mod keyboard;
 pub mod launcher;
 pub mod modals;
 mod network;
@@ -20,7 +21,7 @@ pub use overlay::{DockEdge, StreamHudTelemetry, StreamOverlayState, DESKTOP_TOP_
 pub use sidebar::SidebarTab;
 pub use state::{
     ActiveTab, AppUiState, AppUpdatePhase, AppUpdateState, ConnectingModalState, PairingCompletion,
-    PairingMethod, PairingModalState, PlatformKind, SafeInsets, SettingsFormDraft, SpecialKeyCombo,
+    PairingMethod, PairingModalState, PlatformKind, SafeInsets, SettingsFormDraft,
     StreamConnectStage, UiAction,
 };
 pub use theme::{apply_mobile_metrics, apply_ptfenhanced_theme};

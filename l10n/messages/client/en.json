@@ -1469,5 +1469,10 @@
 	"enhanced_sidebar_scale": "Scale",
 	"enhanced_sidebar_active": "Keyboard capture active",
 	"enhanced_sidebar_inactive": "Keyboard capture off",
-	"enhanced_sidebar_access": "Accessibility settings"
+	"enhanced_sidebar_access": "Accessibility settings",
+	"enhanced_pc_keys": "PC keyboard",
+	"enhanced_pc_keys_hint": "Select modifiers, then press a key.",
+	"enhanced_pc_keys_clear": "Clear",
+	"enhanced_pc_keys_selected": "Selected modifiers",
+	"enhanced_pc_keys_layout": "US layout"
 }

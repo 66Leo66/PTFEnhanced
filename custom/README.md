@@ -21,6 +21,13 @@ Input holds shortcuts, touch and mouse modes. Video holds display selection and 
 Stats shows the active route, connection details and performance overlay controls.
 Each tab scrolls separately. Hide and Disconnect stay visible.
 
+## PC keyboard
+
+Choose PC keyboard in Quick or Input. The 87-key layout scrolls sideways on narrow screens.
+Select one or more modifiers, then a key. Send taps just the selected modifiers.
+Clear and Hide discard any pending modifiers. The host's layout determines the characters.
+On Android and iOS, System keyboard still opens the normal text input method.
+
 ## Android keyboard access
 
 Android's accessibility settings can enable keyboard capture on their own.
