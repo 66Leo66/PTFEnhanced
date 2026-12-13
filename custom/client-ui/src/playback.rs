@@ -90,7 +90,10 @@ impl Playback {
                     .trailing_fill(true)
                     .show_value(false),
             );
-            slider.on_hover_text(lang.message(m::enhanced_playback_volume));
+            // A fast tap can start and end between two drag samples.
+            slider
+                .interact(Sense::click())
+                .on_hover_text(lang.message(m::enhanced_playback_volume));
             ui.monospace(format!("{:>3}%", self.percent));
         });
     }
@@ -99,13 +102,20 @@ impl Playback {
         if now < self.next {
             return;
         }
-        let steps = (1 + ((now - self.next) / INTERVAL) as usize).min(BARS);
+        let missed = ((now - self.next) / INTERVAL) as usize;
+        let steps = if self.next == 0.0 || missed >= BARS {
+            self.history.fill(0.0);
+            self.next = now;
+            1
+        } else {
+            missed + 1
+        };
+        // One peak covers the full interval between repaints, even on slow displays.
         self.history.rotate_left(steps);
-        self.history[BARS - steps..].fill(0.0);
-        // Display the top 48 dB so quiet passages still have a visible contour.
-        self.history[BARS - 1] = (1.0 + self.peak.log10() * 20.0 / 48.0).clamp(0.0, 1.0);
+        let level = (1.0 + self.peak.log10() * 20.0 / 48.0).clamp(0.0, 1.0);
+        self.history[BARS - steps..].fill(level);
         self.peak = 0.0;
-        self.next = now + INTERVAL;
+        self.next = (self.next + steps as f64 * INTERVAL).max(now);
     }
 
     fn meter(&mut self, ui: &Ui, rect: Rect) {
@@ -142,6 +152,25 @@ impl Playback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_repaints_keep_a_steady_tone_continuous() {
+        let mut state = Playback {
+            visible: true,
+            ..Default::default()
+        };
+        state.advance(0.0);
+        state.receive(0.5);
+        state.advance(0.24);
+        let peak = state.history[BARS - 1];
+        assert!(peak > 0.8);
+        assert_eq!(&state.history[BARS - 4..], &[peak; 4]);
+        state.advance(0.26);
+        assert_eq!(state.history[BARS - 1], 0.0);
+        assert_eq!(state.history[BARS - 2], peak);
+        state.advance(5.0);
+        assert_eq!(state.history, [0.0; BARS]);
+    }
 
     #[test]
     fn peaks_accumulate_between_ticks_and_age_out_on_silence() {

@@ -61,6 +61,20 @@ fn playback_scales_decoded_and_concealed_frames_once() {
     assert!(label.is_positive() && value.is_positive());
     let slider = pos2((label.left() + value.left()) * 0.5, value.center().y);
     let toggle = pos2(value.center().x, label.center().y);
+    let fast_tap = |pressed| Event::PointerButton {
+        pos: slider,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(
+        &mut app,
+        vec![Event::PointerMoved(slider), fast_tap(true), fast_tap(false)],
+    );
+    let quick = app.overlay.playback_command() & 0x7f;
+    assert!((45..=55).contains(&quick), "{quick}");
+    click(&mut app, pos2(label.left() + 3.0, slider.y));
+    assert_eq!(app.overlay.playback_command() & 0x7f, 0);
     click(&mut app, slider);
     let settings = app.overlay.playback_command();
     let percent = settings & 0x7f;
