@@ -13,6 +13,7 @@ enum Metric {
     Rate,
     Latency,
     Loss,
+    Repairs,
 }
 
 impl Metric {
@@ -21,6 +22,7 @@ impl Metric {
             Self::Rate => m::enhanced_sidebar_rate,
             Self::Latency => m::enhanced_sidebar_rtt,
             Self::Loss => m::enhanced_recap_frame_loss,
+            Self::Repairs => m::enhanced_recap_fec,
         })
     }
 
@@ -29,6 +31,7 @@ impl Metric {
             Self::Rate => sample.kbps,
             Self::Latency => sample.rtt_us,
             Self::Loss => u32::from(sample.loss_bp),
+            Self::Repairs => sample.fec_repaired,
         }
     }
 
@@ -37,6 +40,7 @@ impl Metric {
             Self::Rate => theme::ON_PRIMARY_CONTAINER,
             Self::Latency => theme::SUCCESS_FG,
             Self::Loss => theme::WARNING_FG,
+            Self::Repairs => theme::ON_PRIMARY_CONTAINER,
         }
     }
 
@@ -46,6 +50,7 @@ impl Metric {
             Self::Latency if value == 0 => "—".into(),
             Self::Latency => format!("{:.1} ms", value as f64 / 1_000.0),
             Self::Loss => format!("{:.2}%", value as f64 / 100.0),
+            Self::Repairs => value.to_string(),
         }
     }
 }
@@ -238,6 +243,7 @@ impl Review {
                 (Metric::Rate, "▥"),
                 (Metric::Latency, "↔"),
                 (Metric::Loss, "↓"),
+                (Metric::Repairs, "+"),
             ] {
                 let tone = if self.metric == metric {
                     ButtonTone::ActiveSegment
@@ -279,6 +285,9 @@ impl Review {
         let sample = self.cursor.map_or(last, |time| nearest(rows, time));
         chart.paint(ui, rect, sample.elapsed_ms);
         hint(ui, lang.message(m::enhanced_recap_jump));
+        if self.metric == Metric::Repairs {
+            hint(ui, lang.message(m::enhanced_recap_fec_hint));
+        }
         if report.grouped() {
             hint(ui, lang.message(m::enhanced_recap_grouped));
         }
@@ -321,7 +330,7 @@ impl Review {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            for metric_id in [Metric::Rate, Metric::Latency, Metric::Loss] {
+            for metric_id in [Metric::Rate, Metric::Latency, Metric::Loss, Metric::Repairs] {
                 metric(
                     ui,
                     metric_id.label(lang),
@@ -517,6 +526,16 @@ mod tests {
     }
 
     #[test]
+    fn repairs_keep_the_shard_count_even_when_every_frame_arrives() {
+        let mut sample = Sample::default();
+        sample.elapsed_ms = 1_000;
+        sample.fec_repaired = 145;
+        let chart = Chart::build(&[sample], Metric::Repairs, 1);
+        assert_eq!(chart.peak_loss, 0);
+        assert_eq!(chart.metric.format(chart.bins[0].peak), "145");
+    }
+
+    #[test]
     fn readings_keep_units_and_fit_the_phone_sidebar() {
         let ctx = egui::Context::default();
         crate::apply_ptfenhanced_theme(&ctx);
@@ -530,6 +549,7 @@ mod tests {
             decode_ms: 10.8,
             fps: 144,
             loss_pct: 3.25,
+            fec_repaired: 145,
             ..Default::default()
         });
         let mut view = Review::default();
@@ -556,7 +576,7 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(units, 10);
+            assert_eq!(units, 11);
         }
     }
 }

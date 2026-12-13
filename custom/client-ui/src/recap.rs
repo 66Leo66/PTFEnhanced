@@ -82,24 +82,16 @@ impl AppUiState {
         }
     }
 
-    /// Record the window the HUD just drained. The controller's target differs from video goodput.
+    /// The HUD counts lost frames and repaired shards in separate units.
     pub fn observe_hud(&mut self, snap: &StatsSnapshot, decoded_width: Option<u32>) {
         let Some(reading) = Reading::from_hud(snap, decoded_width) else {
             return;
         };
-        let total = snap.received.saturating_add(snap.lost);
-        let fec_pct = if total > 0 {
-            ((snap.fec as f32 * 100.0) / total as f32)
-                .round()
-                .clamp(0.0, 100.0) as u8
-        } else {
-            0
-        };
-        self.observe_window(reading, fec_pct, &snap.codec);
+        self.observe_window(reading, &snap.codec);
     }
 
-    /// Android delivers the same fields through the numeric JNI sample.
-    pub fn observe_window(&mut self, mut reading: Reading, fec_pct: u8, codec: &str) {
+    /// Keep live stats current even with recording disabled or the first picture pending.
+    pub fn observe_window(&mut self, mut reading: Reading, codec: &str) {
         if !self.in_stream {
             return;
         }
@@ -108,7 +100,7 @@ impl AppUiState {
         t.bitrate_mbps = reading.mbps;
         t.fps = reading.fps;
         t.loss_pct = reading.loss_pct;
-        t.fec_pct = fec_pct;
+        t.fec_repaired = reading.fec_repaired;
         t.decode_ms = reading.decode_ms;
         if !codec.is_empty() {
             codec.clone_into(&mut t.codec);

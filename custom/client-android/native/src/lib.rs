@@ -1351,7 +1351,7 @@ mod jni_exports {
         fps: jint,
         decode_ms: jfloat,
         loss_pct: jfloat,
-        fec_pct: jint,
+        fec_repaired: jint,
         drs_scale_pct: jint,
         target_kbps: jint,
         rate_cut: jint,
@@ -1366,13 +1366,14 @@ mod jni_exports {
                     rtt_ms: rtt_ms.max(0.0),
                     fps: fps.max(0) as u32,
                     loss_pct: loss_pct.clamp(0.0, 100.0),
+                    fec_repaired: fec_repaired.max(0) as u32,
                     decode_ms: decode_ms.max(0.0),
                     scale_pct: drs_scale_pct.clamp(0, 100) as u8,
                     target_kbps: target_kbps.max(0) as u32,
                     cut: punktfunk_core::hud::RateCut::from_code(rate_cut as u8),
                     no_output,
                 };
-                rt.ui_state.observe_window(reading, fec_pct.clamp(0, 100) as u8, &codec_str);
+                rt.ui_state.observe_window(reading, &codec_str);
             });
             Ok(())
         });
@@ -1493,7 +1494,6 @@ mod tests {
         rt.set_stream_stage(4);
         rt.ui_state.observe_window(
             pf_custom_client_core::recap::Reading { fps: 60, ..Default::default() },
-            0,
             "HEVC",
         );
         assert_eq!(

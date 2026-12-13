@@ -9,7 +9,7 @@ use std::time::Duration;
 
 pub const KEEP: usize = 5;
 const MAGIC: &[u8] = b"PFNR\x01";
-const ROW_SIZE: usize = 25;
+const ROW_SIZE: usize = 29;
 
 #[derive(Clone)]
 pub struct Archive(PathBuf);
@@ -225,7 +225,8 @@ impl Sample {
         out.write_u16::<Le>(self.loss_bp)?;
         out.write_u16::<Le>(self.decode_tenths_ms)?;
         out.write_u8(self.scale_pct)?;
-        out.write_u16::<Le>(self.flags)
+        out.write_u16::<Le>(self.flags)?;
+        out.write_u32::<Le>(self.fec_repaired)
     }
 
     fn read(input: &mut impl Read) -> io::Result<Self> {
@@ -239,13 +240,14 @@ impl Sample {
             decode_tenths_ms: input.read_u16::<Le>()?,
             scale_pct: input.read_u8()?,
             flags: input.read_u16::<Le>()?,
+            fec_repaired: input.read_u32::<Le>()?,
         })
     }
 }
 
 impl Report {
     fn csv(&self, out: &mut impl Write) -> io::Result<()> {
-        write!(out, "start_unix_ms,elapsed_ms,video_kbps,target_kbps,rtt_ms,fps,loss_pct,decode_ms,scale_pct")?;
+        write!(out, "start_unix_ms,elapsed_ms,video_kbps,target_kbps,rtt_ms,fps,loss_pct,decode_ms,scale_pct,fec_repaired_shards")?;
         for event in Event::ALL {
             write!(out, ",{}", event.column())?;
         }
@@ -269,6 +271,7 @@ impl Report {
             if row.scale_pct != 0 {
                 write!(out, "{}", row.scale_pct)?;
             }
+            write!(out, ",{}", row.fec_repaired)?;
             for event in Event::ALL {
                 write!(out, ",{}", u8::from(row.flags & event as u16 != 0))?;
             }

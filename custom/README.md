@@ -34,7 +34,9 @@ The statistics overlay can stay hidden.
 
 Open Hosts → Network recap to choose a recording by its UTC start time.
 Select a chart position or event to inspect the rate, round-trip time, frame loss,
-frame rate, decode time, scale and target bitrate. Use Export CSV to save a copy.
+frame rate, decode time, scale and target bitrate. FEC repairs count video fragments
+recovered in each interval. A repaired frame does not count as lost.
+Use Export CSV to save a copy.
 Delete removes the selected local recording after confirmation.
 
 - A latency spike rises at least 30 ms and 50% above the moving baseline.
@@ -45,8 +47,8 @@ Delete removes the selected local recording after confirmation.
 - Video stalls when two consecutive windows receive frames but the display or
   decoder reports no output. A quiet desktop alone does not count.
 
-The client keeps the five latest recordings locally. Each sample uses 25 bytes,
-about 88 KiB per hour at one sample per second. After 86,400 samples, older windows
+The client keeps the five latest recordings locally. Each sample uses 29 bytes,
+about 102 KiB per hour at one sample per second. After 86,400 samples, older windows
 merge in pairs and retain event types and peak latency and loss. Reports contain
 times and measurements only. The CSV leaves unavailable target, latency and scale
 fields blank. Exported copies stay where you saved them.

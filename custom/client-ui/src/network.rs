@@ -230,10 +230,11 @@ pub(crate) fn sidebar(ui: &mut Ui, state: &AppUiState) {
             detail(
                 ui,
                 format!(
-                    "{} {:.1}% · FEC {}% · {} · {:.1} ms",
-                    lang.message(m::speedtest_loss),
+                    "{} {:.1}% · {} {} · {} · {:.1} ms",
+                    lang.message(m::enhanced_recap_frame_loss),
                     t.loss_pct,
-                    t.fec_pct,
+                    lang.message(m::enhanced_recap_fec),
+                    t.fec_repaired,
                     t.codec,
                     t.decode_ms
                 ),

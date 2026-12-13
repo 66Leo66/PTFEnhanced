@@ -74,6 +74,7 @@ pub struct Reading {
     pub rtt_ms: f32,
     pub fps: u32,
     pub loss_pct: f32,
+    pub fec_repaired: u32,
     pub decode_ms: f32,
     pub scale_pct: u8,
     pub cut: Option<RateCut>,
@@ -101,6 +102,7 @@ impl Reading {
                 .unwrap_or_else(|| snap.received_fps())
                 .round() as u32,
             loss_pct: snap.lost_pct() as f32,
+            fec_repaired: snap.fec,
             decode_ms: snap.decode.p50_us as f32 / 1_000.0,
             scale_pct: scale,
             target_kbps: snap.target_kbps,
@@ -118,6 +120,7 @@ pub struct Sample {
     pub rtt_us: u32,
     pub fps: u16,
     pub loss_bp: u16,
+    pub fec_repaired: u32,
     pub decode_tenths_ms: u16,
     pub scale_pct: u8,
     flags: u16,
@@ -138,19 +141,21 @@ impl Sample {
             rtt_us: (r.rtt_ms * 1_000.0).round() as u32,
             fps: r.fps.min(u16::MAX as u32) as u16,
             loss_bp: (r.loss_pct.clamp(0.0, 100.0) * 100.0).round() as u16,
+            fec_repaired: r.fec_repaired,
             decode_tenths_ms: (r.decode_ms * 10.0).round() as u16,
             scale_pct: r.scale_pct.min(100),
             flags: 0,
         }
     }
 
-    // Keep the worst latency, loss and scale, the last target and every event kind.
+    // Preserve the worst latency, loss and scale. Repairs count shards across both windows.
     fn merge(self, other: Self) -> Self {
         Self {
             kbps: self.kbps.midpoint(other.kbps),
             fps: self.fps.midpoint(other.fps),
             rtt_us: self.rtt_us.max(other.rtt_us),
             loss_bp: self.loss_bp.max(other.loss_bp),
+            fec_repaired: self.fec_repaired.saturating_add(other.fec_repaired),
             decode_tenths_ms: self.decode_tenths_ms.max(other.decode_tenths_ms),
             scale_pct: match (self.scale_pct, other.scale_pct) {
                 (a, 0) | (0, a) => a,

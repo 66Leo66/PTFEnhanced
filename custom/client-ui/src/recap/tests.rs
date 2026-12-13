@@ -18,6 +18,7 @@ fn recording_requires_consent_a_picture_and_a_new_window() {
         received: 60,
         bytes: 4_000_000,
         rtt_us: Some(23_100),
+        fec: 123,
         ..Default::default()
     };
     state.observe_hud(&snap, Some(1920));
@@ -32,6 +33,7 @@ fn recording_requires_consent_a_picture_and_a_new_window() {
     state.observe_hud(&snap, Some(1920));
     assert_eq!(state.overlay.telemetry.drs_scale_pct, 75);
     assert_eq!(state.overlay.telemetry.rtt_ms, 23);
+    assert_eq!(state.overlay.telemetry.fec_repaired, 123);
     snap.target_kbps = 12_000;
     snap.rate_cut = Some(RateCut::Delay);
     snap.rtt_us = Some(89_000);
@@ -49,6 +51,7 @@ fn recording_requires_consent_a_picture_and_a_new_window() {
     let report = next.recaps.saved.as_ref().unwrap();
     assert_eq!(report.samples().len(), 2);
     assert_eq!(report.samples()[0].kbps, 32_000);
+    assert_eq!(report.samples()[0].fec_repaired, 123);
     assert_eq!(report.samples()[0].rtt_us, 23_100);
     assert_eq!(
         report.samples()[1].events().collect::<Vec<_>>(),
@@ -74,18 +77,18 @@ fn toggling_midstream_saves_separate_windows_and_ignores_manual_rate_changes() {
         ..Default::default()
     };
     state.record_sessions(&mut store, true);
-    state.observe_window(reading, 5, "HEVC");
+    state.observe_window(reading, "HEVC");
     reading.target_kbps = 8_000;
     reading.cut = Some(RateCut::Loss);
-    state.observe_window(reading, 0, "");
+    state.observe_window(reading, "");
     state.record_sessions(&mut store, false);
     assert!(!store.data().settings.record_sessions);
     assert_eq!(state.overlay.telemetry.codec, "HEVC");
     reading.loss_pct = 80.0;
-    state.observe_window(reading, 0, "HEVC");
+    state.observe_window(reading, "HEVC");
     state.record_sessions(&mut store, true);
     reading.loss_pct = 0.0;
-    state.observe_window(reading, 0, "HEVC");
+    state.observe_window(reading, "HEVC");
     state.record_sessions(&mut store, false);
     state.in_stream = false;
 
@@ -119,7 +122,7 @@ fn a_bad_session_can_be_deleted_without_losing_an_unsaved_report() {
     std::fs::write(root.join(".tmp"), b"blocked").unwrap();
     state.in_stream = true;
     state.record_sessions(&mut store, true);
-    state.observe_window(Reading::default(), 0, "AV1");
+    state.observe_window(Reading::default(), "AV1");
     state.recaps.finish();
     state.in_stream = false;
     state.recaps.open();
@@ -151,7 +154,6 @@ fn export_source_lives_through_the_picker_on_success_failure_or_cancel() {
             rtt_ms: 15.125,
             ..Default::default()
         },
-        0,
         "AV1",
     );
     state.record_sessions(&mut store, false);

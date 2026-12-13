@@ -313,7 +313,7 @@ mod tests {
             fps: 60,
             drs_scale_pct: 75,
             loss_pct: 0.4,
-            fec_pct: 12,
+            fec_repaired: 12,
             decode_ms: 2.1,
             codec: "HEVC".into(),
         };
@@ -637,7 +637,7 @@ mod tests {
             fps: 60,
             drs_scale_pct: 100,
             loss_pct: 0.0,
-            fec_pct: 0,
+            fec_repaired: 0,
             decode_ms: 1.8,
             codec: "HEVC".into(),
         };

@@ -137,5 +137,7 @@
 	"enhanced_recap_newer": "更新",
 	"enhanced_recap_jump": "选择图上的位置查看详细数据。",
 	"enhanced_recap_review": "断开串流后可在主机页回顾。",
+	"enhanced_recap_fec": "FEC 修复数",
+	"enhanced_recap_fec_hint": "每个时间段统计通过前向纠错恢复的视频分片数。",
 	"enhanced_recap_frame_loss": "丢帧率"
 }

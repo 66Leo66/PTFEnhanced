@@ -48,7 +48,7 @@ object CustomUiBridge {
         fps: Int,
         decodeMs: Float,
         lossPct: Float,
-        fecPct: Int,
+        fecRepaired: Int,
         drsScalePct: Int,
         targetKbps: Int,
         rateCut: Int,

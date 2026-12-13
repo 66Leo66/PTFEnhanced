@@ -507,7 +507,7 @@ pub(crate) mod tests {
             if presented {
                 app.overlay.set_connecting_stage(None);
             }
-            app.observe_window(Reading { mbps: 22.0, ..Default::default() }, 0, "HEVC");
+            app.observe_window(Reading { mbps: 22.0, ..Default::default() }, "HEVC");
             drop(app);
             let ids = archive.list().unwrap();
             assert_eq!(ids.len(), usize::from(presented));

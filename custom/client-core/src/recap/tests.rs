@@ -84,6 +84,7 @@ fn compact_storage_roundtrips_with_bounded_retention_and_export_lifetime() {
         Duration::from_secs(2),
         Reading {
             loss_pct: 4.25,
+            fec_repaired: 320,
             target_kbps: 15_000,
             cut: Some(RateCut::Loss),
             ..quiet()
@@ -103,6 +104,7 @@ fn compact_storage_roundtrips_with_bounded_retention_and_export_lifetime() {
     let csv = std::fs::read_to_string(&path).unwrap();
     let mut lines = csv.lines();
     let header = lines.next().unwrap();
+    assert!(header.contains(",fec_repaired_shards,"));
     assert!(header.contains("rate_cut_loss"));
     assert!(header.ends_with(",stream_interrupted,video_stalled"));
     for forbidden in ["host", "address", "credential", "route", "device", "token"] {
@@ -110,11 +112,11 @@ fn compact_storage_roundtrips_with_bounded_retention_and_export_lifetime() {
     }
     assert_eq!(
         lines.next().unwrap(),
-        "5,1000,32500,40000,20.500,60,0.00,2.4,100,0,0,0,0,0,0,0,0,0,0"
+        "5,1000,32500,40000,20.500,60,0.00,2.4,100,0,0,0,0,0,0,0,0,0,0,0"
     );
     assert_eq!(
         lines.next().unwrap(),
-        "5,2000,32500,15000,20.500,60,4.25,2.4,100,0,1,0,1,0,0,0,0,0,0"
+        "5,2000,32500,15000,20.500,60,4.25,2.4,100,320,0,1,0,1,0,0,0,0,0,0"
     );
     assert_eq!(lines.next(), None);
     drop(export);
@@ -123,11 +125,32 @@ fn compact_storage_roundtrips_with_bounded_retention_and_export_lifetime() {
         std::fs::metadata(dir.join("network-recaps/5.pfnr"))
             .unwrap()
             .len(),
-        6 + 2 * 25
+        6 + 2 * 29
     );
     archive.delete(5).unwrap();
     assert!(archive.load(5).is_err());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn repaired_shards_do_not_count_as_lost_frames() {
+    let mut stream = Recorder::start();
+    let window = StatsSnapshot {
+        window_ms: 1_000,
+        received: 30,
+        lost: 0,
+        fec: 320,
+        ..Default::default()
+    };
+    let reading = Reading::from_hud(&window, None).unwrap();
+    stream.record(Duration::from_secs(1), reading);
+    stream.record(Duration::from_secs(2), reading);
+    let report = stream.finish().unwrap();
+    assert!(report.event_rows().is_empty());
+    let first = report.rows[0];
+    assert_eq!(first.loss_bp, 0);
+    assert_eq!(first.fec_repaired, 320);
+    assert_eq!(first.merge(report.rows[1]).fec_repaired, 640);
 }
 
 #[test]
@@ -307,7 +330,7 @@ fn invalid_archives_are_rejected_without_hiding_valid_sessions() {
         (25, 255),
         (28, 101),
         (30, 4),
-        (32, 0),
+        (36, 0),
     ] {
         let mut bytes = good.clone();
         bytes[index] = value;
@@ -320,7 +343,7 @@ fn invalid_archives_are_rejected_without_hiding_valid_sessions() {
         .write(true)
         .open(&bad)
         .unwrap()
-        .set_len((6 + 25 * (LIMIT + 1)) as u64)
+        .set_len((6 + 29 * (LIMIT + 1)) as u64)
         .unwrap();
     assert!(archive.load(2).is_err());
     fs::write(root.join("3.csv"), "").unwrap();

@@ -196,17 +196,11 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 val windowSecs = (sample[NativeBridge.STAT_WINDOW_MS].coerceAtLeast(1f)) / 1000f
                 val receivedFrames = sample[NativeBridge.STAT_RECEIVED_FPS].coerceAtLeast(0f) * windowSecs
                 val lostFrames = sample[NativeBridge.STAT_LOST].coerceAtLeast(0f)
-                val fecFrames = sample[NativeBridge.STAT_FEC].coerceAtLeast(0f)
                 val totalFrames = receivedFrames + lostFrames
                 val lossPct = if (totalFrames > 0f) {
                     (lostFrames * 100f / totalFrames).coerceIn(0f, 100f)
                 } else {
                     0f
-                }
-                val fecPct = if (totalFrames > 0f) {
-                    (fecFrames * 100f / totalFrames).roundToInt().coerceIn(0, 100)
-                } else {
-                    0
                 }
                 val rtt = sample[NativeBridge.STAT_RTT_MS].coerceAtLeast(0f)
                 val drsScalePct = if (hasDecodedSize && streamModeWidth > 0) {
@@ -221,7 +215,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                     fps,
                     decodeMs,
                     lossPct,
-                    fecPct,
+                    sample[NativeBridge.STAT_FEC].coerceAtLeast(0f).roundToInt(),
                     drsScalePct,
                     (sample[NativeBridge.STAT_TARGET_MBPS] * 1000).roundToInt(),
                     sample.getOrNull(NativeBridge.STAT_RATE_CUT)?.toInt() ?: 0,

@@ -36,7 +36,7 @@ pub struct StreamHudTelemetry {
     pub fps: u32,
     pub drs_scale_pct: u8,
     pub loss_pct: f32,
-    pub fec_pct: u8,
+    pub fec_repaired: u32,
     pub decode_ms: f32,
     pub codec: String,
 }
@@ -504,7 +504,7 @@ fn render_stats_hud(ctx: &egui::Context, state: &AppUiState, top_bar_h: f32) {
                                     tr(lang, "Loss", "丢包"),
                                     &format!("{:.2}%", t.loss_pct),
                                 );
-                                hud_metric_cell(ui, "FEC", &format!("{}%", t.fec_pct));
+                                hud_metric_cell(ui, "FEC", &t.fec_repaired.to_string());
                             });
                         }
                     }
