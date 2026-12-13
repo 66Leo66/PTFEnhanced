@@ -654,7 +654,8 @@ pub(crate) async fn update_native_client_access(
             "expires_in_secs and clear_expiry conflict — send one or the other",
         );
     }
-    // `set_access` overwrites the whole Access; merge omitted halves here.
+    // The store replaces the whole record. Only an explicit zero asks to
+    // end a stream when the merged record still has its old deadline.
     let Some(current) = np
         .list()
         .into_iter()
@@ -684,7 +685,12 @@ pub(crate) async fn update_native_client_access(
         // that only moves the expiry must not quietly turn a this-session grant permanent.
         until_disconnect: req.until_disconnect.unwrap_or(current.until_disconnect),
     };
-    match np.set_access(&fingerprint, access) {
+    let updated = if req.expires_in_secs == Some(0) {
+        np.expire_now(&fingerprint, access)
+    } else {
+        np.set_access(&fingerprint, access)
+    };
+    match updated {
         Ok(true) => {
             tracing::info!(
                 fingerprint,

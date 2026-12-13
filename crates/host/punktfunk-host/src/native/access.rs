@@ -46,14 +46,10 @@ fn access_sleep(deadline: Option<i64>, warned: &[bool; 2], now: i64) -> std::tim
     std::time::Duration::from_secs((next - now).clamp(1, 30) as u64)
 }
 
-/// Per-session access: expiry deadline + watch. Best-effort `AccessUpdate` at T−5 m / T−1 m
-/// and on every grant edit; folds the live mask within one event; typed-close at deadline,
-/// "expire now", unpair or a power action. Closes only this connection — the owner's stream is
-/// untouched. Each close ends `life` as an operator stop first, or the connection watcher reads
-/// the host's own close back as `lost` and the display lingers for a client that cannot return.
-///
-/// A pairing edit wins over a console per-session re-point: this task rewrites both the live
-/// mask and the ceiling the route clamps to.
+/// A credential timer governs the next dial. An operator who sets an already due
+/// deadline ends this connection immediately, as does unpairing the device.
+/// Mark an operator stop before closing so the display doesn't wait for a retry.
+/// A pairing edit updates both the live grants and the ceiling for session edits.
 pub(super) async fn access_lifecycle(
     conn: link::SessionLink,
     mut watch_rx: tokio::sync::watch::Receiver<crate::native_pairing::AccessState>,
@@ -73,8 +69,7 @@ pub(super) async fn access_lifecycle(
         let now = crate::clock::unix_secs();
         if let Some(d) = deadline {
             if now >= d {
-                // Credential expiration applies only to new connections / reconnect handshakes;
-                // never forcefully terminate an active streaming session mid-stream.
+                // Keep the watch alive for an operator stop after the timer fires.
                 tracing::info!(
                     device = %device.name,
                     fingerprint = %device.fingerprint,
@@ -108,13 +103,19 @@ pub(super) async fn access_lifecycle(
                     return; // registry gone — host shutting down
                 }
                 let st = *watch_rx.borrow_and_update();
-                if st.revoked {
-                    // Unpair is terminal: end the session, do not merely mute it.
+                let now = crate::clock::unix_secs();
+                if st.revoked || st.expire_now {
                     tracing::info!(
                         device = %device.name,
                         fingerprint = %device.fingerprint,
-                        "device unpaired — closing its live session"
+                        unpaired = st.revoked,
+                        "operator ended device access"
                     );
+                    let timer_fired = deadline.is_none()
+                        && controls.deadline_unix.load(Ordering::Relaxed) != 0;
+                    if !st.revoked && !timer_fired {
+                        crate::events::emit(crate::events::EventKind::AccessExpired { device });
+                    }
                     life.end(operator);
                     close_rejected(&conn, punktfunk_core::reject::RejectReason::AccessExpired).await;
                     return;
@@ -127,19 +128,15 @@ pub(super) async fn access_lifecycle(
                 if st.grants & GRANT_CLIPBOARD == 0 {
                     clip_enabled.store(false, Ordering::SeqCst);
                 }
-                deadline = st.deadline_unix;
-                controls
-                    .deadline_unix
-                    .store(deadline.unwrap_or(0), Ordering::Relaxed);
-                let now = crate::clock::unix_secs();
-                warned = spent_warnings(deadline, now);
-                // Skip an "expire now" (deadline already past) so we do not advertise a phantom second.
-                if deadline.is_none_or(|d| d > now) {
-                    let _ = access_tx.send(AccessUpdate {
-                        grants: st.grants,
-                        remaining_secs: remaining_secs_wire(deadline, now),
-                    });
+                let stored = st.deadline_unix.unwrap_or(0);
+                if controls.deadline_unix.swap(stored, Ordering::Relaxed) != stored {
+                    deadline = st.deadline_unix;
                 }
+                warned = spent_warnings(deadline, now);
+                let _ = access_tx.send(AccessUpdate {
+                    grants: st.grants,
+                    remaining_secs: remaining_secs_wire(st.deadline_unix, now),
+                });
             }
             changed = power_rx.changed() => {
                 if changed.is_ok() && *power_rx.borrow_and_update() {

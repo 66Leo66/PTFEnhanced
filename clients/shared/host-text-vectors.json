@@ -20,6 +20,7 @@
     {"id": "reject_seat_unavailable", "params": {}, "english": "The host's own English.", "sentence": "That profile can't play on this host right now."},
     {"id": "reject_setup_failed", "params": {}, "english": "The host's own English.", "sentence": "The host accepted the connection but couldn't start the stream. Its web console shows why, under Diagnostics → Logs."},
     {"id": "reject_superseded", "params": {}, "english": "The host's own English.", "sentence": "A newer request from this device replaced this one. Approve the newest request on the host."},
+    {"id": "reject_unpaired", "params": {}, "english": "The host's own English.", "sentence": "This device is not paired with the host — enter the host master password or pair it first."},
     {"id": "reject_wire_version", "params": {}, "english": "The host's own English.", "sentence": "This app and the host run versions of Punktfunk that don't work together. Update both to the same release."},
     {"id": "apierr_account_at_desk", "params": {"account": "jdoe"}, "english": "The host's own English.", "sentence": "jdoe is signed in at the host itself. Try again once they have signed out."},
     {"id": "apierr_account_is_administrator", "params": {"account": "jdoe"}, "english": "The host's own English.", "sentence": "jdoe is an administrator, and seats only work with standard users. Make jdoe a standard user in Windows, or pick another account."},

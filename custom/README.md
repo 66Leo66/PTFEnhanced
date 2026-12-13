@@ -128,6 +128,11 @@ Notes:
 
 ## Host CLI & Master Password Pairing
 
+When a native device's credential expires on schedule, the current stream can
+finish. The next connection needs renewed access. In the web console, **Expire now**
+ends the device's active streams immediately and keeps the pairing record.
+Unpairing also removes the record.
+
 ```bash
 # Configure host master password (stored as Argon2id verifier — never plaintext)
 punktfunk-host set-master-password --password "<your-password>" --max-ttl-secs 604800 --web-pin on
@@ -143,8 +148,8 @@ punktfunk-host revoke-all-credentials
 cargo test -p punktfunk-core --features quic --lib -- drs master_pair pake registry reject
 cargo test -p pf-custom-client-core -p pf-custom-client-ui -p pf-custom-playback -p pf-custom-android-ui
 
-# Host master-password, limiter, and API tests
-cargo test -p punktfunk-host -- master_password message_ids mgmt::tests::routes native_pairing
+# Host pairing, stream expiry and API tests
+cargo test -p punktfunk-host -- --test-threads=1 master_password message_ids mgmt::tests::routes native_pairing native::tests::access_
 
 # Verify zero conflicts in custom/ when merging newer upstream commits
 ./custom/packaging/upstream-sync-dry-run.sh upstream/main
