@@ -5423,6 +5423,7 @@ dependencies = [
  "easytier",
  "easytier-core",
  "hex",
+ "pf-client-core",
  "punktfunk-core",
  "rand 0.10.4",
  "serde",

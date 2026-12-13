@@ -1,5 +1,7 @@
 //! Shared cross-platform `egui` UI (`custom/client-ui`) for Windows, Android, and i(Pad)OS clients.
 
+mod connection;
+mod displays;
 pub mod fonts;
 pub mod i18n;
 pub mod launcher;
@@ -28,6 +30,9 @@ pub fn render_ui(
     et_telemetry: &dyn Fn(&str) -> Option<pf_custom_client_core::EasyTierNetworkTelemetry>,
 ) -> Vec<UiAction> {
     state.active_lang = Lang::resolve(data.settings.language, state.system_locale.as_deref());
+    if state.checking_route() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
     let mut actions = Vec::new();
     if state.in_stream {
         overlay::render_stream_overlay(ctx, state, &mut actions);
@@ -100,6 +105,7 @@ mod tests {
             pin_input: "1234".into(),
             reveal_password: false,
             ttl_choice: CredentialTtlChoice::Days7,
+            resume_prefs: None,
             pending: None,
             error_message: None,
         });
@@ -127,19 +133,34 @@ mod tests {
                 let mut data = sample_data();
                 for choice in [Some(true), None, Some(false)] {
                     let done = pairing(&mut state, reason, method, choice);
-                    assert_eq!(
-                        state.finish_pairing(done, &mut data.hosts),
-                        Some((
-                            "h1".into(),
-                            ConnectTarget::SpecificAddress("a2".into()),
-                            choice
-                        ))
-                    );
+                    let next = state.finish_pairing(done, &mut data.hosts).unwrap();
+                    assert_eq!(next.host_id, "h1");
+                    assert_eq!(next.target, ConnectTarget::SpecificAddress("a2".into()));
+                    assert_eq!(next.view_only, choice);
+                    assert_eq!(next.prefs.view_only, choice.unwrap_or(false));
                     assert!(!data.hosts[0].default_stream_prefs.view_only);
                     assert!(state.pairing_modal.is_none());
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_renewed_monitor_switch_preserves_the_session_request_only() {
+        use pf_custom_client_core::{AuthErrorKind::CredentialExpired, DisplayModePref, ResolutionPref};
+        let mut state = AppUiState::new(PlatformKind::Ios);
+        let mut data = sample_data();
+        let done = pairing(&mut state, CredentialExpired, PairingMethod::HostPin, Some(true));
+        let live = StreamPrefs {
+            display_mode: DisplayModePref::AskEachTime,
+            resolution: ResolutionPref::Custom { width: 2048, height: 1536 },
+            view_only: true,
+            ..Default::default()
+        };
+        state.pairing_modal.as_mut().unwrap().resume_prefs = Some(live.clone());
+        let next = state.finish_pairing(done, &mut data.hosts).unwrap();
+        assert_eq!(next.prefs, live);
+        assert_eq!(data.hosts[0].default_stream_prefs, StreamPrefs::default());
     }
 
     #[test]
@@ -162,7 +183,7 @@ mod tests {
                     let modal = state.pairing_modal.as_ref().unwrap();
                     assert!(modal.pending.is_some() && modal.error_message.is_none());
                     assert_eq!(
-                        state.finish_pairing(next, &mut data.hosts).unwrap().2,
+                        state.finish_pairing(next, &mut data.hosts).unwrap().view_only,
                         Some(true)
                     );
                     assert_eq!(data.hosts[0].pinned_fingerprint, Some("cd".repeat(32)));
@@ -471,7 +492,12 @@ mod tests {
         });
         check_no_overflow(&ctx, &mut state, "connecting_modal");
 
-        state.connecting_modal = None;
+        state.connection.picker = Some(connection::tests::picker(StreamPrefs {
+            display_mode: pf_custom_client_core::DisplayModePref::AskEachTime,
+            ..Default::default()
+        }));
+        check_no_overflow(&ctx, &mut state, "display_picker");
+        state.cancel_connect();
         state.pairing_modal = Some(PairingModalState {
             host_id: "h1".into(),
             host_name: "Laptop".into(),
@@ -484,6 +510,7 @@ mod tests {
             reveal_password: false,
             ttl_choice: CredentialTtlChoice::Days7,
             view_only_override: None,
+            resume_prefs: None,
             pending: None,
             error_message: Some(
                 "Incorrect password or host unreachable over 10.126.126.123:9777".into(),

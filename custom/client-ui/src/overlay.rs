@@ -737,6 +737,17 @@ fn render_slide_over_sidebar(
                 ui.add_space(6.0);
                 ui.separator();
 
+                if state.can_switch_display() {
+                    let label = lang.message(pf_l10n::client::enhanced_display_switch);
+                    if sidebar_action_button(ui, "🖵", label, ButtonTone::Secondary).clicked() {
+                        state.switch_display();
+                        actions.push(UiAction::DisconnectStream);
+                    }
+                    let hint = lang.message(pf_l10n::client::enhanced_display_reconnect);
+                    ui.label(RichText::new(hint).size(11.5).color(theme::TEXT_MUTED));
+                    ui.separator();
+                }
+
                 // Network & Quality
                 ui.label(
                     RichText::new(tr(lang, "📶  Network & Quality", "📶  网络与画质"))
