@@ -494,8 +494,8 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeVideoStatsL
     .resolve::<LogErrorAndDefault>()
 }
 
-/// The window as the companion panel's graphs read it, by the index `NativeBridge.STAT_*` names.
-/// Rates are per second of the window; a `-1` is a figure this platform does not have.
+/// Keep existing `NativeBridge.STAT_*` indices stable. Append new fields at the end.
+/// Rates are per second of the window. A missing metric is -1.
 fn sample_of(s: &punktfunk_core::hud::StatsSnapshot, judder: u32) -> Vec<f32> {
     let secs = s.window_ms.max(1) as f32 / 1000.0;
     let per_sec = |n: u32| n as f32 / secs;
@@ -533,7 +533,31 @@ fn sample_of(s: &punktfunk_core::hud::StatsSnapshot, judder: u32) -> Vec<f32> {
         s.height as f32,
         s.rfis_last_min as f32,
         e2e.n as f32,
+        s.rate_cut.map_or(0.0, |cut| cut as u8 as f32),
     ]
+}
+
+#[test]
+fn hud_sample_keeps_the_existing_indices_before_the_rate_cut() {
+    use punktfunk_core::hud::{RateCut, StatsSnapshot};
+    let mut window = StatsSnapshot {
+        window_ms: 500,
+        received: 30,
+        bytes: 1_000_000,
+        target_kbps: 18_500,
+        rtt_us: Some(14_250),
+        ..Default::default()
+    };
+    let sample = sample_of(&window, 0);
+    assert_eq!(sample[1], 60.0);
+    assert_eq!(sample[4], 16.0);
+    assert_eq!(sample[5], 18.5);
+    assert_eq!(sample[16], 14.25);
+    assert_eq!(sample[25], 0.0);
+    window.rate_cut = Some(RateCut::Delay);
+    let next = sample_of(&window, 0);
+    assert_eq!(&sample[..25], &next[..25]);
+    assert_eq!(RateCut::from_code(next[25] as u8), window.rate_cut);
 }
 
 /// `NativeBridge.nativeVideoStatsSample(handle): FloatArray?` — the last window

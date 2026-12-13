@@ -9,6 +9,7 @@ pub mod displays;
 pub mod easytier;
 pub mod failover;
 pub mod model;
+pub mod recap;
 pub mod route;
 pub mod store;
 
