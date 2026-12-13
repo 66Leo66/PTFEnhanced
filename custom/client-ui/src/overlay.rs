@@ -46,6 +46,7 @@ pub struct StreamOverlayState {
     pub sidebar_open: bool,
     pub sidebar_tab: SidebarTab,
     pub(crate) keyboard: crate::keyboard::Keyboard,
+    pub(crate) playback: crate::playback::Playback,
     pub dock_edge: DockEdge,
     /// Normalized vertical center (`0.08..=0.92`) along the anchored edge.
     pub dock_y_ratio: f32,
@@ -74,6 +75,7 @@ impl Default for StreamOverlayState {
             sidebar_open: false,
             sidebar_tab: SidebarTab::default(),
             keyboard: Default::default(),
+            playback: Default::default(),
             dock_edge: DockEdge::Right,
             dock_y_ratio: 0.25,
             last_dock_interaction: Instant::now(),
@@ -122,6 +124,14 @@ impl MicError {
 }
 
 impl StreamOverlayState {
+    pub fn playback_command(&self) -> u8 {
+        self.playback.command()
+    }
+
+    pub fn playback_peak(&mut self, peak: f32) {
+        self.playback.receive(peak);
+    }
+
     pub fn mic_failed(&mut self, error: MicError) {
         self.live_prefs.microphone_enabled = false;
         self.mic_error = Some(error);

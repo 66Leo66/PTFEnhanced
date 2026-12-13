@@ -21,6 +21,13 @@ Input holds shortcuts, touch and mouse modes. Video holds display selection and 
 Stats shows the active route, connection details and performance overlay controls.
 Each tab scrolls separately. Hide and Disconnect stay visible.
 
+## Stream audio
+
+In Quick, switch Stream audio off or adjust the slider from 0 to 100%.
+The setting applies to this app until you quit. Muting keeps the slider value.
+The bars show the last 1.2 seconds of local Opus or PCM playback, after volume adjustment.
+System volume, the host's speakers and the microphone stay independent.
+
 ## PC keyboard
 
 Choose PC keyboard in Quick or Input. The 87-key layout scrolls sideways on narrow screens.

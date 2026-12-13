@@ -11,6 +11,7 @@ pub mod modals;
 mod network;
 pub mod overlay;
 pub mod pfg1;
+mod playback;
 mod sidebar;
 pub mod state;
 pub mod theme;
@@ -26,7 +27,7 @@ pub use state::{
 };
 pub use theme::{apply_mobile_metrics, apply_ptfenhanced_theme};
 
-/// Render the active UI layer (launcher or in-stream overlay) and collect all raised [`UiAction`]s.
+/// Run one launcher or stream pass. A pass without the volume row stops metering.
 pub fn render_ui(
     ctx: &egui::Context,
     state: &mut AppUiState,
@@ -39,6 +40,7 @@ pub fn render_ui(
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
     let mut actions = Vec::new();
+    state.overlay.playback.begin_frame();
     if state.in_stream {
         if state.overlay.sidebar_open || state.overlay.connecting_stage.is_some() {
             if let Some(path) = state.connection.path_mut() {
@@ -50,6 +52,7 @@ pub fn render_ui(
         launcher::render_launcher(ctx, state, data, et_status, et_telemetry, &mut actions);
         modals::render_modals(ctx, state, data, &mut actions);
     }
+    state.overlay.playback.finish_frame();
     actions
 }
 

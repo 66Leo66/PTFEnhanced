@@ -20,7 +20,7 @@ pf-custom-client-core = { path = "../client-core" }
 pf-custom-client-ui = { path = "../client-ui" }
 pf-presenter = { path = "../../crates/client/pf-presenter", default-features = false }
 pf-client-core = { path = "../../crates/client/pf-client-core", default-features = false, features = ["desktop"] }
-punktfunk-core = { path = "../../crates/core/punktfunk-core", features = ["quic", "serde"] }
+punktfunk-core = { path = "../../crates/core/punktfunk-core", features = ["quic", "serde", "enhanced-playback"] }
 egui = "0.31"
 ash = { workspace = true, features = ["loaded"] }
 anyhow = "1"

@@ -30,6 +30,7 @@ pub const GL_PACKET_MAGIC: u32 = 0x3147_4650;
 pub const FLAG_WANTS_KEYBOARD: u32 = 1 << 0;
 pub const FLAG_IN_STREAM: u32 = 1 << 1;
 pub const FLAG_SIDEBAR_OPEN: u32 = 1 << 2;
+const PLAYBACK_SHIFT: u32 = 8;
 
 /// Serializable action bridge from Rust `custom/client-ui` to Kotlin `PtfEnhancedActivity`.
 #[derive(Clone, Debug, Serialize)]
@@ -460,7 +461,7 @@ impl AndroidCustomRuntime {
         );
     }
 
-    /// Run one egui pass and encode a compact little-endian GL draw-list packet for `EguiGlView`.
+    /// Encode the playback command in the second flag byte for the decoder library.
     pub fn render_gl_frame(
         &mut self,
         width: u32,
@@ -542,7 +543,7 @@ impl AndroidCustomRuntime {
         }
         let prims = self.egui_ctx.tessellate(out.shapes, out.pixels_per_point);
 
-        let mut flags = 0u32;
+        let mut flags = u32::from(self.ui_state.overlay.playback_command()) << PLAYBACK_SHIFT;
         if self.egui_ctx.wants_keyboard_input() {
             flags |= FLAG_WANTS_KEYBOARD;
         }
@@ -1370,13 +1371,17 @@ mod jni_exports {
         height: jint,
         density: jfloat,
         max_texture_side: jint,
+        peak: jfloat,
     ) -> JByteArray<'local> {
         env.with_env(|env| -> jni::errors::Result<JByteArray<'local>> {
             let w = width.max(1) as u32;
             let h = height.max(1) as u32;
             let max_tex = max_texture_side.max(2048) as u32;
-            let pkt = with_runtime(|rt| rt.render_gl_frame(w, h, density, max_tex))
-                .unwrap_or_default();
+            let pkt = with_runtime(|rt| {
+                rt.ui_state.overlay.playback_peak(peak);
+                rt.render_gl_frame(w, h, density, max_tex)
+            })
+            .unwrap_or_default();
             env.byte_array_from_slice(&pkt)
         })
         .resolve::<jni::errors::LogErrorAndDefault>()
@@ -1491,7 +1496,10 @@ mod tests {
         assert!(!rt.overlay_consumes_pointer(dock.center().x, dock.center().y, true));
 
         rt.toggle_sidebar();
-        let _ = rt.render_gl_frame(2560, 1600, 2.0, 4096);
+        let packet = rt.render_gl_frame(2560, 1600, 2.0, 4096);
+        let level = read_u32(&packet, 8) >> PLAYBACK_SHIFT;
+        assert_eq!(level, u32::from(rt.ui_state.overlay.playback_command()));
+        assert_eq!(level, 100 | 0x80);
         assert_eq!(rt.ui_state.active_lang, pf_custom_client_ui::i18n::Lang::ZhCn);
         let sidebar = rt
             .ui_state

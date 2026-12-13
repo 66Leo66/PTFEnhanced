@@ -176,6 +176,8 @@ impl std::error::Error for PlaneError {}
 pub struct PlaneDecoder {
     channels: usize,
     kind: Kind,
+    #[cfg(feature = "enhanced-playback")]
+    gain: pf_custom_playback::Gain<'static>,
 }
 
 #[cfg(feature = "quic")]
@@ -191,9 +193,7 @@ enum Kind {
 
 #[cfg(feature = "quic")]
 impl PlaneDecoder {
-    /// Build for the plane the host resolved. PCM has no coupling and ignores `layout`; Opus
-    /// refuses one this build does not know. libopus takes only 8, 12, 16, 24 and 48 kHz.
-    /// Bitstream is [`PlaneError::Passthrough`].
+    /// Opus requires a known layout. PCM ignores it. Bitstream needs a passthrough sink.
     pub fn new(fmt: &PlaneFormat) -> Result<PlaneDecoder, PlaneError> {
         if fmt.is_bitstream() {
             return Err(PlaneError::Passthrough(fmt.codec));
@@ -215,16 +215,18 @@ impl PlaneDecoder {
         Ok(PlaneDecoder {
             channels: usize::from(fmt.channels.max(1)),
             kind,
+            #[cfg(feature = "enhanced-playback")]
+            gain: pf_custom_playback::OUTPUT.gain(),
         })
     }
 
-    /// Decode one arrived frame into `out`; returns samples per channel.
+    /// Return samples per channel. PCM keeps the original signal for concealment.
     pub fn decode(&mut self, input: &[u8], out: &mut [f32]) -> Result<usize, PlaneError> {
         if input.is_empty() {
             return Ok(0);
         }
         let ch = self.channels;
-        match &mut self.kind {
+        let count = match &mut self.kind {
             Kind::Opus(d) => d.decode_float(input, out, false).map_err(PlaneError::Opus),
             Kind::Pcm {
                 bits,
@@ -241,15 +243,17 @@ impl PlaneDecoder {
                 conceal.accept(&out[..n]);
                 Ok(n / ch)
             }
-        }
+        }?;
+        #[cfg(feature = "enhanced-playback")]
+        self.gain.apply(&mut out[..count * ch], ch);
+        Ok(count)
     }
 
-    /// Synthesise one frame for a datagram that never arrived; returns samples per channel, 0
-    /// when there is nothing to build from yet. `frame_samples` is the last decoded frame per
-    /// channel, the unit libopus PLC fills; PCM repeats its own last frame and ignores it.
+    /// Return concealed samples per channel, or zero before the first frame.
+    /// Opus fills `frame_samples` per channel. PCM repeats its last frame.
     pub fn conceal(&mut self, frame_samples: usize, out: &mut [f32]) -> Result<usize, PlaneError> {
         let ch = self.channels;
-        match &mut self.kind {
+        let count = match &mut self.kind {
             Kind::Opus(d) => {
                 let plc = (frame_samples * ch).min(out.len());
                 if plc == 0 {
@@ -268,7 +272,10 @@ impl PlaneDecoder {
                 out[..n].copy_from_slice(&scratch[..n]);
                 Ok(n / ch)
             }
-        }
+        }?;
+        #[cfg(feature = "enhanced-playback")]
+        self.gain.apply(&mut out[..count * ch], ch);
+        Ok(count)
     }
 }
 

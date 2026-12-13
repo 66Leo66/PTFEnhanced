@@ -13,6 +13,7 @@ name = "punktfunk_core"
 
 [features]
 default = []
+enhanced-playback = ["dep:pf-custom-playback", "pf-custom-playback/decoder"]
 # Cert-fingerprint pinning shared across the clients (the one `PinVerify` in `tls.rs`). Light:
 # rustls, its webpki and sha2 only, no QUIC runtime — so a lean consumer (the tray's loopback
 # status poll) can pin the host cert without pulling tokio/quinn. The heavier `quic` feature builds
@@ -42,6 +43,7 @@ chacha-aws-lc-rs = ["dep:aws-lc-rs"]
 aes-aws-lc-rs = ["dep:aws-lc-rs"]
 
 [dependencies]
+pf-custom-playback = { path = "../../../custom/playback", optional = true }
 reed-solomon-simd = "3.1"      # GF(2^16) Leopard-RS, SIMD, O(n log n) — the wall-breaker (P2)
 # Vendored fork of fec-rs: GF(2^8) classic RS with the *Cauchy* generator matrix
 # (M[j][i] = inv[(m+i)^j]) — byte-identical to the `nanors` library Moonlight uses, so our

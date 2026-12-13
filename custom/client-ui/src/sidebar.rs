@@ -255,7 +255,7 @@ fn quick(ui: &mut Ui, state: &mut AppUiState, actions: &mut Vec<UiAction>) {
         }
     }
 
-    ui.separator();
+    overlay.playback.render(ui, lang);
     ui.add_enabled_ui(!prefs.view_only, |ui| {
         if icon_toggle_row(
             ui,

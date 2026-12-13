@@ -8,7 +8,7 @@ FEATURES="${EASYTIER_FEATURES:-}"
 echo "==> Building upstream libpunktfunk_android.so (arm64-v8a, API 29)..."
 cargo ndk -t arm64-v8a --platform 29 \
   -o "$ROOT/custom/client-android/app/src/main/jniLibs" \
-  build --release -p punktfunk-client-android
+  build --release -p punktfunk-client-android --features punktfunk-core/enhanced-playback
 
 echo "==> Building custom libpf_custom_android_ui.so (arm64-v8a, API 29, strict no-tun)..."
 cargo ndk -t arm64-v8a --platform 29 \

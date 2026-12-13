@@ -1474,5 +1474,7 @@
 	"enhanced_pc_keys_hint": "Select modifiers, then press a key.",
 	"enhanced_pc_keys_clear": "Clear",
 	"enhanced_pc_keys_selected": "Selected modifiers",
-	"enhanced_pc_keys_layout": "US layout"
+	"enhanced_pc_keys_layout": "US layout",
+	"enhanced_playback": "Stream audio",
+	"enhanced_playback_volume": "Stream volume"
 }
