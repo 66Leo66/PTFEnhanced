@@ -1471,6 +1471,41 @@ mod tests {
     }
 
     #[test]
+    fn recap_ignores_preroll_and_counts_an_unexpected_end_once() {
+        use pf_custom_client_core::recap::{Archive, Event, Reading};
+        let dir = std::env::temp_dir().join(pf_custom_client_core::model::new_id("android-recap"));
+        let mut rt = AndroidCustomRuntime::open(dir.clone()).unwrap();
+        let archive = Archive::new(&dir);
+        let reading = Reading {
+            fps: 60,
+            fec_repaired: 123,
+            ..Default::default()
+        };
+        rt.set_in_stream(true, "Desk", "Direct");
+        rt.process_actions(vec![UiAction::RecordSessions(true)]);
+        rt.set_stream_stage(4);
+        rt.ui_state.observe_window(reading, "HEVC");
+        rt.set_stream_stage(0);
+        rt.ui_state.observe_window(reading, "HEVC");
+        rt.ui_state.observe_window(reading, "HEVC");
+        rt.on_stream_ended("disconnected");
+        rt.ui_state.observe_window(reading, "HEVC");
+        rt.on_stream_ended("");
+
+        let ids = archive.list().unwrap();
+        assert_eq!(ids.len(), 1);
+        let report = archive.load(ids[0]).unwrap();
+        assert_eq!(report.samples().len(), 2);
+        assert_eq!(report.samples()[0].fec_repaired, 123);
+        assert_eq!(report.event_rows(), &[1]);
+        assert_eq!(
+            report.samples()[1].events().collect::<Vec<_>>(),
+            [Event::Interrupted]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn mouse_bypasses_open_sidebar_backdrop_while_touch_consumes_it() {
         let dir = std::env::temp_dir().join(format!(
             "pf-android-ptr-test-{}",

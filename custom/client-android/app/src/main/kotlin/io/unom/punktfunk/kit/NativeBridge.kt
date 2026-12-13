@@ -136,5 +136,6 @@ object NativeBridge {
     const val STAT_LOST = 13
     const val STAT_FEC = 15
     const val STAT_RTT_MS = 16
+    const val STAT_WIDTH = 21
     const val STAT_RATE_CUT = 25
 }

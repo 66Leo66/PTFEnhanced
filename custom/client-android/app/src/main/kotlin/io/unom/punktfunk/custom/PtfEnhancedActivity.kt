@@ -168,13 +168,11 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 }
             }
             val decoded = NativeBridge.nativeVideoDecodedSize(h)
-            val hasDecodedSize = decoded != null && decoded.size >= 2 && decoded[0] > 0 && decoded[1] > 0
-            if (hasDecodedSize) {
-                if (decoded!![0] != streamVideoWidth || decoded[1] != streamVideoHeight) {
-                    streamVideoWidth = decoded[0]
-                    streamVideoHeight = decoded[1]
-                    updateVideoSurfaceLayout()
-                }
+                ?.takeIf { it.size >= 2 && it[0] > 0 && it[1] > 0 }
+            if (decoded != null && (decoded[0] != streamVideoWidth || decoded[1] != streamVideoHeight)) {
+                streamVideoWidth = decoded[0]
+                streamVideoHeight = decoded[1]
+                updateVideoSurfaceLayout()
             }
 
             // A stopped decoder retains its last sample. Only record freshly drained windows.
@@ -182,45 +180,12 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             val queryTier = statsHudTier.coerceAtLeast(1)
             val sample = NativeBridge.nativeVideoStatsLines(h, queryTier, false, panelHz, panelHz, "")
                 ?.let { NativeBridge.nativeVideoStatsSample(h) }
-            if (sample != null && sample.size > NativeBridge.STAT_RTT_MS &&
-                sample[NativeBridge.STAT_WINDOW_MS] > 0f
-            ) {
-                val rawFps = when {
-                    sample[NativeBridge.STAT_PRESENTED_FPS] >= 0f -> sample[NativeBridge.STAT_PRESENTED_FPS]
-                    sample[NativeBridge.STAT_DECODED_FPS] >= 0f -> sample[NativeBridge.STAT_DECODED_FPS]
-                    else -> sample[NativeBridge.STAT_RECEIVED_FPS]
-                }
-                val fps = rawFps.coerceAtLeast(0f).roundToInt()
-                val mbps = sample[NativeBridge.STAT_MBPS].coerceAtLeast(0f)
-                val decodeMs = sample[NativeBridge.STAT_DECODE_MS].coerceAtLeast(0f)
-                val windowSecs = (sample[NativeBridge.STAT_WINDOW_MS].coerceAtLeast(1f)) / 1000f
-                val receivedFrames = sample[NativeBridge.STAT_RECEIVED_FPS].coerceAtLeast(0f) * windowSecs
-                val lostFrames = sample[NativeBridge.STAT_LOST].coerceAtLeast(0f)
-                val totalFrames = receivedFrames + lostFrames
-                val lossPct = if (totalFrames > 0f) {
-                    (lostFrames * 100f / totalFrames).coerceIn(0f, 100f)
-                } else {
-                    0f
-                }
-                val rtt = sample[NativeBridge.STAT_RTT_MS].coerceAtLeast(0f)
-                val drsScalePct = if (hasDecodedSize && streamModeWidth > 0) {
-                    ((decoded!![0] * 100L + streamModeWidth / 2) / streamModeWidth).toInt().coerceIn(50, 100)
-                } else {
-                    0
-                }
-                val codec = NativeBridge.nativeVideoCodecLabel(h)
+            val decodedWidth = decoded?.get(0) ?: 0
+            sample?.toVideoWindow(decodedWidth, streamModeWidth)?.let { window ->
                 CustomUiBridge.nativeUpdateTelemetry(
-                    rtt,
-                    mbps,
-                    fps,
-                    decodeMs,
-                    lossPct,
-                    sample[NativeBridge.STAT_FEC].coerceAtLeast(0f).roundToInt(),
-                    drsScalePct,
-                    (sample[NativeBridge.STAT_TARGET_MBPS] * 1000).roundToInt(),
-                    sample.getOrNull(NativeBridge.STAT_RATE_CUT)?.toInt() ?: 0,
-                    receivedFrames > 0f && rawFps == 0f,
-                    codec
+                    window.rttMs, window.mbps, window.fps, window.decodeMs, window.lossPct,
+                    window.fecRepaired, window.scalePct, window.targetKbps, window.rateCut,
+                    window.noOutput, NativeBridge.nativeVideoCodecLabel(h)
                 )
                 overlayView.requestRedraw()
             }

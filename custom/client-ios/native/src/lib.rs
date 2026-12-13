@@ -1317,11 +1317,17 @@ mod tests {
             window_ms: 1_000,
             width: 1920,
             rtt_us: Some(12_725),
+            fec: 87,
             target_kbps: 30_000,
             ..Default::default()
         });
         let live = recap_test::drain_frame();
-        with_runtime(|rt| rt.set_in_stream(false, "", "")).unwrap();
+        // SAFETY: The static message outlives the callback.
+        unsafe { pf_custom_ios_on_stream_ended(c"disconnected".as_ptr()) };
+        receive(&punktfunk_core::hud::StatsSnapshot {
+            window_ms: 1_000,
+            ..Default::default()
+        });
         let archive = pf_custom_client_core::recap::Archive::new(&dir);
         let reports = archive.list().unwrap();
         assert_eq!(reports.len(), 1);
@@ -1332,6 +1338,12 @@ mod tests {
         assert_eq!(sample.scale_pct, 75);
         assert_eq!(sample.rtt_us, 12_725);
         assert_eq!(sample.target_kbps, 30_000);
+        assert_eq!(sample.fec_repaired, 87);
+        assert_eq!(report.event_rows(), &[1]);
+        assert_eq!(
+            report.samples()[1].events().collect::<Vec<_>>(),
+            [pf_custom_client_core::recap::Event::Interrupted]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
