@@ -11,11 +11,11 @@ use crate::abr::{Action, ProbeReport, Tick};
 pub(crate) const ABR_TRAJECTORY_WINDOWS: usize = 64;
 
 impl DataPump {
-    /// The session's ABR feed, from what the Welcome negotiated and both ends' ports.
+    /// Seed the feed with the same policy and encoder target the HUD sees at connect.
     pub(super) fn feed(&self, session_start: Instant) -> Feed {
         Feed::new(
             Facts {
-                bitrate_kbps: self.bitrate_kbps,
+                bitrate_kbps: self.shared.fixed_kbps.load(Ordering::Relaxed),
                 resolved_bitrate_kbps: self.resolved_bitrate_kbps,
                 codec: self.negotiated_codec,
                 bit_depth: self.bit_depth,
@@ -34,9 +34,8 @@ impl DataPump {
         )
     }
 
-    /// Read what the feed hears this iteration and tick it. The control task's events are
-    /// drained once, first; every read precedes the tick, in the order the driver hears it.
-    /// Returns whether a probe burst is in flight, and the tick.
+    /// Apply the control task's events before each tick. A change of rate policy clears
+    /// the previous policy's warnings even if its last report window is still open.
     pub(super) fn feed_driver(&mut self, lp: &mut PumpLoop, clock_offset_ns: i64) -> (bool, Tick) {
         let events = drain_events(&self.events);
         if let Some(bandwidth) = events.bandwidth {
@@ -44,6 +43,14 @@ impl DataPump {
             lp.feed
                 .driver
                 .on_bandwidth(bandwidth.fixed_kbps, self.pyrowave_floor_kbps);
+            let fixed = bandwidth.fixed_kbps.unwrap_or(0);
+            if self.shared.fixed_kbps.swap(fixed, Ordering::Relaxed) != fixed {
+                self.shared.rate_cut.store(0, Ordering::Relaxed);
+                self.shared.quality_floor_kbps.store(0, Ordering::Relaxed);
+                self.shared
+                    .unsustainable_pin_kbps
+                    .store(0, Ordering::Relaxed);
+            }
         }
         // Re-sync invalidates the staleness run under the old offset.
         if events.resynced {

@@ -1,4 +1,5 @@
-//! The far mesh node forwards only packets that fit the tunnel to a loopback host.
+//! The far node forwards only packets that fit the tunnel. Both routes exercise
+//! live rate changes and record two HUD windows from the loopback host.
 
 use easytier_core::gateway::DataPlaneUdpSocket;
 use pf_custom_client_core::{EasyTierManager, EasyTierNetworkProfile};
@@ -58,6 +59,7 @@ fn verify_client(
         ClientStore, ConnectTarget, FailoverOrchestrator, HostAddress, HostEntry, StreamPrefs,
     };
     use punktfunk_core::client::{ConnectParams, NativeClient};
+    use punktfunk_core::quic::{StreamPolicy, BANDWIDTH_MODE_FIXED};
     use std::time::Instant;
     let pin = NativeClient::probe_identity("127.0.0.1", port, Duration::from_secs(3))
         .expect("identity of local synthetic host");
@@ -120,16 +122,33 @@ fn verify_client(
         let client = NativeClient::connect(args)?;
         let started = Instant::now();
         let mut recorder = Recorder::start();
-        for _ in 0..2 {
+        assert!(!client.hud_snapshot().auto_rate);
+        // Decoders cache this before the first live policy arrives.
+        assert!(client.wants_decode_latency());
+        let fixed = StreamPolicy {
+            bandwidth_mode: BANDWIDTH_MODE_FIXED,
+            target_kbps: 4_000,
+            ..Default::default()
+        };
+        for policy in [StreamPolicy::default(), fixed] {
+            client.set_stream_policy(policy)?;
             for _ in 0..10 {
                 client.next_frame(Duration::from_secs(5))?;
             }
             let window = client.hud_snapshot();
+            assert_eq!(window.auto_rate, policy.fixed_kbps().is_none());
+            if let Some(rate) = policy.fixed_kbps() {
+                assert_eq!(window.target_kbps, rate);
+                assert_eq!(window.rate_cut, None);
+            }
             recorder.observe(Reading::from_hud(&window, None).expect("nonempty video window"));
         }
         let report = recorder.finish().unwrap();
         assert_eq!(report.samples().len(), 2);
-        assert!(report.samples().iter().all(|row| row.kbps > 0 && row.fps > 0));
+        assert!(report
+            .samples()
+            .iter()
+            .all(|row| row.kbps > 0 && row.fps > 0));
         eprintln!(
             "video relay={relay} shards={} frames=20 elapsed={:?} mean_kbps={}",
             client.shard_payload,

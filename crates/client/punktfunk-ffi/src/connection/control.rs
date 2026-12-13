@@ -650,9 +650,9 @@ pub unsafe extern "C" fn punktfunk_connection_report_decode_us(
     })
 }
 
-/// Whether [`punktfunk_connection_report_decode_us`] is worth calling: writes true
-/// only when Automatic bitrate is armed (non-PyroWave). Skip the per-frame
-/// measurement otherwise. Constant for the session. Writes false on a NULL connection.
+/// Whether to call [`punktfunk_connection_report_decode_us`] for this session.
+/// Decoders need timing when Automatic is active or can be selected mid-stream.
+/// Writes false on a NULL connection.
 ///
 /// # Safety
 /// `c` is a valid connection handle; `out` is writable (NULL is skipped).

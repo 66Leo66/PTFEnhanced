@@ -28,8 +28,6 @@ pub(super) struct DataPump {
     /// Host encode-stage window ([`super::super::frame_channel::EncodeLatAcc`]);
     /// fed by the datagram task, not the overlay's lossy `host_timing` plane.
     pub(super) encode_lat: Arc<Mutex<super::super::frame_channel::EncodeLatAcc>>,
-    /// Embedder-requested rate. `0` = Automatic (the only case ABR arms).
-    pub(super) bitrate_kbps: u32,
     /// Rate the host actually configured (Welcome echo; old host echoes 0).
     pub(super) resolved_bitrate_kbps: u32,
     pub(super) negotiated_codec: u8,
@@ -453,10 +451,9 @@ impl DataPump {
         };
     }
 
-    /// Feed one frame's capture → received delay to ABR, which nets out the
-    /// host's share by pts, and unchanged to the standing-latency floor and
-    /// [`JumpToLive`]. ABR hears of a jump only once its flush is judged
-    /// ([`Shed::tell`]). `true` = the backlog was shed, this frame with it.
+    /// Feed capture-to-receive delay to ABR and the latency detectors. Only a real
+    /// backlog counts toward a warning about the current fixed rate. Return true when
+    /// the flush drops this frame.
     fn jump_to_live(
         &mut self,
         lp: &mut PumpLoop,
@@ -502,10 +499,11 @@ impl DataPump {
                  the queue-depth detector stays armed"
             ),
             Shed::Real { sheds } => {
-                if self.bitrate_kbps != 0 && sheds == PIN_SHEDS_TO_WARN {
+                let fixed = self.shared.fixed_kbps.load(Ordering::Relaxed);
+                if fixed != 0 && sheds == PIN_SHEDS_TO_WARN {
                     // The host's rate: under PyroWave the stored number only says Fixed.
                     let pinned_kbps = match self.shared.live_bitrate_kbps.load(Ordering::Relaxed) {
-                        0 => self.bitrate_kbps,
+                        0 => fixed,
                         live => live,
                     };
                     self.shared
@@ -578,8 +576,7 @@ mod tests {
 
     type FeedbackRx = std::sync::mpsc::Receiver<crate::quic::v2::dgram::Feedback>;
 
-    /// A pump on an idle loopback with an explicit rate, so no controller or probe runs. Its
-    /// feedback datagrams land on the returned receiver.
+    /// Start a loopback pump at a fixed rate and collect its feedback datagrams.
     fn test_pump(
         session: Session,
         shared: Arc<ClientShared>,
@@ -595,6 +592,7 @@ mod tests {
             let _ = fb_tx.send(*fb);
         }));
         let (events_tx, events) = std::sync::mpsc::channel();
+        shared.fixed_kbps.store(20_000, Ordering::Relaxed);
         let pump = DataPump {
             session,
             shared,
@@ -602,7 +600,6 @@ mod tests {
             events,
             events_tx,
             encode_lat: Arc::new(Mutex::new(Default::default())),
-            bitrate_kbps: 20_000,
             resolved_bitrate_kbps: 20_000,
             negotiated_codec: codec,
             bit_depth: 8,
