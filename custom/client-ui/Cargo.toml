@@ -18,6 +18,7 @@ egui = "0.31"
 tracing = "0.1"
 
 [dev-dependencies]
+opus = "0.4"
 punktfunk-core = { path = "../../crates/core/punktfunk-core", features = ["quic", "enhanced-playback"] }
 
 [lints]
