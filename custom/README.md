@@ -7,12 +7,26 @@ All custom client, UI, EasyTier (`no-tun`), and packaging code lives strictly un
 ## Components
 
 - `custom/client-core`: Shared Rust core — `HostEntry` with ordered multi-address `Direct` / `EasyTier` endpoints sharing one pinned credential, sequential failover + per-address connect + immediate stop-on-auth-error, strict `no_tun = true` EasyTier TOML sanitizer with dynamic localhost UDP `[[port_forward]]`, on-demand startup + configurable warm keepalive, EasyTier MTU cap (`1200–1280` B), and codec policy.
-- `custom/client-ui`: Shared Rust `egui` UI — PTFEnhanced dark theme, OS CJK fallback fonts, Hosts Launcher Home, Host Detail & Multi-Address List, Connecting Progress & Master-Password Pairing modals, EasyTier TOML Manager, Settings + Android 13+ sideload Accessibility onboarding, and In-Stream AssistiveTouch auto-dimming draggable edge dock + 280dp icon+text Slide-Over Sidebar + Stats HUD.
+- `custom/client-ui`: Shared Rust `egui` UI — PTFEnhanced dark theme, OS CJK fallback fonts, Hosts Launcher Home, Host Detail & Multi-Address List, Connecting Progress & Master-Password Pairing modals, EasyTier TOML Manager, Settings + Android 13+ sideload Accessibility onboarding, and In-Stream AssistiveTouch auto-dimming draggable edge dock + tabbed slide-over sidebar + Stats HUD.
 - `custom/client-win`: Single portable Windows/Desktop executable (`ptfenhanced-client.exe`, zero WinUI 3 / MSIX / WebView2 / JRE) built on SDL3 + Vulkan (`pf-presenter`) + hardware decode + WASAPI + double-buffered Vulkan `egui` overlay pass.
 - `custom/client-android`: Thin Kotlin Android app (minSdk 29 / `arm64-v8a`) hosting zero-copy `SurfaceView` / `AMediaCodec` + `AAudio`, transparent on-demand `egui` overlay (`pf-custom-android-ui`), `ACTION_OPEN_DOCUMENT` `.toml` picker, `InputMethodManager` bridge, foreground-only `KeyCaptureService` (`AccessibilityService`), and Android 13+ restricted-settings onboarding.
 - `custom/client-ios`: Thin UIKit + Metal iOS/iPadOS 17+ app (`arm64`, unsigned sideloadable `.ipa`) combining unified Rust staticlib (`pf-custom-ios-native`: `punktfunk-ffi` + Skia-free console stubs + `custom/client-ui` `PFG1` + strict `no-tun` EasyTier) with upstream `PunktfunkKit` (VideoToolbox/Metal, `AVAudioEngine`, `GCMouse` + `prefersPointerLocked`, `GCKeyboard`, `GamepadCapture`, `ClipboardSync`), CoreText system CJK font loading, and `UIDocumentPickerViewController` `.toml` import.
 - `custom/host-updater`: Lightweight self-extracting Windows overlay updater (`ptfenhanced-host-updater-win-x64-<ver>.exe`) that auto-detects an existing Punktfunk install, gracefully stops `PunktfunkHost` service and `punktfunk-tray.exe`, atomically replaces `punktfunk-host.exe`, `punktfunk-capture-worker.exe`, and `web\.output` (with rollback on error), and restarts service and tray.
 - `custom/packaging`: Windows Host Inno Setup installer (`host-installer.iss`), portable Windows Client zip script (`package-win-client.ps1`), Android APK script (`build-android-apk.sh`), unsigned i(Pad)OS IPA script (`build-ios-ipa.sh`), and upstream sync dry-run verification (`upstream-sync-dry-run.sh`).
+
+## Stream sidebar
+
+Quick opens the keyboard or desktop window controls and manages View only, the microphone and clipboard.
+Input holds shortcuts, touch and mouse modes. Video holds display selection and live quality.
+Stats shows the active route, connection details and performance overlay controls.
+Each tab scrolls separately. Hide and Disconnect stay visible.
+
+## PC keyboard
+
+Choose PC keyboard in Quick or Input. The 87-key layout scrolls sideways on narrow screens.
+Select one or more modifiers, then a key. Send taps just the selected modifiers.
+Clear and Hide discard any pending modifiers. The host's layout determines the characters.
+On Android and iOS, System keyboard still opens the normal text input method.
 
 ## Android keyboard access
 

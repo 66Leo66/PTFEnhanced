@@ -2,6 +2,7 @@
 
 use pf_custom_client_ui::{overlay::MicError, StreamOverlayState};
 use punktfunk_core::client::NativeClient;
+use punktfunk_core::input::{InputEvent, InputKind};
 use punktfunk_core::quic::{GRANT_CLIPBOARD, GRANT_MIC, HOST_CAP_CLIPBOARD};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -44,6 +45,27 @@ impl Peer for Arc<NativeClient> {
             };
         while !stop.load(Ordering::SeqCst) {
             thread::park();
+        }
+    }
+}
+
+fn chord_events(vks: &[u8]) -> impl Iterator<Item = InputEvent> + '_ {
+    let down = vks.iter().map(|&vk| (InputKind::KeyDown, vk));
+    let up = vks.iter().rev().map(|&vk| (InputKind::KeyUp, vk));
+    down.chain(up).map(|(kind, vk)| InputEvent {
+        kind,
+        _pad: [0; 3],
+        code: u32::from(vk),
+        x: 0,
+        y: 0,
+        flags: 0,
+    })
+}
+
+impl Inputs {
+    pub fn chord(&self, vks: &[u8]) {
+        for event in chord_events(vks) {
+            let _ = self.client.send_input(&event);
         }
     }
 }
@@ -167,6 +189,25 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modifiers_surround_the_key_and_release_in_reverse() {
+        let events: Vec<_> = chord_events(&[0xA2, 0xA4, 0x2E])
+            .map(|ev| (ev.kind, ev.code))
+            .collect();
+        use InputKind::{KeyDown, KeyUp};
+        assert_eq!(
+            events,
+            [
+                (KeyDown, 0xA2),
+                (KeyDown, 0xA4),
+                (KeyDown, 0x2E),
+                (KeyUp, 0x2E),
+                (KeyUp, 0xA4),
+                (KeyUp, 0xA2),
+            ]
+        );
+    }
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 

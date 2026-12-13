@@ -1175,6 +1175,8 @@ impl Shell {
             }
             C::Disconnect => {
                 if let Some(st) = stream.as_mut() {
+                    // A host close can arrive before the pump sees the local stop.
+                    st.canceled = true;
                     st.request_quit();
                 }
                 self.capture_off();

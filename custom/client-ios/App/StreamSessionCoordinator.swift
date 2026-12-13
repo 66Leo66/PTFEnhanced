@@ -61,8 +61,14 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
                     name: .punktfunkRingOpen,
                     object: NSNumber(value: open)
                 )
-            case "send_special_key":
-                sendSpecialCombo(obj["combo"] as? String ?? "")
+            case "hide_soft_keyboard":
+                if let connection {
+                    NotificationCenter.default.post(
+                        name: .punktfunkToggleSoftKeyboard, object: connection, userInfo: ["show": false]
+                    )
+                }
+            case "send_chord":
+                sendChord(obj["vks"] as? [UInt32] ?? [])
             case "update_stream_policy":
                 let maxFps = UInt32(obj["max_fps"] as? Int ?? 0)
                 let scalePct = UInt8(obj["scale_pct"] as? Int ?? 0)
@@ -397,31 +403,11 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         refreshInputs()
     }
 
-    private func sendSpecialCombo(_ combo: String) {
-        guard let conn = connection, !currentViewOnly else { return }
-        switch combo {
-        case "esc":
-            sendChord(conn, vks: [0x1B]) // VK_ESCAPE
-        case "win":
-            sendChord(conn, vks: [0x5B]) // VK_LWIN
-        case "alt_tab":
-            sendChord(conn, vks: [0x12, 0x09]) // VK_MENU + VK_TAB
-        case "ctrl_alt_del":
-            sendChord(conn, vks: [0x11, 0x12, 0x2E]) // VK_CONTROL + VK_MENU + VK_DELETE
-        default:
-            break
-        }
-    }
-
-    private func sendChord(_ conn: PunktfunkConnection, vks: [UInt32]) {
-        for vk in vks {
-            conn.sendKey(vk: vk, down: true)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(40)) {
-            for vk in vks.reversed() {
-                conn.sendKey(vk: vk, down: false)
-            }
-        }
+    private func sendChord(_ vks: [UInt32]) {
+        guard let conn = connection, !currentViewOnly, (1...9).contains(vks.count),
+              vks.allSatisfy({ (1...254).contains($0) }) else { return }
+        for vk in vks { conn.sendKey(vk: vk, down: true) }
+        for vk in vks.reversed() { conn.sendKey(vk: vk, down: false) }
     }
 
     // MARK: - 1 Hz Telemetry Relay

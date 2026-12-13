@@ -5,20 +5,23 @@ mod connection;
 mod displays;
 pub mod fonts;
 pub mod i18n;
+mod keyboard;
 pub mod launcher;
 pub mod modals;
 mod network;
 pub mod overlay;
 pub mod pfg1;
+mod sidebar;
 pub mod state;
 pub mod theme;
 pub mod widgets;
 
 pub use i18n::Lang;
 pub use overlay::{DockEdge, StreamHudTelemetry, StreamOverlayState, DESKTOP_TOP_BAR_HEIGHT};
+pub use sidebar::SidebarTab;
 pub use state::{
     ActiveTab, AppUiState, AppUpdatePhase, AppUpdateState, ConnectingModalState, PairingCompletion,
-    PairingMethod, PairingModalState, PlatformKind, SafeInsets, SettingsFormDraft, SpecialKeyCombo,
+    PairingMethod, PairingModalState, PlatformKind, SafeInsets, SettingsFormDraft,
     StreamConnectStage, UiAction,
 };
 pub use theme::{apply_mobile_metrics, apply_ptfenhanced_theme};
@@ -616,6 +619,7 @@ mod tests {
         let mut state = AppUiState::new(PlatformKind::Android);
         state.in_stream = true;
         state.overlay.sidebar_open = true;
+        state.overlay.sidebar_tab = SidebarTab::Video;
         state.overlay.host_supports_stream_policy = false;
         state.overlay.live_prefs.stats_hud = pf_custom_client_core::StatsHudMode::Detailed;
         state.overlay.telemetry = StreamHudTelemetry {
