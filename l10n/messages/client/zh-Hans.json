@@ -52,5 +52,16 @@
 	"enhanced_path_check_video": "主机已响应，但尚未收到画面。请检查主机画面捕获并测试此地址。",
 	"enhanced_path_loss": "视频丢包率较高。请测试此地址并尝试降低码率。",
 	"enhanced_path_after": "{stage} · {seconds} 秒",
-	"enhanced_path_last": "上次串流采样"
+	"enhanced_path_last": "上次串流采样",
+	"enhanced_keys_setup": "可选的 Shizuku 设置",
+	"enhanced_keys_consent": "经你授权后，Shizuku 可以启用本应用的键盘服务，并在使用期间服务无响应时重启它。",
+	"enhanced_keys_authorize": "使用 Shizuku 启用",
+	"enhanced_keys_stop": "停止自动恢复",
+	"enhanced_keys_auto": "自动恢复已开启，停用服务或停止恢复后会关闭。",
+	"enhanced_keys_pending": "正在等待 Shizuku…",
+	"enhanced_keys_waiting": "正在等待 Android 重新连接键盘服务…",
+	"enhanced_keys_unavailable": "请启动 Shizuku 13 或更高版本，或使用 Android 的无障碍设置。",
+	"enhanced_keys_denied": "请在 Shizuku 中授予权限，或使用 Android 的无障碍设置。",
+	"enhanced_keys_failed": "请在 Android 的无障碍设置中检查键盘服务。",
+	"enhanced_keys_disconnected": "键盘服务已启用，但尚未连接。"
 }

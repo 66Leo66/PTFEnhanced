@@ -28,7 +28,7 @@ object CustomUiBridge {
     external fun nativeTextInput(text: String)
     external fun nativeKeyEvent(keyCode: Int, pressed: Boolean)
     external fun nativeImportToml(stem: String, content: String)
-    external fun nativeSetAccessibilityActive(active: Boolean)
+    external fun nativeSetKeyboardAccess(active: Boolean, automatic: Boolean, status: Int)
     external fun nativeSetAppVersion(version: String)
     external fun nativeSetUpdateState(
         phaseCode: Int,

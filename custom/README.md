@@ -14,6 +14,15 @@ All custom client, UI, EasyTier (`no-tun`), and packaging code lives strictly un
 - `custom/host-updater`: Lightweight self-extracting Windows overlay updater (`ptfenhanced-host-updater-win-x64-<ver>.exe`) that auto-detects an existing Punktfunk install, gracefully stops `PunktfunkHost` service and `punktfunk-tray.exe`, atomically replaces `punktfunk-host.exe`, `punktfunk-capture-worker.exe`, and `web\.output` (with rollback on error), and restarts service and tray.
 - `custom/packaging`: Windows Host Inno Setup installer (`host-installer.iss`), portable Windows Client zip script (`package-win-client.ps1`), Android APK script (`build-android-apk.sh`), unsigned i(Pad)OS IPA script (`build-ios-ipa.sh`), and upstream sync dry-run verification (`upstream-sync-dry-run.sh`).
 
+## Android keyboard access
+
+Android's accessibility settings can enable keyboard capture on their own.
+The optional Shizuku path requires Shizuku 13 or later and an explicit grant.
+It can restart an enabled service once per disconnection while the app has focus.
+Stopping recovery leaves the Android service unchanged. Disabling the service also stops recovery.
+
+Only a focused, interactive stream filters keys. The service does not read screen content.
+
 ## Migrating from Official Punktfunk Windows Host
 
 Because `pf-vdisplay` and `pf-driver-proto` are byte-for-byte untouched and all persistent state (`%ProgramData%\punktfunk\`) uses the exact same schema, migrating from an existing official Punktfunk Windows host is a non-destructive in-place binary swap. Your installed signed virtual display driver (with Secure Boot ON), host TLS fingerprint, `host.env`, settings, and already-paired clients (`native-clients.json`) are all preserved.

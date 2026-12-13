@@ -36,6 +36,10 @@ android {
         }
     }
 
+    buildFeatures {
+        aidl = true
+    }
+
     signingConfigs {
         create("sideload") {
             val envPath = System.getenv("PTF_KEYSTORE_PATH")
@@ -87,6 +91,8 @@ tasks.register("verifyReleaseVersion") {
 
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-ktx:1.10.0")
     implementation("androidx.appcompat:appcompat:1.7.0")

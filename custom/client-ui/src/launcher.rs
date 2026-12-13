@@ -2994,7 +2994,50 @@ fn render_settings(
                     actions.push(UiAction::OpenAndroidAccessibilitySettings);
                 }
             });
+            render_keyboard_access(ui, state, actions);
         });
+    }
+}
+
+fn render_keyboard_access(ui: &mut Ui, state: &AppUiState, actions: &mut Vec<UiAction>) {
+    use pf_l10n::client as m;
+    let lang = state.active_lang;
+    let automatic = state.android_keyboard_recovery;
+    let status = state.android_keyboard_status;
+    ui.separator();
+    ui.strong(lang.message(m::enhanced_keys_setup));
+    let hint = if automatic {
+        m::enhanced_keys_auto
+    } else {
+        m::enhanced_keys_consent
+    };
+    ui.add(egui::Label::new(lang.message(hint)).wrap());
+    let message: Option<fn() -> &'static str> = match status {
+        1 => Some(m::enhanced_keys_pending),
+        2 => Some(m::enhanced_keys_waiting),
+        3 => Some(m::enhanced_keys_unavailable),
+        4 => Some(m::enhanced_keys_denied),
+        5 => Some(m::enhanced_keys_failed),
+        6 => Some(m::enhanced_keys_disconnected),
+        _ => None,
+    };
+    if let Some(message) = message {
+        let color = if status <= 2 {
+            theme::TEXT_MUTED
+        } else {
+            theme::WARNING_FG
+        };
+        ui.add(egui::Label::new(RichText::new(lang.message(message)).color(color)).wrap());
+    }
+    if status != 1 {
+        let label = if automatic {
+            m::enhanced_keys_stop
+        } else {
+            m::enhanced_keys_authorize
+        };
+        if icon_text_button(ui, "⚙", lang.message(label), ButtonTone::Secondary).clicked() {
+            actions.push(UiAction::SetAndroidKeyboardAccess(!automatic));
+        }
     }
 }
 

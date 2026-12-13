@@ -348,6 +348,7 @@ pub enum UiAction {
     OpenAppReleaseNotes(String),
     OpenAndroidAppInfo,
     OpenAndroidAccessibilitySettings,
+    SetAndroidKeyboardAccess(bool),
 
     // Live mid-stream controls
     SidebarToggled(bool),
@@ -445,6 +446,8 @@ pub struct AppUiState {
 
     // Android hardware keyboard AccessibilityService live status
     pub android_accessibility_active: bool,
+    pub android_keyboard_recovery: bool,
+    pub android_keyboard_status: i32,
 
     // System bar, cutout, and IME insets in logical points (dp)
     pub safe_insets: SafeInsets,
@@ -481,6 +484,8 @@ impl AppUiState {
             settings_draft: None,
             app_update: AppUpdateState::default(),
             android_accessibility_active: false,
+            android_keyboard_recovery: false,
+            android_keyboard_status: 0,
             safe_insets: SafeInsets::default(),
             overlay: StreamOverlayState::default(),
         }
