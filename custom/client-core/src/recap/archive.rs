@@ -9,7 +9,7 @@ use std::time::Duration;
 
 pub const KEEP: usize = 5;
 const MAGIC: &[u8] = b"PFNR\x01";
-const ROW_SIZE: usize = 24;
+const ROW_SIZE: usize = 25;
 
 #[derive(Clone)]
 pub struct Archive(PathBuf);
@@ -152,6 +152,7 @@ impl Archive {
             let sample = Sample::read(&mut input)?;
             if sample.loss_bp > 10_000
                 || sample.scale_pct > 100
+                || sample.flags >> Event::ALL.len() != 0
                 || report
                     .rows
                     .last()
@@ -224,7 +225,7 @@ impl Sample {
         out.write_u16::<Le>(self.loss_bp)?;
         out.write_u16::<Le>(self.decode_tenths_ms)?;
         out.write_u8(self.scale_pct)?;
-        out.write_u8(self.flags)
+        out.write_u16::<Le>(self.flags)
     }
 
     fn read(input: &mut impl Read) -> io::Result<Self> {
@@ -237,7 +238,7 @@ impl Sample {
             loss_bp: input.read_u16::<Le>()?,
             decode_tenths_ms: input.read_u16::<Le>()?,
             scale_pct: input.read_u8()?,
-            flags: input.read_u8()?,
+            flags: input.read_u16::<Le>()?,
         })
     }
 }
@@ -269,7 +270,7 @@ impl Report {
                 write!(out, "{}", row.scale_pct)?;
             }
             for event in Event::ALL {
-                write!(out, ",{}", u8::from(row.flags & event as u8 != 0))?;
+                write!(out, ",{}", u8::from(row.flags & event as u16 != 0))?;
             }
             writeln!(out)?;
         }

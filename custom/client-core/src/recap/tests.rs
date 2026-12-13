@@ -104,16 +104,17 @@ fn compact_storage_roundtrips_with_bounded_retention_and_export_lifetime() {
     let mut lines = csv.lines();
     let header = lines.next().unwrap();
     assert!(header.contains("rate_cut_loss"));
+    assert!(header.ends_with(",stream_interrupted"));
     for forbidden in ["host", "address", "credential", "route", "device", "token"] {
         assert!(!header.contains(forbidden));
     }
     assert_eq!(
         lines.next().unwrap(),
-        "5,1000,32500,40000,20.500,60,0.00,2.4,100,0,0,0,0,0,0,0,0"
+        "5,1000,32500,40000,20.500,60,0.00,2.4,100,0,0,0,0,0,0,0,0,0"
     );
     assert_eq!(
         lines.next().unwrap(),
-        "5,2000,32500,15000,20.500,60,4.25,2.4,100,0,1,0,1,0,0,0,0"
+        "5,2000,32500,15000,20.500,60,4.25,2.4,100,0,1,0,1,0,0,0,0,0"
     );
     assert_eq!(lines.next(), None);
     drop(export);
@@ -122,10 +123,62 @@ fn compact_storage_roundtrips_with_bounded_retention_and_export_lifetime() {
         std::fs::metadata(dir.join("network-recaps/5.pfnr"))
             .unwrap()
             .len(),
-        6 + 2 * 24
+        6 + 2 * 25
     );
     archive.delete(5).unwrap();
     assert!(archive.load(5).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn retries_mark_one_window_and_reset_the_baseline_for_recovery() {
+    let mut stream = Recorder::start();
+    stream.interrupted();
+    assert!(stream.report().samples().is_empty());
+    stream.record(Duration::from_secs(1), quiet());
+    stream.interrupted();
+    stream.interrupted();
+    stream.record(
+        Duration::from_secs(2),
+        Reading {
+            rtt_ms: 150.0,
+            scale_pct: 50,
+            ..quiet()
+        },
+    );
+    stream.record(
+        Duration::from_secs(3),
+        Reading {
+            loss_pct: 6.0,
+            ..quiet()
+        },
+    );
+    stream.interrupted();
+    let report = stream.finish().unwrap();
+    assert_eq!(report.event_rows(), [0, 2]);
+    assert_eq!(
+        report.rows[0].events().collect::<Vec<_>>(),
+        [Event::Interrupted]
+    );
+    assert_eq!(
+        report.rows[2].events().collect::<Vec<_>>(),
+        [Event::Loss, Event::Interrupted]
+    );
+
+    let dir = std::env::temp_dir().join(crate::model::new_id("recap-retry"));
+    let archive = Archive::new(&dir);
+    archive.save(&report).unwrap();
+    let saved = archive.load(report.started_ms()).unwrap();
+    assert_eq!(saved.samples(), report.samples());
+    let csv = archive.export(&saved).unwrap();
+    let data = std::fs::read_to_string(csv.path()).unwrap();
+    let flags: Vec<_> = data
+        .lines()
+        .skip(1)
+        .map(|s| s.rsplit(',').next().unwrap())
+        .collect();
+    assert_eq!(flags, ["1", "0", "1"]);
+    drop(csv);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -194,7 +247,15 @@ fn invalid_archives_are_rejected_without_hiding_valid_sessions() {
     let root = dir.join("network-recaps");
     let good = fs::read(root.join("1.pfnr")).unwrap();
     let bad = root.join("2.pfnr");
-    for (index, value) in [(0, 0), (4, 3), (5, 2), (25, 255), (28, 101), (31, 0)] {
+    for (index, value) in [
+        (0, 0),
+        (4, 3),
+        (5, 2),
+        (25, 255),
+        (28, 101),
+        (30, 2),
+        (32, 0),
+    ] {
         let mut bytes = good.clone();
         bytes[index] = value;
         fs::write(&bad, bytes).unwrap();
@@ -206,7 +267,7 @@ fn invalid_archives_are_rejected_without_hiding_valid_sessions() {
         .write(true)
         .open(&bad)
         .unwrap()
-        .set_len((6 + 24 * (LIMIT + 1)) as u64)
+        .set_len((6 + 25 * (LIMIT + 1)) as u64)
         .unwrap();
     assert!(archive.load(2).is_err());
     fs::write(root.join("3.csv"), "").unwrap();

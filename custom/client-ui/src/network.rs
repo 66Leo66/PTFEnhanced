@@ -121,8 +121,9 @@ impl Path {
 }
 
 impl AppUiState {
-    /// Read the route and stage before the shell drops its session.
-    pub fn stream_failure(&self, reason: &str) -> String {
+    /// Mark the interruption and read the last route sample before the shell ends the session.
+    pub fn stream_failure(&mut self, reason: &str) -> String {
+        self.note_stream_interruption();
         let Some(path) = self.connection.path() else {
             return reason.to_owned();
         };

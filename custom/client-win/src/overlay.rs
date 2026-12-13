@@ -751,6 +751,7 @@ impl Overlay for PtfEnhancedOverlay {
                 self.ui_state.banner_error = Some(message.to_owned());
             }
             SessionPhase::Reconnecting(reason) => {
+                self.ui_state.note_stream_interruption();
                 self.inputs = None;
                 self.held_hotkey = None;
                 let overlay = &mut self.ui_state.overlay;

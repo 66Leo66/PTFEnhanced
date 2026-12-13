@@ -125,6 +125,7 @@
 	"enhanced_recap_decoder_cut": "因解码过慢降低码率",
 	"enhanced_recap_encoder_cut": "因编码过慢降低码率",
 	"enhanced_recap_delay_cut": "因网络延迟降低码率",
+	"enhanced_recap_interrupted": "串流中断",
 	"enhanced_recap_live": "最新",
 	"enhanced_recap_target": "目标码率",
 	"enhanced_recap_decoder": "解码",

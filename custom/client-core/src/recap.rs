@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const LIMIT: usize = 86_400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
+#[repr(u16)]
 pub enum Event {
     Latency = 1,
     Loss = 2,
@@ -23,10 +23,11 @@ pub enum Event {
     DecodeCut = 32,
     EncodeCut = 64,
     DelayCut = 128,
+    Interrupted = 256,
 }
 
 impl Event {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Latency,
         Self::Loss,
         Self::Scale,
@@ -35,6 +36,7 @@ impl Event {
         Self::DecodeCut,
         Self::EncodeCut,
         Self::DelayCut,
+        Self::Interrupted,
     ];
 
     fn cut(reason: RateCut) -> Self {
@@ -57,6 +59,7 @@ impl Event {
             Self::DecodeCut => "rate_cut_decoder",
             Self::EncodeCut => "rate_cut_encoder",
             Self::DelayCut => "rate_cut_delay",
+            Self::Interrupted => "stream_interrupted",
         }
     }
 }
@@ -112,14 +115,14 @@ pub struct Sample {
     pub loss_bp: u16,
     pub decode_tenths_ms: u16,
     pub scale_pct: u8,
-    flags: u8,
+    flags: u16,
 }
 
 impl Sample {
     pub fn events(self) -> impl Iterator<Item = Event> {
         Event::ALL
             .into_iter()
-            .filter(move |e| self.flags & *e as u8 != 0)
+            .filter(move |e| self.flags & *e as u16 != 0)
     }
 
     fn new(elapsed: Duration, r: Reading) -> Self {
@@ -180,7 +183,7 @@ impl Detector {
             let delta = rtt.saturating_sub(self.normal_rtt_us);
             let threshold = (self.normal_rtt_us / 2).max(30_000);
             if !self.lagging && delta >= threshold {
-                row.flags |= Event::Latency as u8;
+                row.flags |= Event::Latency as u16;
                 self.lagging = true;
             } else if delta < threshold / 2 {
                 self.lagging = false;
@@ -190,14 +193,14 @@ impl Detector {
         }
         // Hysteresis groups sustained loss into a single event.
         if !self.losing && row.loss_bp >= 200 {
-            row.flags |= Event::Loss as u8;
+            row.flags |= Event::Loss as u16;
             self.losing = true;
         } else if row.loss_bp < 100 {
             self.losing = false;
         }
         if let Some(last) = self.last {
             if row.scale_pct > 0 && last.scale_pct.saturating_sub(row.scale_pct) >= 3 {
-                row.flags |= Event::Scale as u8;
+                row.flags |= Event::Scale as u16;
             }
             if let Some(cut) = reason {
                 if row.target_kbps > 0
@@ -206,7 +209,7 @@ impl Detector {
                         prev != cut || row.elapsed_ms.saturating_sub(ms) >= 5_000
                     })
                 {
-                    row.flags |= Event::cut(cut) as u8;
+                    row.flags |= Event::cut(cut) as u16;
                     self.last_cut = Some((cut, row.elapsed_ms));
                 }
             }
@@ -302,6 +305,19 @@ impl Recorder {
         let mut row = Sample::new(elapsed, reading);
         self.detector.check(&mut row, reading.cut);
         self.report.push(row);
+    }
+
+    /// Mark the final measurement before a retry or an unexpected end. Repeated
+    /// dial failures share that window until a new picture arrives.
+    pub fn interrupted(&mut self) {
+        self.detector = Detector::default();
+        let len = self.report.rows.len();
+        if let Some(row) = self.report.rows.last_mut() {
+            if row.flags == 0 {
+                self.report.events.push(len - 1);
+            }
+            row.flags |= Event::Interrupted as u16;
+        }
     }
 
     pub fn report(&self) -> &Report {

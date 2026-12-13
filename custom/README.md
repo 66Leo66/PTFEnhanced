@@ -41,9 +41,10 @@ Delete removes the selected local recording after confirmation.
 - A loss spike starts at 2% frame loss and clears below 1%.
 - A scale drop is at least three percentage points. Automatic bitrate cuts carry the
   controller's reason when the target falls.
+- A retry or unexpected disconnect marks the last measurement before the interruption.
 
-The client keeps the five latest recordings locally. Each sample uses 24 bytes,
-about 85 KiB per hour at one sample per second. After 86,400 samples, older windows
+The client keeps the five latest recordings locally. Each sample uses 25 bytes,
+about 88 KiB per hour at one sample per second. After 86,400 samples, older windows
 merge in pairs and retain event types and peak latency and loss. Reports contain
 times and measurements only. The CSV leaves unavailable target, latency and scale
 fields blank. Exported copies stay where you saved them.

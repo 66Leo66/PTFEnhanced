@@ -64,6 +64,13 @@ impl AppUiState {
         }
     }
 
+    /// Only the session owner knows the stream broke. A quiet picture is inconclusive.
+    pub fn note_stream_interruption(&mut self) {
+        if let Some(recorder) = &mut self.recaps.active {
+            recorder.interrupted();
+        }
+    }
+
     /// The native picker owns a read lease on the temporary CSV until completion.
     pub fn finish_recap_export(&mut self, result: Option<bool>) {
         if self.recaps.export.take().is_none() {

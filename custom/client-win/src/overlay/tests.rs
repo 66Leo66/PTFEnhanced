@@ -70,6 +70,46 @@ fn a_late_streaming_notice_keeps_the_presented_picture_visible() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn retries_share_one_interruption_until_the_next_picture() {
+    use pf_custom_client_core::recap::{Archive, Event as RecapEvent};
+
+    let dir = std::env::temp_dir().join(pf_custom_client_core::model::new_id("ptf-recap"));
+    let mut app = overlay(&dir);
+    let window = StatsSnapshot {
+        window_ms: 1_000,
+        received: 60,
+        bytes: 625_000,
+        target_kbps: 5_000,
+        ..Default::default()
+    };
+    app.session_phase(SessionPhase::Connecting);
+    app.ui_state.record_sessions(&mut app.store, true);
+    app.session_phase(SessionPhase::Streaming);
+    app.first_frame_presented();
+    app.update_live_telemetry(&window);
+    for reason in ["retry", "again"] {
+        app.session_phase(SessionPhase::Reconnecting(reason));
+        app.update_live_telemetry(&window);
+    }
+    app.first_frame_presented();
+    app.session_phase(SessionPhase::Streaming);
+    app.update_live_telemetry(&window);
+    app.session_phase(SessionPhase::Ended(
+        pf_client_core::connect::ConnectOutcome::Cancelled,
+    ));
+
+    let archive = Archive::new(&dir);
+    let ids = archive.list().unwrap();
+    assert_eq!(ids.len(), 1);
+    let report = archive.load(ids[0]).unwrap();
+    assert_eq!(report.samples().len(), 2);
+    assert_eq!(report.event_rows(), &[0]);
+    assert!(report.samples()[0].events().eq([RecapEvent::Interrupted]));
+    assert_eq!(report.samples()[1].target_kbps, 5_000);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn press(code: Keycode, keymod: Mod, repeat: bool) -> Event {
     Event::KeyDown {
         timestamp: 0,
