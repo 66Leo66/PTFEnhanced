@@ -73,6 +73,35 @@ pub struct Reading {
     pub cut: Option<RateCut>,
 }
 
+impl Reading {
+    /// Use the measured picture width. No reported width means unknown scale.
+    pub fn from_hud(snap: &StatsSnapshot, decoded_width: Option<u32>) -> Option<Self> {
+        if snap.window_ms == 0 {
+            return None;
+        }
+        let scale = decoded_width
+            .filter(|w| *w > 0 && snap.width > 0)
+            .map_or(0, |w| {
+                ((u64::from(w) * 100 + u64::from(snap.width) / 2) / u64::from(snap.width))
+                    .clamp(50, 100) as u8
+            });
+        Some(Self {
+            mbps: snap.mbps() as f32,
+            rtt_ms: snap.rtt_us.unwrap_or(0) as f32 / 1_000.0,
+            fps: snap
+                .presented_fps()
+                .or_else(|| snap.decoded_fps())
+                .unwrap_or_else(|| snap.received_fps())
+                .round() as u32,
+            loss_pct: snap.lost_pct() as f32,
+            decode_ms: snap.decode.p50_us as f32 / 1_000.0,
+            scale_pct: scale,
+            target_kbps: snap.target_kbps,
+            cut: snap.rate_cut,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sample {
     pub elapsed_ms: u32,

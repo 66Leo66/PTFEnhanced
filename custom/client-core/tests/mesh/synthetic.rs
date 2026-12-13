@@ -53,6 +53,7 @@ fn verify_client(
 ) -> anyhow::Result<()> {
     use pf_custom_client_core::{
         benchmark::Measurement,
+        recap::{Reading, Recorder},
         route::{Probe, ProbeEvent, Route},
         ClientStore, ConnectTarget, FailoverOrchestrator, HostAddress, HostEntry, StreamPrefs,
     };
@@ -118,13 +119,22 @@ fn verify_client(
         };
         let client = NativeClient::connect(args)?;
         let started = Instant::now();
-        for _ in 0..20 {
-            client.next_frame(Duration::from_secs(5))?;
+        let mut recorder = Recorder::start();
+        for _ in 0..2 {
+            for _ in 0..10 {
+                client.next_frame(Duration::from_secs(5))?;
+            }
+            let window = client.hud_snapshot();
+            recorder.observe(Reading::from_hud(&window, None).expect("nonempty video window"));
         }
+        let report = recorder.finish().unwrap();
+        assert_eq!(report.samples().len(), 2);
+        assert!(report.samples().iter().all(|row| row.kbps > 0 && row.fps > 0));
         eprintln!(
-            "video relay={relay} shards={} frames=20 elapsed={:?}",
+            "video relay={relay} shards={} frames=20 elapsed={:?} mean_kbps={}",
             client.shard_payload,
-            started.elapsed()
+            started.elapsed(),
+            report.mean_kbps()
         );
         assert!(
             punktfunk_core::config::sealed_datagram_bytes(client.shard_payload.into()) + 28

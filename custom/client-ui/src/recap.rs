@@ -77,15 +77,9 @@ impl AppUiState {
 
     /// Record the window the HUD just drained. The controller's target differs from video goodput.
     pub fn observe_hud(&mut self, snap: &StatsSnapshot, decoded_width: Option<u32>) {
-        if !self.in_stream || snap.window_ms == 0 {
+        let Some(reading) = Reading::from_hud(snap, decoded_width) else {
             return;
-        }
-        let scale = decoded_width
-            .filter(|w| *w > 0 && snap.width > 0)
-            .map_or(0, |w| {
-                ((u64::from(w) * 100 + u64::from(snap.width) / 2) / u64::from(snap.width))
-                    .clamp(50, 100) as u8
-            });
+        };
         let total = snap.received.saturating_add(snap.lost);
         let fec_pct = if total > 0 {
             ((snap.fec as f32 * 100.0) / total as f32)
@@ -93,20 +87,6 @@ impl AppUiState {
                 .clamp(0.0, 100.0) as u8
         } else {
             0
-        };
-        let reading = Reading {
-            mbps: snap.mbps() as f32,
-            rtt_ms: snap.rtt_us.unwrap_or(0) as f32 / 1_000.0,
-            fps: snap
-                .presented_fps()
-                .or_else(|| snap.decoded_fps())
-                .unwrap_or_else(|| snap.received_fps())
-                .round() as u32,
-            loss_pct: snap.lost_pct() as f32,
-            decode_ms: snap.decode.p50_us as f32 / 1_000.0,
-            scale_pct: scale,
-            target_kbps: snap.target_kbps,
-            cut: snap.rate_cut,
         };
         self.observe_window(reading, fec_pct, &snap.codec);
     }
