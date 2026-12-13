@@ -1576,19 +1576,18 @@ pub fn render_stream_prefs_controls(
     changed
 }
 
-/// Live in-stream Network & Quality controls inside the slide-over sidebar.
-pub fn render_in_stream_prefs_controls(
+/// Only video changes update the live host policy.
+pub(crate) fn render_live_video(
     ui: &mut Ui,
     lang: Lang,
     prefs: &mut StreamPrefs,
     host_supports_stream_policy: bool,
-    is_mobile: bool,
 ) -> bool {
     let mut changed = false;
 
     if host_supports_stream_policy {
         ui.label(
-            RichText::new(tr(lang, "Bandwidth Mode", "码率模式"))
+            RichText::new(lang.message(pf_l10n::client::player_bitrate_kbps))
                 .strong()
                 .size(13.0),
         );
@@ -1597,7 +1596,7 @@ pub fn render_in_stream_prefs_controls(
             if icon_text_button(
                 ui,
                 "✦",
-                tr(lang, "Auto (Adaptive)", "自动（自适应）"),
+                lang.message(pf_l10n::client::player_bitrate_kbps_automatic),
                 if is_auto {
                     ButtonTone::ActiveSegment
                 } else {
@@ -1613,7 +1612,7 @@ pub fn render_in_stream_prefs_controls(
             if icon_text_button(
                 ui,
                 "⚡",
-                tr(lang, "Fixed (Manual)", "固定（手动）"),
+                lang.message(pf_l10n::client::player_bitrate_kbps_fixed),
                 if !is_auto {
                     ButtonTone::ActiveSegment
                 } else {
@@ -1729,22 +1728,10 @@ pub fn render_in_stream_prefs_controls(
             .wrap(),
         );
     }
-
-    ui.add_space(6.0);
-    if render_mouse_mode_controls(ui, lang, prefs) {
-        changed = true;
-    }
-    if is_mobile {
-        ui.add_space(6.0);
-        if render_touch_mode_controls(ui, lang, prefs) {
-            changed = true;
-        }
-    }
-
     changed
 }
 
-fn render_mouse_mode_controls(ui: &mut Ui, lang: Lang, prefs: &mut StreamPrefs) -> bool {
+pub(crate) fn render_mouse_mode_controls(ui: &mut Ui, lang: Lang, prefs: &mut StreamPrefs) -> bool {
     let mut changed = false;
     ui.label(
         RichText::new(tr(lang, "Mouse Mode", "物理鼠标模式"))
@@ -1774,7 +1761,7 @@ fn render_mouse_mode_controls(ui: &mut Ui, lang: Lang, prefs: &mut StreamPrefs) 
     changed
 }
 
-fn render_touch_mode_controls(ui: &mut Ui, lang: Lang, prefs: &mut StreamPrefs) -> bool {
+pub(crate) fn render_touch_mode_controls(ui: &mut Ui, lang: Lang, prefs: &mut StreamPrefs) -> bool {
     let mut changed = false;
     ui.label(
         RichText::new(tr(lang, "Touchscreen Mode", "触屏模式"))
