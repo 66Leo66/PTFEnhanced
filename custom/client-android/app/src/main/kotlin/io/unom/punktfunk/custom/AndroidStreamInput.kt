@@ -125,7 +125,8 @@ internal class StreamMouseController(
     private val scrollNorm = AndroidScrollNormalizer()
     private val moveX = CapturedAxis(100f)
     private val moveY = CapturedAxis(60f)
-    private var padId: Int? = null
+    private var padDevice: InputDevice? = null
+    private var padSource: Int? = null
     private var dragScroll = false
     private var dragX = 0f
     private var dragY = 0f
@@ -136,12 +137,14 @@ internal class StreamMouseController(
         return isGameCapture() || !isInMultiWindow()
     }
 
+    /** Each session starts with fresh motion ranges and button state. */
     fun resetForNewSession() {
         userReleased = false
         engageClickAt = 0L
         moveX.reset()
         moveY.reset()
-        padId = null
+        padDevice = null
+        padSource = null
         dragScroll = false
         scrollNorm.reset()
         heldButtons.clear()
@@ -188,12 +191,14 @@ internal class StreamMouseController(
         }
     }
 
+    /** Release held buttons before giving capture back to Android. */
     fun teardown() {
         flushButtons()
         scrollNorm.reset()
         moveX.reset()
         moveY.reset()
-        padId = null
+        padDevice = null
+        padSource = null
         userReleased = false
         if (captured) {
             onReleaseCapture()
@@ -207,7 +212,7 @@ internal class StreamMouseController(
         press(if (back) 4 else 5, down)
     }
 
-    /** Mouse deltas are raw counts. Captured touchpads report device units. */
+    /** Only contact events use relative axes. Relative mice and pads carry deltas in X and Y. */
     fun onCapturedPointer(ev: MotionEvent): Boolean {
         val h = handleProvider()
         if (h == 0L || isViewOnly()) return true
@@ -216,7 +221,7 @@ internal class StreamMouseController(
             when (ev.actionMasked) {
                 MotionEvent.ACTION_SCROLL -> wheel(h, ev)
                 MotionEvent.ACTION_MOVE -> if (ev.pointerCount == 1) {
-                    moveBy(h, ev, MotionEvent.AXIS_RELATIVE_X, MotionEvent.AXIS_RELATIVE_Y, counts = false)
+                    moveBy(h, ev, MotionEvent.AXIS_RELATIVE_X, MotionEvent.AXIS_RELATIVE_Y)
                 }
                 MotionEvent.ACTION_BUTTON_PRESS -> button(ev.actionButton, true)
                 MotionEvent.ACTION_BUTTON_RELEASE -> button(ev.actionButton, false)
@@ -226,10 +231,10 @@ internal class StreamMouseController(
 
         when (ev.actionMasked) {
             MotionEvent.ACTION_MOVE -> {
-                moveBy(h, ev, MotionEvent.AXIS_X, MotionEvent.AXIS_Y, counts = true)
+                moveBy(h, ev, MotionEvent.AXIS_X, MotionEvent.AXIS_Y)
             }
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP -> {
-                moveBy(h, ev, MotionEvent.AXIS_X, MotionEvent.AXIS_Y, counts = true)
+                moveBy(h, ev, MotionEvent.AXIS_X, MotionEvent.AXIS_Y)
                 syncButtonState(ev.buttonState)
             }
             MotionEvent.ACTION_BUTTON_PRESS -> button(ev.actionButton, true)
@@ -319,23 +324,30 @@ internal class StreamMouseController(
         NativeBridge.nativeSendPointerAbs(h, mapped[0], mapped[1], mapped[2], mapped[3])
     }
 
-    private fun calibratePad(ev: MotionEvent) {
-        val device = ev.device
-        val x = device?.getMotionRange(MotionEvent.AXIS_X, InputDevice.SOURCE_TOUCHPAD)
-        val y = device?.getMotionRange(MotionEvent.AXIS_Y, InputDevice.SOURCE_TOUCHPAD)
-        moveX.calibrate(x?.range ?: 0f, x?.resolution ?: 0f)
-        moveY.calibrate(y?.range ?: 0f, y?.resolution ?: 0f)
-        padId = ev.deviceId
+    /** Android replaces the device when capture changes its ranges, even if its ID stays the same. */
+    private fun calibratePad(device: InputDevice?, source: Int) {
+        if (padDevice === device && padSource == source) return
+        val relative = source == InputDevice.SOURCE_MOUSE_RELATIVE
+        val x = device?.getMotionRange(MotionEvent.AXIS_X, source)
+        val y = device?.getMotionRange(MotionEvent.AXIS_Y, source)
+        moveX.calibrate(x?.range ?: 0f, x?.resolution ?: 0f, relative)
+        moveY.calibrate(y?.range ?: 0f, y?.resolution ?: 0f, relative)
+        padDevice = device
+        padSource = source
     }
 
-    private fun moveBy(h: Long, ev: MotionEvent, axisX: Int, axisY: Int, counts: Boolean) {
+    /** Scale the whole batch once. Only a mouse sends timestamped raw counts. */
+    private fun moveBy(h: Long, ev: MotionEvent, axisX: Int, axisY: Int) {
         var dx = ev.getAxisValue(axisX)
         var dy = ev.getAxisValue(axisY)
         for (i in 0 until ev.historySize) {
             dx += ev.getHistoricalAxisValue(axisX, i)
             dy += ev.getHistoricalAxisValue(axisY, i)
         }
-        if (!counts && padId != ev.deviceId) calibratePad(ev)
+        val device = ev.device
+        val source = capturedPadSource(ev.source, device?.sources ?: 0)
+        if (source != null) calibratePad(device, source)
+        val counts = source == null
         val ox = moveX.take(dx, counts)
         val oy = moveY.take(dy, counts)
         if (ox != 0 || oy != 0) {

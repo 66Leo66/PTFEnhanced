@@ -1,9 +1,31 @@
 package io.unom.punktfunk.custom
 
+import android.view.InputDevice
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class CapturedMotionTest {
+    @Test
+    fun relativeCaptureUsesTheReportingDevicesRanges() {
+        val relative = InputDevice.SOURCE_MOUSE_RELATIVE
+        val pad = InputDevice.SOURCE_TOUCHPAD
+        val device = InputDevice.SOURCE_MOUSE or pad
+        assertEquals(pad, capturedPadSource(pad, 0))
+        assertEquals(relative, capturedPadSource(relative, device))
+        assertNull(capturedPadSource(relative, InputDevice.SOURCE_MOUSE or relative))
+        assertNull(capturedPadSource(relative, 0))
+
+        val axis = CapturedAxis(100f)
+        axis.calibrate(2f, 50f, relative = true)
+        assertEquals(120, axis.take(500f, false))
+        assertEquals(500, axis.take(500f, true))
+        axis.calibrate(2f, 0f, relative = true)
+        assertEquals(-120, axis.take(-500f, false))
+        axis.calibrate(2f, 80f, relative = true)
+        assertEquals(120, axis.take(800f, false))
+    }
+
     @Test
     fun sameTravelOnDifferentPads() {
         val axis = CapturedAxis(100f)
