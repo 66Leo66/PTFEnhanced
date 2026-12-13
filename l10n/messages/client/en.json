@@ -1518,5 +1518,7 @@
 	"enhanced_recap_review": "Find past recordings on the hosts page.",
 	"enhanced_recap_fec": "FEC repairs",
 	"enhanced_recap_fec_hint": "Each interval counts the video fragments recovered by error correction.",
-	"enhanced_recap_frame_loss": "Frame loss"
+	"enhanced_recap_frame_loss": "Frame loss",
+	"enhanced_recap_previous": "Earlier",
+	"enhanced_recap_next": "Later"
 }

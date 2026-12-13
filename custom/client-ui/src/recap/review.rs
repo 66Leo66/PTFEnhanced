@@ -283,8 +283,6 @@ impl Review {
             let time = chart.inspect(fraction, pos.y < rect.top() + 32.0);
             self.cursor = Some(nearest(rows, time).elapsed_ms);
         }
-        let sample = self.cursor.map_or(last, |time| nearest(rows, time));
-        chart.paint(ui, rect, sample.elapsed_ms);
         hint(ui, lang.message(m::enhanced_recap_jump));
         if self.metric == Metric::Repairs {
             hint(ui, lang.message(m::enhanced_recap_fec_hint));
@@ -310,20 +308,11 @@ impl Review {
             );
         });
         ui.separator();
+        navigate(ui, lang, rows, &mut self.cursor);
+        let sample = self.cursor.map_or(last, |time| nearest(rows, time));
+        chart.paint(ui, rect, sample.elapsed_ms);
         ui.horizontal_wrapped(|ui| {
             ui.strong(elapsed(sample.elapsed_ms));
-            if self.cursor.is_some()
-                && icon_text_button(
-                    ui,
-                    "→",
-                    lang.message(m::enhanced_recap_live),
-                    ButtonTone::Secondary,
-                )
-                .clicked()
-            {
-                self.cursor = None;
-                ui.ctx().request_repaint();
-            }
             if self.cursor.is_some() {
                 for event in sample.events() {
                     ui.colored_label(theme::WARNING_FG, event_text(lang, event));
@@ -418,11 +407,53 @@ impl Review {
     }
 }
 
+// A dense chart can put many windows in one column. Keep every row reachable.
+fn navigate(ui: &mut Ui, lang: Lang, rows: &[Sample], cursor: &mut Option<u32>) {
+    let Some(time) = *cursor else { return };
+    let index = nearest_index(rows, time);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().button_padding.x = 6.0;
+        for (icon, label, target) in [
+            (
+                "←",
+                lang.message(m::enhanced_recap_previous),
+                index.checked_sub(1),
+            ),
+            ("→", lang.message(m::enhanced_recap_next), Some(index + 1)),
+        ] {
+            let row = target.and_then(|i| rows.get(i));
+            ui.add_enabled_ui(row.is_some(), |ui| {
+                if icon_text_button(ui, icon, label, ButtonTone::Secondary).clicked() {
+                    *cursor = row.map(|r| r.elapsed_ms);
+                    ui.ctx().request_repaint();
+                }
+            });
+        }
+        if icon_text_button(
+            ui,
+            "»",
+            lang.message(m::enhanced_recap_live),
+            ButtonTone::Secondary,
+        )
+        .clicked()
+        {
+            *cursor = None;
+            ui.ctx().request_repaint();
+        }
+    });
+}
+
 fn nearest(rows: &[Sample], time: u32) -> &Sample {
-    let index = rows.partition_point(|row| row.elapsed_ms < time);
-    let before = &rows[index.saturating_sub(1)];
-    let after = rows.get(index).unwrap_or(before);
-    if before.elapsed_ms.abs_diff(time) < after.elapsed_ms.abs_diff(time) {
+    &rows[nearest_index(rows, time)]
+}
+
+fn nearest_index(rows: &[Sample], time: u32) -> usize {
+    let after = rows
+        .partition_point(|row| row.elapsed_ms < time)
+        .min(rows.len() - 1);
+    let before = after.saturating_sub(1);
+    if rows[before].elapsed_ms.abs_diff(time) < rows[after].elapsed_ms.abs_diff(time) {
         before
     } else {
         after
@@ -478,6 +509,68 @@ mod tests {
             assert_eq!(bin.peak, row.kbps);
         }
         assert_eq!(chart.inspect(0.42, false), 3106);
+    }
+
+    #[test]
+    fn stepping_through_a_dense_column_reaches_the_low_rate_and_both_edges() {
+        use egui::{Event as Input, Modifiers, PointerButton, RawInput};
+        let mut rows = [Sample::default(); 3];
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.elapsed_ms = (i as u32 + 1) * 1000;
+            row.kbps = [8_000, 200, 12_000][i];
+        }
+        let chart = Chart::build(&rows, Metric::Rate, 1);
+        let ctx = egui::Context::default();
+        crate::apply_mobile_metrics(&ctx);
+        for lang in [Lang::En, Lang::ZhCn] {
+            let mut cursor = Some(chart.inspect(0.5, false));
+            let frame = |cursor: &mut Option<u32>, events| {
+                ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(260.0, 160.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .show(ctx, |ui| navigate(ui, lang, &rows, cursor));
+                    },
+                )
+            };
+            let previous = lang.message(m::enhanced_recap_previous);
+            let next = lang.message(m::enhanced_recap_next);
+            for (label, expected) in [
+                (next, Some(3000)),
+                (previous, Some(2000)),
+                (previous, Some(1000)),
+                (previous, Some(1000)),
+                (next, Some(2000)),
+                (lang.message(m::enhanced_recap_live), None),
+            ] {
+                let output = frame(&mut cursor, vec![]);
+                let pos = output
+                    .shapes
+                    .into_iter()
+                    .find_map(|shape| match shape.shape {
+                        egui::Shape::Text(t) if t.galley.text().ends_with(label) => {
+                            let rect = t.visual_bounding_rect();
+                            assert!(shape.clip_rect.contains_rect(rect));
+                            Some(rect.center())
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let press = |pressed| Input::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                let _ = frame(&mut cursor, vec![Input::PointerMoved(pos), press(true)]);
+                let _ = frame(&mut cursor, vec![press(false)]);
+                assert_eq!(cursor, expected, "{label}");
+            }
+        }
     }
 
     #[test]

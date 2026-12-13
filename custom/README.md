@@ -34,8 +34,10 @@ The statistics overlay can stay hidden.
 
 Open Hosts → Network recap to choose a recording by its UTC start time.
 Select a chart position or event to inspect the rate, round-trip time, frame loss,
-frame rate, decode time, scale and target bitrate. FEC repairs count video fragments
-recovered in each interval. A repaired frame does not count as lost.
+frame rate, decode time, scale and target bitrate. Step through adjacent readings with
+Earlier and Later, even when several share a chart column. Latest follows a live stream.
+FEC repairs count video fragments recovered in each interval.
+A repaired frame does not count as lost.
 Use Export CSV to save a copy.
 Delete removes the selected local recording after confirmation.
 
