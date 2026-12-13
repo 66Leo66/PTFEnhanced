@@ -92,7 +92,7 @@ fn main() -> Result<()> {
                         MouseMode::Desktop => "desktop".to_string(),
                         MouseMode::GameCapture => "capture".to_string(),
                     };
-                    let (req_w, req_h) = s.prefs.resolution.resolve(native.width, native.height);
+                    let (req_w, req_h) = s.prefs.viewport().resolve(native.width, native.height);
                     req_mode.width = req_w;
                     req_mode.height = req_h;
                     let (_, pref) = filter_codecs_for_policy(

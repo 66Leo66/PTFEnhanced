@@ -461,6 +461,9 @@ fn render_host_card(
                     mono_pill(ui, "🖵", tr(lang, "Virtual", "虚拟屏"));
                     mono_pill(ui, "▣", &host.default_stream_prefs.resolution.label());
                 }
+                DisplayModePref::AskEachTime => {
+                    mono_pill(ui, "◫", lang.message(pf_l10n::client::enhanced_display_ask));
+                }
                 DisplayModePref::ExistingMonitor { connector } => {
                     mono_pill(ui, "🖵", tr(lang, "Host Monitor", "主机现有屏"));
                     if let Some(c) = connector.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1198,7 +1201,8 @@ fn render_host_detail(
             &mut updated.default_stream_prefs,
             &mut state.custom_res_w,
             &mut state.custom_res_h,
-            &mut state.monitor_connector_draft,
+            &state.monitors,
+            actions,
         ) {
             dirty = true;
         }
@@ -1215,8 +1219,20 @@ fn render_host_detail(
         }
     });
 
+    let load = updated.default_stream_prefs.display_mode.is_existing_monitor()
+        && matches!(state.monitors, crate::connection::MonitorList::Idle)
+        && state.connecting_modal.is_none()
+        && state.pairing_modal.is_none()
+        && state.selected_host_id.as_deref() == Some(&host.id);
     if dirty {
         actions.push(UiAction::SaveHost(updated));
+    }
+    if load
+        && !actions.iter().any(|a| {
+            matches!(a, UiAction::ConnectAuto { .. } | UiAction::ConnectSpecific { .. })
+        })
+    {
+        actions.push(UiAction::RefreshDisplays);
     }
 }
 
@@ -1226,60 +1242,37 @@ fn render_display_and_session_prefs(
     prefs: &mut StreamPrefs,
     custom_res_w: &mut String,
     custom_res_h: &mut String,
-    monitor_connector_draft: &mut String,
+    monitors: &crate::connection::MonitorList,
+    actions: &mut Vec<UiAction>,
 ) -> bool {
     let mut changed = false;
 
-    // 1. Display Mode (Virtual Exclusive vs Existing Host Monitor)
     ui.label(
         RichText::new(tr(lang, "Host Display Mode", "主机显示器模式"))
             .strong()
             .size(13.0),
     );
-    let is_virtual = matches!(prefs.display_mode, DisplayModePref::VirtualExclusive);
+    let existing = prefs.display_mode.is_existing_monitor();
+    let ask = prefs.display_mode == DisplayModePref::AskEachTime;
     ui.horizontal_wrapped(|ui| {
-        if icon_text_button(
-            ui,
-            "🖥",
-            tr(
-                lang,
-                "Virtual Display (Disable Physical)",
-                "虚拟显示器（关闭物理屏）",
-            ),
-            if is_virtual {
-                ButtonTone::ActiveSegment
-            } else {
-                ButtonTone::Secondary
-            },
-        )
-        .clicked()
-            && !is_virtual
-        {
-            prefs.display_mode = DisplayModePref::VirtualExclusive;
-            changed = true;
-        }
-        if icon_text_button(
-            ui,
-            "🖵",
-            tr(lang, "Existing Host Monitor", "挂载主机现有显示器"),
-            if !is_virtual {
-                ButtonTone::ActiveSegment
-            } else {
-                ButtonTone::Secondary
-            },
-        )
-        .clicked()
-            && is_virtual
-        {
-            let conn = (!monitor_connector_draft.trim().is_empty())
-                .then(|| monitor_connector_draft.trim().to_string());
-            prefs.display_mode = DisplayModePref::ExistingMonitor { connector: conn };
-            changed = true;
+        for (icon, label, selected, choice) in [
+            ("🖥", lang.message(pf_l10n::client::enhanced_display_virtual), !existing && !ask, DisplayModePref::VirtualExclusive),
+            ("🖵", tr(lang, "Existing Host Monitor", "挂载主机现有显示器"), existing, DisplayModePref::ExistingMonitor { connector: None }),
+            ("◫", lang.message(pf_l10n::client::enhanced_display_ask), ask, DisplayModePref::AskEachTime),
+        ] {
+            let tone = if selected { ButtonTone::ActiveSegment } else { ButtonTone::Secondary };
+            if icon_text_button(ui, icon, label, tone).clicked() && !selected {
+                prefs.display_mode = choice;
+                changed = true;
+            }
         }
     });
+    let is_virtual = prefs.display_mode == DisplayModePref::VirtualExclusive;
     ui.add(
         egui::Label::new(
-            RichText::new(if is_virtual {
+            RichText::new(if prefs.display_mode == DisplayModePref::AskEachTime {
+                lang.message(pf_l10n::client::enhanced_display_ask_hint)
+            } else if is_virtual {
                 tr(
                     lang,
                     "Creates a virtual display at the chosen resolution and turns off host physical monitors during the stream.",
@@ -1298,7 +1291,7 @@ fn render_display_and_session_prefs(
         .wrap(),
     );
 
-    if is_virtual {
+    if !prefs.display_mode.is_existing_monitor() {
         ui.add_space(6.0);
         ui.label(
             RichText::new(tr(lang, "Virtual Display Resolution", "虚拟显示器分辨率"))
@@ -1385,35 +1378,7 @@ fn render_display_and_session_prefs(
         });
     } else {
         ui.add_space(6.0);
-        ui.label(
-            RichText::new(tr(
-                lang,
-                "Target Monitor Name (optional, blank = primary)",
-                "指定显示器名称（可选，留空默认主显示器）",
-            ))
-            .size(12.0)
-            .color(theme::TEXT_MUTED),
-        );
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(monitor_connector_draft)
-                    .desired_width(180.0)
-                    .hint_text(tr(lang, "Auto (Primary)", "自动（主显示器）")),
-            );
-            if icon_text_button(
-                ui,
-                "✓",
-                tr(lang, "Apply", "应用"),
-                ButtonTone::Secondary,
-            )
-            .clicked()
-            {
-                let conn = (!monitor_connector_draft.trim().is_empty())
-                    .then(|| monitor_connector_draft.trim().to_string());
-                prefs.display_mode = DisplayModePref::ExistingMonitor { connector: conn };
-                changed = true;
-            }
-        });
+        changed |= crate::displays::editor(ui, lang, monitors, &mut prefs.display_mode, actions);
     }
 
     ui.add_space(6.0);
