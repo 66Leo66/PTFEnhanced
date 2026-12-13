@@ -485,6 +485,7 @@ impl PtfEnhancedOverlay {
                 | UiAction::OpenAppReleaseNotes(_)
                 | UiAction::OpenAndroidAppInfo
                 | UiAction::OpenAndroidAccessibilitySettings
+                | UiAction::SetAndroidKeyboardAccess(_)
                 | UiAction::ToggleSoftKeyboard
                 | UiAction::SendSpecialKey(_) => {}
             }

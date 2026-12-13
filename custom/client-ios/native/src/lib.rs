@@ -812,6 +812,7 @@ impl IosCustomRuntime {
                 | UiAction::OpenAppReleaseNotes(_)
                 | UiAction::OpenAndroidAppInfo
                 | UiAction::OpenAndroidAccessibilitySettings
+                | UiAction::SetAndroidKeyboardAccess(_)
                 | UiAction::ReleaseMouse
                 | UiAction::ToggleFullscreen
                 | UiAction::SetFullscreen(_) => {}

@@ -69,6 +69,9 @@ pub enum AndroidUiBridgeAction {
     },
     OpenAppInfo,
     OpenAccessibilitySettings,
+    SetKeyboardAccess {
+        enabled: bool,
+    },
     ToggleSoftKeyboard,
     SendSpecialKey {
         combo: &'static str,
@@ -344,8 +347,10 @@ impl AndroidCustomRuntime {
         self.ui_state.apply_imported_toml(stem, content);
     }
 
-    pub fn set_accessibility_active(&mut self, active: bool) {
+    pub fn set_keyboard_access(&mut self, active: bool, automatic: bool, status: i32) {
         self.ui_state.android_accessibility_active = active;
+        self.ui_state.android_keyboard_recovery = automatic;
+        self.ui_state.android_keyboard_status = status;
     }
 
     pub fn set_in_stream(&mut self, in_stream: bool, host_name: &str, route_label: &str) {
@@ -796,6 +801,9 @@ impl AndroidCustomRuntime {
                 UiAction::OpenAndroidAccessibilitySettings => {
                     bridge_actions.push(AndroidUiBridgeAction::OpenAccessibilitySettings)
                 }
+                UiAction::SetAndroidKeyboardAccess(enabled) => {
+                    bridge_actions.push(AndroidUiBridgeAction::SetKeyboardAccess { enabled })
+                }
                 UiAction::ToggleSoftKeyboard => {
                     bridge_actions.push(AndroidUiBridgeAction::ToggleSoftKeyboard)
                 }
@@ -1216,12 +1224,14 @@ mod jni_exports {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeSetAccessibilityActive(
+    pub extern "system" fn Java_io_unom_punktfunk_custom_CustomUiBridge_nativeSetKeyboardAccess(
         _env: EnvUnowned,
         _this: JObject,
         active: jboolean,
+        automatic: jboolean,
+        status: jint,
     ) {
-        with_runtime(|rt| rt.set_accessibility_active(active));
+        with_runtime(|rt| rt.set_keyboard_access(active, automatic, status));
     }
 
     #[unsafe(no_mangle)]
@@ -1397,7 +1407,14 @@ mod tests {
         assert_eq!(rt.store.data().settings.device_name, "Pixel 9 Pro");
 
         rt.set_safe_insets(32.0, 24.0, 0.0, 0.0);
-        rt.set_accessibility_active(true);
+        rt.set_keyboard_access(true, true, 0);
+        assert!(rt.ui_state.android_accessibility_active);
+        assert!(rt.ui_state.android_keyboard_recovery);
+        let actions = rt.process_actions(vec![UiAction::SetAndroidKeyboardAccess(false)]);
+        assert_eq!(
+            serde_json::to_value(&actions).unwrap(),
+            serde_json::json!([{"type": "set_keyboard_access", "enabled": false}]),
+        );
         rt.import_toml(
             "OfficeMesh",
             "[network_identity]\nnetwork_name=\"office\"\n".into(),

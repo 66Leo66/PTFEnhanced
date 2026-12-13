@@ -1444,5 +1444,16 @@
 	"enhanced_path_check_video": "The host answered but no video has arrived. Check capture on the host and test this address.",
 	"enhanced_path_loss": "Video loss is high. Test this address and try a lower bitrate.",
 	"enhanced_path_after": "{stage} · {seconds} s",
-	"enhanced_path_last": "Last stream sample"
+	"enhanced_path_last": "Last stream sample",
+	"enhanced_keys_setup": "Optional Shizuku setup",
+	"enhanced_keys_consent": "With your permission, Shizuku can enable this app’s keyboard service and restart it if it stops responding while the app is in use.",
+	"enhanced_keys_authorize": "Enable with Shizuku",
+	"enhanced_keys_stop": "Stop automatic recovery",
+	"enhanced_keys_auto": "Automatic recovery is on until you disable the service or stop recovery.",
+	"enhanced_keys_pending": "Waiting for Shizuku…",
+	"enhanced_keys_waiting": "Waiting for Android to reconnect the keyboard service…",
+	"enhanced_keys_unavailable": "Start Shizuku 13 or later, or use Android’s accessibility settings.",
+	"enhanced_keys_denied": "Allow access in Shizuku or use Android’s accessibility settings.",
+	"enhanced_keys_failed": "Check the keyboard service in Android’s accessibility settings.",
+	"enhanced_keys_disconnected": "The keyboard service is enabled but hasn’t connected."
 }

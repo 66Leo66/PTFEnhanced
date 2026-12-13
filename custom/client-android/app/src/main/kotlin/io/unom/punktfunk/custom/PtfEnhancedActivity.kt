@@ -71,6 +71,8 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val keyRepeatHandler = Handler(Looper.getMainLooper())
     private var repeatVk = 0
+    private var resumed = false
+    private lateinit var keyboardAccess: KeyboardAccess
     private val sessions = StreamSessions(streamExecutor) { handle ->
         try {
             NativeBridge.nativeDisconnectQuit(handle)
@@ -410,15 +412,29 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             windowInsets
         }
 
+        keyboardAccess = KeyboardAccess(applicationContext) { active, automatic, status ->
+            CustomUiBridge.nativeSetKeyboardAccess(active, automatic, status)
+            overlayView.requestRedraw()
+        }
         applyOrientationAndSystemBars()
+    }
+
+    private fun updateKeyFocus(hasFocus: Boolean) {
+        val foreground = resumed && hasFocus
+        if (!foreground || !streamingForeground || viewOnlyMode) cancelKeyRepeat()
+        KeyCaptureService.capture.focus(this, foreground && streamingForeground && !viewOnlyMode)
+        if (::keyboardAccess.isInitialized) keyboardAccess.focus(foreground)
     }
 
     override fun onResume() {
         super.onResume()
         overlayView.onResume()
-        CustomUiBridge.nativeSetAccessibilityActive(KeyCaptureService.isConnected())
-        KeyCaptureService.onStreamKeyEvent = { ev -> forwardStreamKey(ev) }
-        KeyCaptureService.setStreamingFocus(streamingForeground && hasWindowFocus())
+        resumed = true
+        KeyCaptureService.capture.resume(this, {
+            cancelKeyRepeat()
+            keyboardAccess.refresh()
+        }, ::forwardStreamKey)
+        updateKeyFocus(hasWindowFocus())
         applyOrientationAndSystemBars()
         updateStreamPointerIcon()
         if (streamingForeground && sessionHandle != 0L && hasWindowFocus()) {
@@ -428,19 +444,16 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     override fun onPause() {
-        cancelKeyRepeat()
-        KeyCaptureService.setStreamingFocus(false)
-        KeyCaptureService.onStreamKeyEvent = null
+        resumed = false
+        updateKeyFocus(false)
+        KeyCaptureService.capture.pause(this)
         overlayView.onPause()
         super.onPause()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus) {
-            cancelKeyRepeat()
-        }
-        KeyCaptureService.setStreamingFocus(streamingForeground && hasFocus)
+        updateKeyFocus(hasFocus)
         if (hasFocus && streamingForeground && sessionHandle != 0L) {
             applyOrientationAndSystemBars()
             updateStreamPointerIcon()
@@ -493,6 +506,9 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     override fun onDestroy() {
+        resumed = false
+        KeyCaptureService.capture.pause(this)
+        if (::keyboardAccess.isInitialized) keyboardAccess.close()
         cancelKeyRepeat()
         teardownStream(deliberate = false, errorMsg = "")
         if (::appUpdater.isInitialized) {
@@ -757,7 +773,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     private fun setStreamingUiState(active: Boolean) {
         streamingForeground = active
-        KeyCaptureService.setStreamingFocus(active && hasWindowFocus())
+        updateKeyFocus(hasWindowFocus())
         videoSurface.visibility = if (active) View.VISIBLE else View.GONE
         overlayView.setStreamingUnbuffered(active)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -1135,7 +1151,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         val delay = ViewConfiguration.getKeyRepeatDelay().toLong()
         val tick = object : Runnable {
             override fun run() {
-                if (sessionHandle != handle || repeatVk != vk || !KeyCaptureService.isConnected()) return
+                if (sessionHandle != handle || repeatVk != vk || !KeyCaptureService.capture.active) return
                 NativeBridge.nativeSendKey(handle, vk, true, 0)
                 keyRepeatHandler.postDelayed(this, delay)
             }
@@ -1235,7 +1251,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             if (!down && imeShift) NativeBridge.nativeSendKey(h, 0xA0, false, 0)
             val hardware = event.deviceId != KeyCharacterMap.VIRTUAL_KEYBOARD &&
                 !event.isFromSource(InputDevice.SOURCE_GAMEPAD)
-            if (KeyCaptureService.isConnected() && hardware && !KeyEvent.isModifierKey(event.keyCode)) {
+            if (KeyCaptureService.capture.active && hardware && !KeyEvent.isModifierKey(event.keyCode)) {
                 if (down && event.repeatCount == 0) {
                     armKeyRepeat(h, vk)
                 } else if (!down && vk == repeatVk) {
@@ -1304,6 +1320,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 "open_accessibility_settings" -> {
                     startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 }
+                "set_keyboard_access" -> keyboardAccess.choose(obj.optBoolean("enabled"))
                 "toggle_soft_keyboard" -> overlayView.showSoftKeyboard(forStream = true)
                 "send_special_key" -> sendSpecialCombo(obj.optString("combo"))
                 "update_stream_policy" -> {
@@ -1359,6 +1376,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 }
                 "set_view_only" -> {
                     viewOnlyMode = obj.optBoolean("enabled", false)
+                    updateKeyFocus(hasWindowFocus())
                     mouseController.onViewOnlyChanged(viewOnlyMode)
                     if (viewOnlyMode) touchController.reset()
                     refreshSessionInputs(sessionHandle)

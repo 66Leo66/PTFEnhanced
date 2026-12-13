@@ -16,6 +16,7 @@ dependencyResolutionManagement {
                 content {
                     includeGroup("junit")
                     includeGroup("org.hamcrest")
+                    includeGroup("dev.rikka.shizuku")
                 }
             }
         }
