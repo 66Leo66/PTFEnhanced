@@ -579,9 +579,10 @@ pub(super) struct Negotiation<'a> {
     pub(super) rollover: Option<[u8; 32]>,
 }
 
-/// Everything the handshake settled, built once by [`negotiate`] and handed on as an `Arc`: the
-/// Welcome states it, and the Welcome-time prep, the control task and the stream read it here.
+/// The control task and stream share the negotiated terms. A live bandwidth
+/// policy supersedes the opening mode without changing the original Hello.
 pub(in crate::native) struct SessionTerms {
+    live_auto: std::sync::OnceLock<AtomicBool>,
     /// The client's Hello at the mode it gets: capped, then admitted.
     pub(in crate::native) hello: Hello,
     codec_bit: u8,
@@ -641,10 +642,23 @@ impl SessionTerms {
         mirrored(self.screen.as_ref())
     }
 
-    /// `Hello::bitrate_kbps == 0`. A mode switch re-resolves PyroWave's pin either way, and an
-    /// Automatic rate is held inside the new bounds. Another codec's explicit rate stays.
+    /// Rebuilds and bandwidth sharing follow the same policy as the control writer.
     pub(in crate::native) fn bitrate_auto(&self) -> bool {
-        self.hello.bitrate_kbps == 0
+        self.live_auto
+            .get()
+            .map_or(self.hello.bitrate_kbps == 0, |mode| {
+                mode.load(Ordering::Relaxed)
+            })
+    }
+
+    pub(in crate::native) fn has_stream_policy(&self) -> bool {
+        self.live_auto.get().is_some()
+    }
+
+    pub(in crate::native) fn set_bitrate_auto(&self, automatic: bool) {
+        self.live_auto
+            .get_or_init(|| AtomicBool::new(automatic))
+            .store(automatic, Ordering::Relaxed);
     }
 
     /// The client's panel, threaded into the EDID CTA HDR block before `create` so host apps
@@ -791,6 +805,7 @@ pub(super) async fn negotiate(
         negotiate_audio_plane(&n, &hello, audio_channels, bitrate_kbps).await?;
     let display_mm = n.first.display_mm;
     let mut terms = SessionTerms {
+        live_auto: Default::default(),
         hello,
         codec_bit,
         codec,
@@ -2429,6 +2444,7 @@ pub(crate) mod tests {
         encoder: Arc<crate::encode::Resolved>,
     ) -> SessionTerms {
         SessionTerms {
+            live_auto: Default::default(),
             intent: Intent::of(hello.mode, None),
             hello,
             codec_bit: punktfunk_core::quic::CODEC_HEVC,

@@ -69,6 +69,7 @@ impl ControlTask {
         // staggers rounds across the ~16.7 ms frame so min-RTT usually
         // lands in a quiet gap.
         const RESYNC_ROUND_SPACING: std::time::Duration = std::time::Duration::from_millis(7);
+        let mut bandwidth = Bandwidth::default();
         let mut staged_round: Option<tokio::time::Instant> = None;
         let mut resync_tick = tokio::time::interval_at(
             tokio::time::Instant::now() + CLOCK_RESYNC_INTERVAL,
@@ -103,7 +104,12 @@ impl ControlTask {
                         .encode_v2(),
                         CtrlRequest::Probe(p) => crate::quic::ProbeShaped::from(p).encode_v2(),
                         CtrlRequest::ProbeShaped(p) => p.encode_v2(),
-                        CtrlRequest::SetBitrate(k) => SetBitrate { bitrate_kbps: k }.encode_v2(),
+                        CtrlRequest::SetBitrate { kbps, generation } => {
+                            if !bandwidth.accepts(generation) {
+                                continue;
+                            }
+                            SetBitrate { bitrate_kbps: kbps }.encode_v2()
+                        }
                         CtrlRequest::ClockResync => {
                             if clock_rtt_ns.is_none() {
                                 continue; // no connect-time handshake — host can't answer
@@ -117,7 +123,14 @@ impl ControlTask {
                         CtrlRequest::InputEdge(ev) => v2msg::encode_input_event(&ev),
                         CtrlRequest::PadIdentity(id) => id.encode_v2(),
                         CtrlRequest::Screens(screens) => v2msg::Screens { screens }.encode_v2(),
-                        CtrlRequest::StreamPolicy(policy) => policy.encode_v2(),
+                        CtrlRequest::StreamPolicy(policy) => {
+                            if v2io::send(&mut ctrl_send, &policy).await.is_err() {
+                                break;
+                            }
+                            bandwidth.sent(policy);
+                            let _ = events.send(PumpEvent::Bandwidth(bandwidth));
+                            continue;
+                        }
                     };
                     if v2io::write_frame(&mut ctrl_send, &frame).await.is_err() {
                         break;

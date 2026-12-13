@@ -65,6 +65,20 @@ impl Intent {
         Intent::fitted(mode, kept(view, &mode, codec))
     }
 
+    /// Scale only the encoder view. Keep the negotiated fit and fall back to
+    /// the client's original view if the codec rejects the scaled size.
+    pub(super) fn scaled(self, size: (u32, u32), codec: Codec) -> Self {
+        let Some(view) = kept(Some(size), &self.mode, codec) else {
+            return self;
+        };
+        let fit = self.framing.map_or(VideoFit::Fit, |(fit, _)| fit);
+        Self {
+            view: Some(view),
+            framing: Some((fit, view)),
+            ..self
+        }
+    }
+
     /// This ask on a display that runs `display` and stays: the asked size, or its view, framed
     /// on that mode while it is smaller on an axis. A size at least the display's frames
     /// nothing.

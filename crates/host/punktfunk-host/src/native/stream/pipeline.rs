@@ -521,14 +521,8 @@ fn report_achieved_hz(
     }
 }
 
-/// Open the session's encoder for `frame` on `encoder`, the session's resolution, framed as the
-/// intent's `framing` says (`session_plan::open_encoder_fitted`), with the plan's chunking, slice
-/// ceiling and the capturer's ring depth applied, and return the framing it encodes.
-/// `bitrate_bps` prices each framing it opens; depth and HDR are what the source composes now
-/// (`session_plan::live_depth`). A remote-encoder source gets the driver's or worker's encoder
-/// instead, framed only for a view on the driver, its wire-index domain continuing at
-/// `wire_seq_base` (the loop's `au_seq`). Both stream loops open here: GameStream's plan carries
-/// the client's own slice count.
+/// Open at the session's framing, depth, and rate. Remote encoders
+/// continue the wire sequence at `wire_seq_base`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_session_encoder(
     encoder: &crate::encode::Resolved,
@@ -560,9 +554,8 @@ pub(crate) fn open_session_encoder(
     )
 }
 
-/// [`open_session_encoder`] through `open_video`, which a test replaces. The encoder runs where
-/// `capturer` says ([`SessionPlan::captured_by`](crate::session_plan::SessionPlan::captured_by)),
-/// whatever the plan predicted before the display opened.
+/// The capturer selects the encoder site. Local, driver and worker encoders
+/// all fit the same view, including a mirrored monitor.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn open_session_encoder_with(
     encoder: &crate::encode::Resolved,
@@ -586,24 +579,18 @@ pub(super) fn open_session_encoder_with(
     let plan = &plan.captured_by(capturer);
     let captured = (frame.width, frame.height);
     if plan.capture.encodes_remotely() {
-        // Both IddPush and the WGC capture worker run GPU pre-encode framing (`ReframePass`)
-        // on the far side when not mirroring.
-        return crate::session_plan::open_encoder_fitted(
-            captured,
-            framing.filter(|_| !plan.mirrored),
-            |framing| {
-                crate::windows::idd::open_driver_encoder(
-                    plan,
-                    capturer,
-                    framing,
-                    hz,
-                    bitrate_bps(&framing),
-                    bit_depth,
-                    client_hdr,
-                    wire_seq_base,
-                )
-            },
-        );
+        return crate::session_plan::open_encoder_fitted(captured, framing, |framing| {
+            crate::windows::idd::open_driver_encoder(
+                plan,
+                capturer,
+                framing,
+                hz,
+                bitrate_bps(&framing),
+                bit_depth,
+                client_hdr,
+                wire_seq_base,
+            )
+        });
     }
     let (hdr, bit_depth) =
         crate::session_plan::live_depth(plan.hdr, capturer.colour().hdr_meta.is_some(), bit_depth);
@@ -1011,6 +998,22 @@ mod tests {
         terms_for(hello_at(mode(1920, 1080, 60)), crate::encode::resolve())
     }
 
+    #[test]
+    fn live_bandwidth_overrides_the_handshake_for_rebuilds() {
+        for opening in [0, 20_000] {
+            let mut terms = terms();
+            terms.hello.bitrate_kbps = opening;
+            assert_eq!(terms.bitrate_auto(), opening == 0);
+            assert!(!terms.has_stream_policy());
+            for automatic in [false, true, false] {
+                terms.set_bitrate_auto(automatic);
+                assert!(terms.has_stream_policy());
+                assert_eq!(terms.bitrate_auto(), automatic);
+                assert_eq!(terms.hello.bitrate_kbps, opening);
+            }
+        }
+    }
+
     /// A session framed for its view captures its own display; only a joiner shares the
     /// owner's capture.
     #[test]
@@ -1037,8 +1040,11 @@ mod tests {
         }
     }
 
-    /// A capture whose encoder runs at its site. It delivers no frame and opens no encoder.
-    struct RemoteAt(pf_capture::EncoderSite);
+    /// A capture that records the parameters sent to its remote encoder.
+    struct RemoteAt(
+        pf_capture::EncoderSite,
+        std::sync::Mutex<Vec<pf_capture::DriverEncodeParams>>,
+    );
 
     impl Capturer for RemoteAt {
         fn next_frame(
@@ -1058,9 +1064,79 @@ mod tests {
         }
         fn open(
             &self,
-            _: &pf_capture::DriverEncodeParams,
+            params: &pf_capture::DriverEncodeParams,
         ) -> Result<Box<dyn crate::encode::Encoder>> {
-            anyhow::bail!("no encoder")
+            self.1.lock().unwrap().push(*params);
+            Ok(Box::new(crate::session_plan::tests::Frames(
+                true,
+                Default::default(),
+            )))
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn mirrored_worker_receives_framing_without_resizing_capture() {
+        use crate::native::geometry::Tenure;
+        use crate::session_plan::EncoderBackend;
+        use punktfunk_core::abr::drs::{
+            BandwidthMode, DrsController, DrsMode, DrsSample, DrsScale,
+        };
+        let frame = crate::capture::SyntheticCapturer::new(3840, 2160, 60)
+            .next_frame(pf_capture::FirstFrame::Default)
+            .unwrap();
+        let worker = RemoteAt(pf_capture::EncoderSite::Worker, Default::default());
+        let mut plan = plan(crate::encode::ChromaFormat::Yuv420, false, 1);
+        plan.mirrored = true;
+        plan.encoder = EncoderBackend::Nvenc;
+        let native = Intent::at_hello(
+            mode(3840, 2160, 60),
+            None,
+            &Tenure::of(None, true),
+            plan.codec,
+        );
+        let mut ctrl = DrsController::new(3840, 2160, 60);
+        for (policy, expected) in [
+            (DrsMode::Manual(DrsScale::Half), (1920, 1080)),
+            (DrsMode::Manual(DrsScale::Full), (3840, 2160)),
+            (DrsMode::Auto, (2880, 1620)),
+        ] {
+            ctrl.apply_policy(policy, BandwidthMode::Auto, None);
+            for _ in 0..4 {
+                ctrl.on_abr_window(DrsSample {
+                    target_kbps: 24_000,
+                    loss_ppm: 25_000,
+                    rtt_ms: 12,
+                    congested: false,
+                });
+            }
+            let intent = native.scaled(ctrl.current().encode_size, plan.codec);
+            let (_, framed) = open_session_encoder_with(
+                &crate::encode::resolve(),
+                &plan,
+                &worker,
+                &frame,
+                intent.framing(),
+                60,
+                |_| 24_000_000,
+                8,
+                None,
+                0,
+                |_, _| panic!("local encoder"),
+            )
+            .unwrap();
+            assert_eq!(framed.out, expected);
+            let calls = std::mem::take(&mut *worker.1.lock().unwrap());
+            assert_eq!(calls.len(), 1);
+            let params = calls[0];
+            assert_eq!((params.width, params.height), (3840, 2160));
+            let encoded = (params.encode_width, params.encode_height);
+            if expected == (3840, 2160) {
+                assert_eq!(encoded, (0, 0));
+            } else {
+                assert_eq!(encoded, expected);
+                assert_eq!(params.src_rect, [0, 0, 3840, 2160]);
+            }
         }
     }
 
@@ -1080,10 +1156,10 @@ mod tests {
             crate::vdisplay::Compositor::Kwin,
             None,
         );
-        let missed = joiner.captured_by(&RemoteAt(EncoderSite::Driver));
+        let missed = joiner.captured_by(&RemoteAt(EncoderSite::Driver, Default::default()));
         assert_eq!(missed.capture, CaptureBackend::IddPush);
         assert_eq!(missed.topology, SessionTopology::SingleProcess);
-        let joined = missed.captured_by(&RemoteAt(EncoderSite::Worker));
+        let joined = missed.captured_by(&RemoteAt(EncoderSite::Worker, Default::default()));
         assert_eq!(joined.capture, CaptureBackend::Wgc);
         assert_eq!(joined.topology, SessionTopology::CaptureWorker);
         let local = crate::capture::SyntheticCapturer::new(64, 32, 60);

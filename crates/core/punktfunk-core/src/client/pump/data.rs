@@ -84,6 +84,7 @@ const IDLE_WAIT: Duration = Duration::from_millis(8);
 struct PumpLoop {
     /// Each frame goes to its driver here; the rest in [`DataPump::feed_driver`].
     feed: crate::abr::feed::Feed,
+    rate_generation: u64,
     jump: JumpToLive,
     /// Loss-free OWD elevation the jump detectors tolerate (< QUEUE_HIGH,
     /// < FLUSH_LATENCY). Otherwise it reads as permanent extra latency.
@@ -194,6 +195,7 @@ impl DataPump {
             .set_all_intra(self.negotiated_codec == crate::quic::CODEC_PYROWAVE);
         let mut lp = PumpLoop {
             feed: self.feed(Instant::now()),
+            rate_generation: 0,
             jump: JumpToLive::new(),
             standing_lat: StandingLatency::new(),
             rx_gap: super::rx_gap::RxGap::new(Instant::now()),
@@ -212,7 +214,7 @@ impl DataPump {
             // next frame's latency math.
             let clock_offset_ns = self.shared.clock_offset.load(Ordering::Relaxed);
             let (probe_active, tick) = self.feed_driver(&mut lp, clock_offset_ns);
-            let request_kbps = self.dispatch(&mut lp.feed.driver, tick.actions);
+            let request_kbps = self.dispatch(&mut lp.feed.driver, lp.rate_generation, tick.actions);
             if let Some(window) = tick.window {
                 self.close_window(&mut lp, window, request_kbps);
             }

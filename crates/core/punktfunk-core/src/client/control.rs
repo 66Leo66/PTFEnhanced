@@ -13,8 +13,11 @@ pub(crate) enum CtrlRequest {
     Codec(u8),
     Probe(ProbeRequest),
     ProbeShaped(crate::quic::ProbeShaped),
-    /// The pump's [`BitrateController`] sends this (kbps) when bitrate is Automatic.
-    SetBitrate(u32),
+    /// The automatic rate and the policy generation that produced it.
+    SetBitrate {
+        kbps: u32,
+        generation: u64,
+    },
     /// Pump sends this after the first no-op clock flush and when standing latency escalates to
     /// a re-sync; the control task also fires one every [`CLOCK_RESYNC_INTERVAL`].
     ClockResync,

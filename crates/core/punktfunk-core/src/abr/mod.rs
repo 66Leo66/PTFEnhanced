@@ -239,7 +239,7 @@ pub struct Driver {
     /// The pin an explicit-rate PyroWave session negotiated, when it has one.
     pin_kbps: Option<u32>,
     /// An explicit H.26x rate: the ramp's verdict sets `L` and nothing else.
-    fixed: bool,
+    fixed_kbps: Option<u32>,
     /// Automatic PyroWave's quality floor, and whether the session is held there.
     floor: Option<FloorWatch>,
     /// Raised between ticks (a burst ended that took the keyframe with it) and
@@ -260,8 +260,6 @@ pub struct Driver {
     shape: shape::ShapeState,
     /// Consecutive windows of tail loss with no frame lost.
     tail_run: u8,
-    /// An explicit H.26x rate, until `L` retreats to it ([`watch_fixed_rate`](Self::watch_fixed_rate)).
-    fixed_kbps: Option<u32>,
     /// Consecutive windows of dead frames at that rate.
     dead_run: u8,
     /// The delay frame as [`on_clock`](Self::on_clock) last heard it.
@@ -322,7 +320,6 @@ impl Driver {
             bit_depth: cfg.bit_depth,
             chroma_format: cfg.chroma_format,
             pin_kbps,
-            fixed: fixed_kbps.is_some(),
             floor,
             pending: Vec::new(),
             acks: Vec::new(),
@@ -487,6 +484,45 @@ impl Driver {
             window_ms = self.window.open_ms(),
             "host pipeline gap — the report window in flight is discarded"
         );
+    }
+
+    /// Change the live rate policy without restarting the link probe or the video clock.
+    pub(crate) fn on_bandwidth(&mut self, fixed: Option<u32>, pyrowave_floor: Option<u32>) {
+        let pyrowave = self.codec == crate::quic::CODEC_PYROWAVE;
+        if (pyrowave && fixed.is_some() == self.pin_kbps.is_some())
+            || (!pyrowave && fixed == self.fixed_kbps)
+        {
+            return;
+        }
+        let live = self
+            .acks
+            .last()
+            .map(|a| a.0)
+            .filter(|&k| k > 0)
+            .unwrap_or(self.abr.current_kbps);
+        let last = self
+            .fixed_kbps
+            .or(self.pin_kbps)
+            .unwrap_or(self.stream_cap_kbps);
+        let rate = fixed
+            .filter(|_| !pyrowave)
+            .unwrap_or(if live > 0 { live } else { last });
+        self.pin_kbps = fixed.filter(|_| pyrowave).map(|_| rate);
+        self.fixed_kbps = fixed.filter(|_| !pyrowave);
+        self.dead_run = 0;
+        self.acks.clear();
+        self.abr.set_automatic(fixed.is_none(), rate);
+        self.floor = pyrowave_floor
+            .filter(|_| pyrowave && fixed.is_none())
+            .map(|kbps| {
+                self.abr.set_floor(kbps);
+                FloorWatch {
+                    kbps,
+                    run: 0,
+                    held: false,
+                }
+            });
+        self.discard_window();
     }
 
     /// Host [`crate::quic::BitrateChanged`], in arrival order. Applied when
@@ -668,7 +704,7 @@ impl Driver {
     /// An explicit rate, PyroWave's pin included, is the player's: the verdict has already
     /// set `L`, and it asks for nothing and moves no controller state.
     fn on_ramped(&mut self, ramped: probe::Ramped, now: Instant) -> Option<u32> {
-        if self.fixed || self.pin_kbps.is_some() {
+        if self.fixed_kbps.is_some() || self.pin_kbps.is_some() {
             return None;
         }
         let proven_kbps = match ramped {
@@ -890,20 +926,18 @@ impl Driver {
         }
     }
 
-    /// A fixed rate has no controller to mark a wall, and a ramp that met none proved a rate
-    /// over the stream's, so frames dying [`DEAD_RUN`] windows running bring `L` to the
-    /// stream's own rate, once and for the session. A queue that overflows early in a frame
-    /// loses its middle more than its tail, which the tail signature does not read; only head
-    /// loss is excused, for the wake shape. The host then paces at 1.5 × the rate, its cap
-    /// included.
+    /// Dead frames refute the link floor once per fixed target. Keep the target
+    /// for a later switch to Automatic even when the host sent no rate ack.
     fn watch_fixed_rate(&mut self, w: &WindowSample) {
+        if self.dead_run >= DEAD_RUN {
+            return;
+        }
         let Some(kbps) = self.fixed_kbps else {
             return;
         };
         let dead = w.dropped > 0 && !verdict::head_signature(w);
         self.dead_run = if dead { self.dead_run + 1 } else { 0 };
         if self.dead_run >= DEAD_RUN {
-            self.fixed_kbps = None;
             self.link.frames_refuted(kbps);
             tracing::info!(
                 stream_kbps = kbps,
@@ -1189,6 +1223,68 @@ mod tests {
             out.extend(d.tick(at + std::time::Duration::from_millis(ms)).actions);
         }
         out
+    }
+
+    #[test]
+    fn auto_resumes_after_dead_frames_without_a_rate_ack() {
+        let at = Instant::now();
+        let mut driver = Driver::new(fixed_config(), at);
+        let dropped = WindowSample {
+            dropped: 3,
+            mid: 30,
+            ..WindowSample::at(at)
+        };
+        for _ in 0..DEAD_RUN {
+            driver.watch_fixed_rate(&dropped);
+        }
+        driver.on_bandwidth(Some(80_000), None);
+        assert_eq!(driver.dead_run, DEAD_RUN);
+        driver.on_bandwidth(None, None);
+        assert_eq!(driver.abr.current_kbps, 80_000);
+        assert!(driver.abr.on_window(&dropped).is_some());
+    }
+
+    #[test]
+    fn live_policy_controls_rate_requests_in_both_directions() {
+        for start_auto in [false, true] {
+            let base = Instant::now();
+            let mut cfg = quiet_config();
+            if !start_auto {
+                cfg.start_kbps = 0;
+                cfg.fixed_kbps = Some(20_000);
+            }
+            let mut driver = Driver::new(cfg, base);
+            let mut stats = Stats::default();
+            let mut now = base;
+            for auto in [start_auto, !start_auto, start_auto] {
+                driver.on_bandwidth((!auto).then_some(20_000), None);
+                driver.on_ack(20_000, None);
+                let mut asks = Vec::new();
+                for _ in 0..8 {
+                    for _ in 0..50 {
+                        now += std::time::Duration::from_millis(16);
+                        stats.packets_received += 32;
+                        stats.bytes_received += 40_000;
+                        stats.frames_completed += 1;
+                        driver.on_stats(&stats);
+                        driver.on_au(false);
+                    }
+                    stats.frames_dropped += 5;
+                    driver.on_stats(&stats);
+                    for action in driver.tick(now).actions {
+                        if let Action::SetBitrate(kbps) = action {
+                            asks.push(kbps);
+                            driver.on_ack(kbps, None);
+                        }
+                    }
+                }
+                if auto {
+                    assert!(asks.iter().any(|&k| k < 20_000), "{asks:?}");
+                } else {
+                    assert!(asks.is_empty(), "{asks:?}");
+                }
+            }
+        }
     }
 
     /// A player who prefers PyroWave and lands on HEVC runs Automatic, whatever rate they
