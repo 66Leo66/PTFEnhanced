@@ -223,13 +223,15 @@ fn set_devnode(id: &str, disable: bool) -> bool {
     true
 }
 
-/// Journals before disabling. Returns the instance ids to re-enable at teardown. `generation` is
-/// the topology generation of the acquire transaction the leases belong to.
+/// Avoid a PnP cycle when Windows may have activated a disabled panel during ADD.
 pub fn disable_for_deactivated(
     saved: &crate::win_display::SavedConfig,
     keep: crate::win_display::CcdTargetKey,
     generation: u64,
 ) -> Vec<String> {
+    if !crate::layout_db::baseline().is_empty() {
+        return Vec::new();
+    }
     const DISPLAYCONFIG_PATH_ACTIVE: u32 = 0x0000_0001;
     let mut targets: Vec<(String, String)> = Vec::new();
     for p in &saved.0 {
@@ -253,25 +255,16 @@ pub fn disable_for_deactivated(
     journal_and_disable(targets, LeaseSource::DeactivatedByUs, generation)
 }
 
-/// Disable the devnodes of every EXTERNAL PHYSICAL monitor that is connected but NOT part of the
-/// desktop — regardless of who deactivated it. This is the standby-TV case the deactivated-set
-/// selection above structurally misses: a TV that was never active has no pre-isolate active path,
-/// yet its standby wake events (auto input scan, Instant-On HPD cycling) drive the same Windows
-/// reaction cascade. Selection stays allowlist-precise via
-/// [`crate::win_display::TargetInventory::external_physical`] — internal panels and
-/// indirect/virtual targets (ours or third-party) can never be picked, and `keep`
-/// (the managed virtual set) is excluded belt-and-braces. Runs AFTER the topology action so the
-/// active flags it reads are the settled ones. Journals like [`disable_for_deactivated`]; the
-/// caller merges the returned ids into the same teardown list.
-/// `baseline_active` is the caller's PRE-MUTATION snapshot — the targets that were part of the
-/// desktop BEFORE this acquire touched the topology. It is what tells a genuine standby sink
-/// (inactive before us too) from an operator display the isolate itself just switched off: the
-/// post-isolate inventory alone cannot (immunity plan WP3a).
+/// A disabled monitor may rejoin the desktop when PnP re-enables it.
+/// Skip the standby sweep when the original layout contains one.
 pub fn disable_connected_inactive(
     keep: &[crate::win_display::CcdTargetKey],
     baseline_active: &[crate::win_display::CcdTargetKey],
     generation: u64,
 ) -> Vec<String> {
+    if !crate::layout_db::baseline().is_empty() {
+        return Vec::new();
+    }
     let targets = select_connected_inactive(
         &crate::win_display::target_inventory(),
         keep,

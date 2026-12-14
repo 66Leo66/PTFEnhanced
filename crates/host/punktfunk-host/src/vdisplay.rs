@@ -49,8 +49,8 @@ pub(crate) fn resolve_screen(
     pick(None, policy::fp_hex(client).as_deref(), wanted)
 }
 
-/// Open the display `client` gets on `compositor` ([`resolve_screen`]), and anchor absolute
-/// input at it: the monitor it mirrors, or no monitor for its own screen.
+/// Open the selected screen. Windows needs a fresh inventory after waking the
+/// console because the monitor name can change across an RDP session.
 pub(crate) fn open_for(
     compositor: Compositor,
     client: Option<[u8; 32]>,
@@ -59,6 +59,14 @@ pub(crate) fn open_for(
     let pick = pick(Some(compositor), policy::fp_hex(client).as_deref(), wanted);
     #[cfg(target_os = "windows")]
     if let DisplayTarget::Monitor(ref connector) = pick.target {
+        use pf_win_display::console_display::{wake, Wake};
+        use std::time::Duration;
+        if pf_win_display::console_session_mismatch().is_none()
+            && matches!(wake(Duration::from_secs(3)), Wake::StillOff)
+        {
+            return Err(pf_vdisplay::DisplayAsleep.into());
+        }
+        let _ = pf_win_display::display_events::refresh_and_wait(Duration::from_millis(500));
         if !pf_vdisplay::mirrors(&pick.target) {
             tracing::info!(
                 connector = %connector,

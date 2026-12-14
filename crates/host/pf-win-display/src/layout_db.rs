@@ -92,6 +92,35 @@ impl DisabledMonitors {
     }
 }
 
+/// The display manager and the display event thread share one console layout.
+/// Only the last virtual monitor's departure ends the group.
+#[derive(Default)]
+#[cfg(any(windows, test))]
+struct GroupLayout {
+    baseline: std::sync::Arc<DisabledMonitors>,
+    attached: bool,
+}
+
+#[cfg(any(windows, test))]
+impl GroupLayout {
+    fn before_add(&mut self, inv: &[TargetInventory]) {
+        if !inv.iter().any(|t| t.ours) {
+            self.baseline = std::sync::Arc::new(DisabledMonitors::before_add(inv));
+            self.attached = false;
+        }
+    }
+
+    fn observe(&mut self, inv: &[TargetInventory]) -> Option<std::sync::Arc<DisabledMonitors>> {
+        if inv.iter().any(|t| t.ours) {
+            self.attached = true;
+        } else if self.attached && inv.iter().any(|t| t.external_physical || t.internal_panel) {
+            self.attached = false;
+            return Some(std::mem::take(&mut self.baseline));
+        }
+        None
+    }
+}
+
 /// A crash marker names the monitors that the host switched off. A disconnected
 /// adapter or an ambiguous legacy id gives us no safe target to enable.
 pub fn recovery_targets(saved: &[CcdTargetKey], inv: &[TargetInventory]) -> Vec<CcdTargetKey> {
@@ -164,11 +193,41 @@ pub fn to_relight(journal: &[Stored], inv: &[TargetInventory]) -> Option<Vec<Ccd
 pub use imp::{forget_if_lit, holds_connected_set, mark, repair};
 
 #[cfg(target_os = "windows")]
+pub(crate) use imp::{baseline, before_add, observe};
+
+#[cfg(target_os = "windows")]
 mod imp {
     use super::{connected_set, record, to_relight, Stored};
     use crate::snapshot::{CcdTargetKey, TargetInventory};
 
     use std::path::Path;
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    static GROUP: LazyLock<Mutex<super::GroupLayout>> = LazyLock::new(Mutex::default);
+
+    pub(crate) fn before_add() {
+        if let Ok(inv) = crate::win_display::target_inventory_checked() {
+            GROUP
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .before_add(&inv);
+        }
+    }
+
+    pub(crate) fn baseline() -> Arc<super::DisabledMonitors> {
+        GROUP
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .baseline
+            .clone()
+    }
+
+    pub(crate) fn observe(inv: &[TargetInventory]) {
+        let departed = GROUP.lock().unwrap_or_else(|e| e.into_inner()).observe(inv);
+        if let Some(disabled) = departed {
+            crate::win_display::keep_disabled(&disabled);
+        }
+    }
 
     fn path() -> std::path::PathBuf {
         pf_paths::config_dir().join("display-layouts-stored.json")
@@ -245,8 +304,10 @@ mod imp {
         write(&path(), &journal);
     }
 
-    /// A monitor disabled before this group opened takes precedence over an old journal.
-    pub fn repair(disabled: &super::DisabledMonitors) {
+    /// The display manager calls this after activation, before it saves the layout.
+    pub fn repair() {
+        let disabled = baseline();
+        crate::win_display::keep_disabled(&disabled);
         let journal = read(&path());
         if journal.is_empty() {
             return;
@@ -323,6 +384,23 @@ mod tests {
 
     const ASUS: &str = r"\\?\DISPLAY#AUSAA02#5&1332526&0&UID4352#{guid}";
     const OURS: &str = r"\\?\DISPLAY#PNK0000#5&1234abcd&0&UID259#{guid}";
+
+    #[test]
+    fn only_last_departure_restores_the_pre_add_layout() {
+        let mut group = GroupLayout::default();
+        let mut a = t(1, ASUS, false, false);
+        let b = t(2, "second", true, false);
+        let v = t(259, OURS, true, true);
+        group.before_add(&[a.clone(), b.clone()]);
+        a.active = true;
+        group.before_add(&[a.clone(), b.clone(), v.clone()]);
+        assert!(group.observe(&[a.clone(), b.clone(), v]).is_none());
+        assert!(group.observe(&[]).is_none());
+        let inv = [a.clone(), b];
+        let saved = group.observe(&inv).unwrap();
+        assert_eq!(saved.reactivated(&inv), [a.key]);
+        assert!(group.observe(&inv).is_none());
+    }
 
     #[test]
     fn recovery_only_enables_a_saved_physical_target() {

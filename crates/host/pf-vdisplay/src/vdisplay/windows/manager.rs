@@ -39,9 +39,9 @@ use crate::lifecycle::{self, Acquire, Release};
 use pf_win_display::scale::Arrival;
 use pf_win_display::topology_churn::{self, Finished, Outcome};
 use pf_win_display::win_display::{
-    resolve_gdi_name, restore_displays_ccd, session_path_count, set_active_mode,
-    set_virtual_primary_ccd, wait_mode_settled, wait_target_departed, CcdTargetKey, IsolateOutcome,
-    SavedConfig,
+    count_other_active, force_extend_topology, resolve_gdi_name, restore_displays_ccd,
+    session_path_count, set_active_mode, set_virtual_primary_ccd, wait_mode_settled,
+    wait_target_departed, CcdTargetKey, IsolateOutcome, SavedConfig,
 };
 
 #[path = "manager/ccd.rs"]
@@ -232,10 +232,13 @@ struct Rungs {
     render_pin: Option<LUID>,
     /// The new monitor heads the group.
     first: bool,
+    /// The first member's pre-mutation active set ([`standby_baseline`]).
+    baseline: Option<Vec<CcdTargetKey>>,
+    settle_start: Option<Instant>,
 }
 
 impl Rungs {
-    /// Wait for the requested mode before reading back the committed size.
+    /// The verified-state wait before capture opens. A rejected mode burns the ceiling.
     fn settle(&mut self, ceiling: Duration) -> Seen {
         let mon = self.mon.as_ref().expect("the settle rung follows an ADD");
         let start = Instant::now();
@@ -254,6 +257,7 @@ impl Rungs {
                 "topology settle (verified-state wait)"
             );
         }
+        self.settle_start = Some(start);
         Seen::Settled
     }
 
@@ -424,8 +428,6 @@ fn warn_outside_console_session() {
 /// panels between sibling sessions.
 #[derive(Default)]
 struct GroupState {
-    /// The first ADD can change which physical monitors Windows enables.
-    disabled: pf_win_display::layout_db::DisabledMonitors,
     /// First slot's pre-isolate snapshot; last-member teardown restores it.
     /// `Some` also means an exclusive isolate is live, so add/remove re-issues
     /// isolate over the grown/shrunk set.
@@ -826,24 +828,24 @@ impl MgrInner {
         Some((keep, survivors))
     }
 
-    /// Only a verified switch-off triggers a capture restart. Protect the same
-    /// disabled monitors across every reassertion and sibling change.
+    /// One re-assert through [`isolate_txn`], stored for the connected set: Windows re-applies
+    /// the stored layout when a display re-plugs itself, so storing the isolate ends that fight.
+    /// Only a finished `Changed` bumps [`topology_reassert_gen`] and parks the re-lit display's
+    /// devnode for the session; a change seen past the hold deadline finishes as unknown.
     fn reassert_isolate(&mut self, ccd: &dyn CcdOps, keep: &[CcdTargetKey], hold: Duration) {
-        let (_, finished) = isolate_txn(
-            ccd,
-            "exclusive-reassert",
-            keep,
-            hold,
-            self.group.disabled.is_empty(),
-        );
+        let (_, finished) = isolate_txn(ccd, "exclusive-reassert", keep, hold, true);
         if finished.outcome != Outcome::Changed {
             return;
         }
         // The forced re-commit hands the IDD path a fresh swap-chain: the session
         // re-attaches capture instead of streaming a frozen frame.
         TOPOLOGY_REASSERT_GEN.fetch_add(1, Ordering::Relaxed);
-        // A session switch can change the target ids used for PnP selection.
-        if !self.group.disabled.is_empty() || !crate::policy::prefs().pnp_disable_monitors() {
+        // Quiets the re-lit display's wake events; it does not stop a re-plug re-resolving
+        // the layout. Leased like the acquire's park, re-enabled at teardown. With no
+        // baseline here, the park reaches every inactive monitor the isolate switched off,
+        // which is the operator's `pnp_disable_monitors` to allow, as on the acquire pass.
+        let prefs = crate::policy::prefs();
+        if !prefs.standby_sink_neutralise() || !prefs.pnp_disable_monitors() {
             return;
         }
         let parked = ccd.disable_connected_inactive(keep, &[], finished.generation);
@@ -1498,8 +1500,10 @@ impl VirtualDisplayManager {
         }
     }
 
-    /// Read the physical layout before the first wake or ADD can alter it.
-    /// Only the requested connector is safe on a host with reserved slots.
+    /// A fresh monitor on the slot. The first member decides the group's topology and reads
+    /// the standby baseline before anything moves; a dark console display is woken; the exact
+    /// connector is ADDed, and a driver's fallback connector is removed and refused, since it
+    /// could land in another process's reserved range.
     fn add_fresh(
         &'static self,
         dev: &ControlDevice,
@@ -1510,7 +1514,6 @@ impl VirtualDisplayManager {
         r.first = t.slots.is_empty();
         if r.first {
             t.group.topology = topology_action(ask.topology, ask.client_fp);
-            t.group.disabled = pf_win_display::win_display::disabled_monitors();
         }
         wake_console_display()?;
         let slot_plan = process_slot_plan().map_err(anyhow::Error::new)?;
@@ -1518,6 +1521,9 @@ impl VirtualDisplayManager {
         // Gate on an opened device: the version is 0 until the handshake ran, and the capture
         // layer must not create a section nobody will publish into.
         let hw_cursor = ask.hw_cursor && self.driver_proto.load(Ordering::Relaxed) != 0;
+        if r.first && crate::policy::prefs().standby_sink_neutralise() {
+            r.baseline = standby_baseline();
+        }
         // The slot id doubles as the driver-preferred monitor id (EDID serial / ConnectorIndex),
         // so Windows reapplies saved DPI on reconnect; `0` (anonymous) auto-allocates.
         let added = self.driver.add_monitor(
@@ -1571,7 +1577,8 @@ impl VirtualDisplayManager {
         })
     }
 
-    /// Resolve the new target, retrying activation for a joined slot with no path.
+    /// The activation ladder for the new monitor ([`Self::resolve_target_gdi`]); a joined
+    /// slot that never resolved runs it again ([`Self::resolve_joined`]).
     fn resolve(&self, t: &mut MgrInner, slot: u32, r: &mut Rungs) -> Seen {
         let rearrival = r.old.is_some();
         let Some(mon) = r.mon.as_mut() else {
@@ -1591,12 +1598,12 @@ impl VirtualDisplayManager {
                 "re-arrival target {key} -> {n}"
             ),
             (None, false) => tracing::warn!(
-                "virtual-display target {key} not yet an active display path (automatic and \
-                 explicit activation both missed the target)"
+                "virtual-display target {key} not yet an active display path (auto-activate, \
+                 EXTEND preset and explicit path activation all failed — GPU-less box?)"
             ),
             (None, true) => tracing::warn!(
-                "re-arrival target {key} not yet an active display path (automatic and \
-                 explicit activation both missed the target)"
+                "re-arrival target {key} not yet an active display path (auto-activate, \
+                 EXTEND preset and explicit path activation all failed — GPU-less box?)"
             ),
         }
         Seen::Target(mon.gdi_name.is_some())
@@ -1652,14 +1659,18 @@ impl VirtualDisplayManager {
         Seen::Isolated
     }
 
-    /// Read the committed mode and apply the remembered scale. A monitor that was
-    /// disabled before the ADD must bypass the PnP disable and re-enable cycle.
+    /// Records the mode the OS committed, not the one asked for ([`committed_mode_or`]); a
+    /// first member with a baseline then parks the standby sinks. Last, the display takes its
+    /// device's remembered desktop scale ([`settle_scale`]).
     fn verify(&self, t: &mut MgrInner, r: &mut Rungs) -> Seen {
         let mon = r.mon.as_mut().expect("the verify rung follows an ADD");
         let key = mon.ccd_key();
         mon.mode = committed_mode_or(key, mon.requested_mode);
-        if t.group.topology != crate::policy::Topology::Exclusive {
-            pf_win_display::win_display::keep_disabled(&t.group.disabled);
+        // No baseline ⇒ no pass: see `standby_baseline`.
+        if let (Some(baseline), Some(start)) = (r.baseline.as_deref(), r.settle_start)
+            && crate::policy::prefs().standby_sink_neutralise()
+        {
+            neutralise_standby_sinks(&*self.ccd, t, key, baseline, start);
         }
         settle_scale(mon);
         Seen::Verified
@@ -2030,13 +2041,37 @@ impl VirtualDisplayManager {
         }
     }
 
-    /// Allow Windows to activate the new target first. A supplied path adds just
-    /// that target, even when an unrelated connected monitor is disabled.
+    /// Wait for Windows to auto-activate a freshly-ADDed IDD target into its OWN display path and
+    /// return its GDI name — the capture target. The ladder's resolve rung, for the fresh CREATE,
+    /// the mid-stream re-arrival and a join that never resolved. `None` on a GPU-less box
+    /// (target added but not WDDM-activated); the capture backend re-resolves once a GPU is
+    /// present.
+    ///
+    /// A three-stage ladder, each stage a real failure mode. Plain poll FIRST — never a forced
+    /// topology change: bare `SDC_TOPOLOGY_EXTEND` is ACCESS_DENIED from Session 0 on a headless
+    /// box and breaks the auto-activate. force-EXTEND is the integrated-screen FALLBACK: a fresh
+    /// IDD there is CLONED onto the panel (shared source, no committed path of its own), and the
+    /// EXTEND de-clones it. LAST RESORT is explicit path activation: a closed lid can leave both
+    /// earlier stages without a path, and `activate_target_path` commits it directly. A seat has
+    /// no panel to clone and no lid, so it polls briefly and commits the path.
+    ///
+    /// CAVEAT (unobserved): textbook CCD also allows a clone with a *shared-source ACTIVE* path
+    /// (resolve → `Some`), which the `is_none()` gate would miss; widening needs a
+    /// `target_is_cloned` helper plus on-laptop validation.
+    ///
+    /// Call inside a transition: this mutates the live CCD topology, and one transition at a
+    /// time keeps two path commits from interleaving.
     fn resolve_target_gdi(&self, key: CcdTargetKey) -> Option<String> {
         let seat = in_seat_session();
         let first = if seat { SEAT_GDI_POLLS } else { GDI_POLLS };
         if let Some(n) = poll_gdi_name(key, first) {
             return Some(n);
+        }
+        if !seat {
+            force_extend_topology();
+            if let Some(n) = poll_gdi_name(key, GDI_POLLS) {
+                return Some(n);
+            }
         }
         if pf_win_display::win_display::activate_target_path(key) {
             if let Some(n) = poll_gdi_name(key, GDI_POLLS) {
@@ -2087,8 +2122,12 @@ impl VirtualDisplayManager {
         );
     }
 
-    /// The first member sets the group topology. Preserve the disabled monitors
-    /// across stored-layout repair, isolation and primary changes.
+    /// Group topology for a member that just activated as `gdi`. The CCD isolate is one
+    /// topology for the whole managed GROUP, so the first member's device decides it
+    /// (`acquire`) and later members follow. First, outside a live exclusive group, a set that
+    /// came up from a dead host's stored isolate lights its panels again. Exclusive: the first
+    /// member captures the restore, later ones re-isolate the grown set. Primary/Extend leave
+    /// physicals lit.
     fn apply_group_topology_on_add(
         &'static self,
         inner: &mut MgrInner,
@@ -2100,8 +2139,7 @@ impl VirtualDisplayManager {
         use crate::policy::Topology;
         // A live exclusive group's stored isolate is its own; its teardown stores the restore.
         if !inner.group.ccd_exclusive {
-            pf_win_display::layout_db::repair(&inner.group.disabled);
-            pf_win_display::win_display::keep_disabled(&inner.group.disabled);
+            pf_win_display::layout_db::repair();
         }
         match inner.group.topology {
             Topology::Exclusive if first_member => {
@@ -2132,6 +2170,31 @@ impl VirtualDisplayManager {
                 }
             }
             Topology::Primary if first_member => {
+                // force-EXTEND only when the virtual is the SOLE active display (the
+                // headless auto-activate): on a lit physical the bare EXTEND preset
+                // re-pulls persistence-DB modes and resets a 120 Hz panel to 60; the
+                // reposition below re-supplies queried modes verbatim. An UNKNOWN
+                // answer (query failed) also skips it — never mutate unverified state.
+                let already_extended = match count_other_active(&[added_key]) {
+                    Some(n) => n > 0,
+                    None => {
+                        tracing::warn!(
+                            "display topology=primary — CCD query failed; skipping the \
+                             force-EXTEND (topology state unknown, mutating nothing extra)"
+                        );
+                        true
+                    }
+                };
+                if already_extended {
+                    tracing::info!(
+                        "display topology=primary — a physical display is already active; \
+                         skipping force-EXTEND (preserves its refresh) before making the \
+                         virtual primary"
+                    );
+                } else {
+                    force_extend_topology();
+                    thread::sleep(Duration::from_millis(300));
+                }
                 inner.group.ccd_saved = set_virtual_primary_ccd(added_key);
             }
             Topology::Primary => {
@@ -2149,8 +2212,9 @@ impl VirtualDisplayManager {
         }
     }
 
-    /// Record the physical desktop before isolation. A temporary Windows layout
-    /// after ADD may include a monitor the user disabled.
+    /// Exclusive, first member: darken and pin what the isolate is about to deactivate, give a
+    /// seat its HDR, isolate to the keep-set as one topology transaction, then PnP-disable the
+    /// monitors it deactivated and start the watchdog that keeps the isolate in place.
     fn isolate_group_first(
         &'static self,
         inner: &mut MgrInner,
@@ -2174,12 +2238,7 @@ impl VirtualDisplayManager {
             let took = self.ccd.set_advanced_color(added_key, true);
             tracing::info!(target = %added_key, took, "seat HDR written before the isolate");
         }
-        if !inner.group.disabled.is_empty() {
-            let enabled = inner.group.disabled.enabled_keys();
-            if !enabled.is_empty() {
-                pf_win_display::win_display::isolate_journal::mark(&enabled);
-            }
-        }
+        // The PnP leases below are stamped with this transaction's generation.
         let (saved, finished) = isolate_txn(
             &*self.ccd,
             "acquire-isolate",
@@ -2190,7 +2249,7 @@ impl VirtualDisplayManager {
         inner.group.ccd_saved = saved;
         // After isolate, disable deactivated monitor PnP devnodes so standby wake events do
         // not cascade. Evidence: `pf_win_display::monitor_devnode`.
-        if inner.group.disabled.is_empty() && crate::policy::prefs().pnp_disable_monitors() {
+        if crate::policy::prefs().pnp_disable_monitors() {
             if let Some(saved) = &inner.group.ccd_saved {
                 inner.group.pnp_disabled = pf_win_display::monitor_devnode::disable_for_deactivated(
                     saved,
@@ -2333,8 +2392,13 @@ impl VirtualDisplayManager {
         }
     }
 
-    /// Restore the physical desktop when the last slot leaves, including a failed
-    /// re-arrival that lost its monitor.
+    /// Put the desktop back the way the group found it: signal the pinger, stop the exclusivity
+    /// watchdog, re-enable the monitors we PnP-disabled, restore the saved topology, clear the
+    /// crash journal, wake the panels, release the EDID lock.
+    ///
+    /// Called for the last slot's teardown AND by a re-arrival that lost its monitor. That path
+    /// empties the slot and returns, and without this the desktop stays isolated with the pinger
+    /// running, the monitors disabled and the EDID pinned, and nothing left to undo it.
     fn restore_group(&self, inner: &mut MgrInner) {
         // Signalled, not joined: its IOCTL can sit in a wedged WUDFHost that never returns, and
         // the restore must not wait behind it with the turn held. Dropping `p` detaches it.
@@ -2346,7 +2410,9 @@ impl VirtualDisplayManager {
         if let Some(w) = self.exclusive_watch.lock().unwrap().take() {
             w.stop();
         }
-        // Re-enable the leased devices before CCD looks for their paths.
+        // Re-enable PnP first and let them re-arrive, so CCD restore
+        // finds monitors that exist. Outside the ccd_saved gate: the
+        // connected-inactive sweep also runs in Extend/Primary.
         let pnp_disabled = std::mem::take(&mut inner.group.pnp_disabled);
         if !pnp_disabled.is_empty() {
             pf_win_display::monitor_devnode::enable_instances(&pnp_disabled);
@@ -2357,7 +2423,7 @@ impl VirtualDisplayManager {
         inner.group.ccd_exclusive = false;
         if let Some(saved) = inner.group.ccd_saved.take() {
             // Clears the isolate crash journal, or keeps it when the desk stayed dark.
-            restore_displays_ccd(&saved, &inner.group.disabled);
+            restore_displays_ccd(&saved);
         } else {
             // A failed isolate leaves no snapshot. The group is gone, so its journal goes too.
             pf_win_display::win_display::isolate_journal::clear();
@@ -2385,8 +2451,11 @@ impl VirtualDisplayManager {
         }
     }
 
-    /// Restore the group before removing its last target. Windows can apply a
-    /// different saved layout when that target leaves, so check again afterwards.
+    /// Tear down `mons`, already out of `inner.slots`: each one's desktop scale is remembered
+    /// while its display is still there ([`remember_scale`]), the group regroups once on what
+    /// survives them all ([`Self::regroup`]), then one REMOVE each, then the survivors'
+    /// layout. A seat left with no monitor and no display path is disconnected
+    /// ([`rebuild_after_last_remove`]). An empty batch is a no-op.
     fn teardown_removed(
         &self,
         dev: Option<&ControlDevice>,
@@ -2421,12 +2490,6 @@ impl VirtualDisplayManager {
         self.regroup(inner);
         for mon in &mons {
             self.remove(dev, mon);
-        }
-        if !inner.group.ccd_exclusive && !inner.group.disabled.is_empty() {
-            for mon in &mons {
-                wait_target_departed(mon.ccd_key(), Duration::from_millis(400));
-            }
-            pf_win_display::win_display::keep_disabled(&inner.group.disabled);
         }
         // Re-arrange the survivors after the REMOVEs, so the departing paths are gone and no
         // gap stays where they sat. No-op below two members.
@@ -2853,8 +2916,9 @@ pub fn slot_id_for(client_fp: Option<[u8; 32]>, mode: (u32, u32)) -> Option<u32>
     }
 }
 
-/// An asleep console can leave both desktop capture and IddCx without frames.
-pub(crate) fn wake_console_display() -> Result<()> {
+/// Wake a dark console display: IddCx commits a new monitor's path inactive while it is off,
+/// and no swap-chain follows. A process outside the console session has nothing to wake.
+fn wake_console_display() -> Result<()> {
     use pf_win_display::console_display::{ensure_on, Wake};
     if pf_win_display::console_session_mismatch().is_some() {
         return Ok(());
@@ -2862,7 +2926,7 @@ pub(crate) fn wake_console_display() -> Result<()> {
     match ensure_on(Duration::from_secs(3)) {
         Wake::Woken(t) => tracing::info!(
             wake_ms = t.as_millis() as u64,
-            "console display woken for capture"
+            "console display woken for the virtual monitor"
         ),
         Wake::StillOff => return Err(crate::DisplayAsleep.into()),
         Wake::AlreadyOn | Wake::Unknown => {}
@@ -2876,6 +2940,56 @@ pub(crate) fn wake_console_display() -> Result<()> {
 fn resolve_render_pin() -> Option<LUID> {
     tracing::info!("IDD push: pinning the render GPU (SET_RENDER_ADAPTER)");
     pf_gpu::resolve_render_adapter_luid()
+}
+
+/// PRE-MUTATION baseline for the standby-sink selector (immunity plan WP3a): the targets
+/// active before this acquire mutates the set. `None` is not an empty baseline — a target
+/// missing from one is a disable candidate, so a failed read would nominate the operator's
+/// own display, and the pass is skipped instead.
+fn standby_baseline() -> Option<Vec<CcdTargetKey>> {
+    // A FRESH read through the display actor (it runs the query, off this thread).
+    // A re-stamped last-known-good carries `failures > 0` and is not a baseline.
+    pf_win_display::display_events::refresh_and_wait(Duration::from_millis(500))
+        .filter(|s| s.is_fresh())
+        .map(|s| {
+            s.targets
+                .iter()
+                .filter(|t| t.active)
+                .map(|t| t.key)
+                .collect()
+        })
+        // Actor slow or not running: one direct query on this thread. Its `Err`
+        // is the case that must not become an empty baseline.
+        .or_else(|| {
+            pf_win_display::win_display::target_inventory_checked()
+                .ok()
+                .map(|ts| ts.iter().filter(|t| t.active).map(|t| t.key).collect())
+        })
+}
+
+/// PnP-disable connected-but-inactive sinks (a standby TV) whose wake events the
+/// deactivated-set selector misses. First member only, and only past the [`ladder::SETTLE`]
+/// window from `settle_start`, so force-EXTEND physicals are not still mid-activation.
+/// Extend leaves active panels untouched by construction.
+fn neutralise_standby_sinks(
+    ccd: &dyn CcdOps,
+    inner: &mut MgrInner,
+    added_key: CcdTargetKey,
+    baseline_active: &[CcdTargetKey],
+    settle_start: Instant,
+) {
+    if let Some(rest) = ladder::SETTLE.checked_sub(settle_start.elapsed()) {
+        thread::sleep(rest);
+    }
+    for id in ccd.disable_connected_inactive(
+        &inner.keep_with(added_key),
+        baseline_active,
+        pf_win_display::topology_churn::generation(),
+    ) {
+        if !inner.group.pnp_disabled.contains(&id) {
+            inner.group.pnp_disabled.push(id);
+        }
+    }
 }
 
 /// A reused monitor keeps the ADD-time render pin. If the current pick has
@@ -3486,33 +3600,6 @@ mod tests {
             let got = inner.exclusive_survivors(&ccd);
             assert_eq!(got, survivors.map(|n| (vec![ours], n)));
         }
-    }
-
-    #[test]
-    fn reassertion_leaves_disabled_monitors_out_of_pnp_and_the_stored_layout() {
-        let _turn = GENERATIONS.lock().unwrap_or_else(|e| e.into_inner());
-        let ccd = FakeCcd::new();
-        let mut inner = exclusive_group(&[7]);
-        let mut a = target(key(1), false);
-        a.external_physical = true;
-        let mut b = target(key(2), true);
-        b.external_physical = true;
-        inner.group.disabled = pf_win_display::layout_db::DisabledMonitors::before_add(&[a, b]);
-        ccd.script(|s| {
-            s.isolates.push_back(Some(IsolateOutcome::Verified {
-                attempts: 1,
-                deactivated: 1,
-            }))
-        });
-        inner.reassert_isolate(&ccd, &[key(7)], Duration::from_secs(60));
-        assert_eq!(
-            ccd.take_calls(),
-            vec![CcdCall::Isolate {
-                keep: vec![key(7)],
-                store: false
-            }]
-        );
-        topology_churn::release();
     }
 
     /// One watch cycle that finds a display re-lit re-asserts the isolate and stores it.

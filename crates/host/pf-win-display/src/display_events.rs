@@ -243,12 +243,14 @@ fn push_event(kind: DisplayEventKind, detail: Option<String>) {
     });
 }
 
-/// The one live inventory read. Publishes a fresh snapshot on success (an empty topology
-/// included); on failure keeps the last-known-good, stamps the failure, and re-arms the coalesce
-/// timer with the backoff delay so the retry never storms a display-config lock that is busy.
+/// Check for the last virtual display's departure outside the cache lock.
+/// A failed query retains the last good snapshot and schedules another read.
 fn refresh_inventory(hwnd: HWND) {
     let started = Instant::now();
     let result = crate::win_display::target_inventory_checked();
+    if let Ok(inv) = &result {
+        crate::layout_db::observe(inv);
+    }
     let now = Instant::now();
     // Display-config lock diagnostic: a healthy inventory read is sub-millisecond; tens of
     // milliseconds means something holds the lock (topology churn, display-poller software).

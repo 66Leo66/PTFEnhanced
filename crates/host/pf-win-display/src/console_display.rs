@@ -124,9 +124,14 @@ fn registered() -> bool {
     })
 }
 
-/// Wake a dark console display and wait up to `timeout` for Windows to report it lit. Call from
-/// the console session; elsewhere the wake has no effect and this reports [`Wake::StillOff`].
+/// Save the console layout before the first virtual display can change it.
 pub fn ensure_on(timeout: Duration) -> Wake {
+    crate::layout_db::before_add();
+    wake(timeout)
+}
+
+/// Wake the console and wait for Windows to report it lit.
+pub fn wake(timeout: Duration) -> Wake {
     if !registered() {
         return Wake::Unknown;
     }

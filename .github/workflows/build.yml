@@ -167,8 +167,8 @@ jobs:
         shell: pwsh
         run: >-
           cargo test --release --locked -p punktfunk-capture-worker -p pf-win-display
-          -p pf-vdisplay --lib -- --test-threads=1 startup::tests layout_db::tests
-          isolate_journal::tests prune_saved_config_tests reassertion_leaves_disabled_monitors
+          --lib -- --test-threads=1 startup::tests layout_db::tests
+          isolate_journal::tests prune_saved_config_tests
       - name: Build PTFEnhanced Web Console bundle (optional drop-in update)
         shell: pwsh
         working-directory: web

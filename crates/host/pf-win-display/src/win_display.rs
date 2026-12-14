@@ -158,9 +158,17 @@ pub fn query_display_config(flags: QUERY_DISPLAY_CONFIG_FLAGS) -> Result<SavedCo
     Err(CcdError::Query(last))
 }
 
-/// Windows' global Extend preset. Only the live diagnostic uses this because
-/// Windows may turn on every connected display.
+/// Skip global Extend when it could light a disabled monitor. The display
+/// manager can then activate just the requested target on a free source.
 pub fn force_extend_topology() {
+    if !crate::layout_db::baseline().is_empty()
+        || !target_inventory_checked().is_ok_and(|inv| {
+            !inv.iter()
+                .any(|t| !t.active && (t.internal_panel || t.external_physical))
+        })
+    {
+        return;
+    }
     let rc = crate::input_desktop::retry_set_display_config(|| {
         // SAFETY: both arrays are None — the OS recomputes the preset; no
         // buffer/count pair. `retry_set_display_config` binds the input desktop.
@@ -954,20 +962,6 @@ pub fn target_inventory_checked() -> Result<Vec<TargetInventory>, CcdError> {
     Ok(inventory_from_paths(&paths, &modes))
 }
 
-/// Read the disabled monitors before Windows sees the virtual target.
-pub fn disabled_monitors() -> crate::layout_db::DisabledMonitors {
-    match target_inventory_checked() {
-        Ok(inv) => crate::layout_db::DisabledMonitors::before_add(&inv),
-        Err(error) => {
-            tracing::warn!(
-                ?error,
-                "display inventory unavailable before virtual display creation"
-            );
-            Default::default()
-        }
-    }
-}
-
 /// Confirm a physical monitor is active before dropping an unwanted path.
 /// Read the modes again after any activation since Windows can remap the sources.
 pub fn keep_disabled(disabled: &crate::layout_db::DisabledMonitors) {
@@ -1336,12 +1330,8 @@ pub enum IsolateOutcome {
     Unverified { attempts: u32 },
 }
 
-/// [`isolate_displays_ccd`] with the outcome kept distinct from the restore snapshot: `None` only
-/// when the initial CCD read failed (nothing was attempted); otherwise the pre-isolate config plus
-/// what the verification observed. Callers that mutate on the strength of the result (the
-/// exclusive re-assert watchdog) read the outcome; acquire keeps the `Option<SavedConfig>` shape.
-/// `store` stores the isolate in the display database for the connected set, journaled in
-/// [`crate::layout_db`] first; [`restore_displays_ccd`] stores the operator's layout back.
+/// Save the physical layout before applying an isolate. A watchdog reassertion
+/// must preserve the first snapshot even when Windows reassigns display ids.
 pub fn isolate_displays_ccd_checked(
     keep: &[CcdTargetKey],
     store: bool,
@@ -1369,12 +1359,19 @@ pub fn isolate_displays_ccd_checked(
         .map(path_target_key)
         .filter(|k| !keep.contains(k))
         .collect();
-    isolate_journal::mark(&doomed);
+    let disabled = crate::layout_db::baseline();
+    let enabled = disabled.enabled_keys();
+    if disabled.is_empty() || enabled.is_empty() {
+        isolate_journal::mark(&doomed);
+    } else {
+        isolate_journal::mark(&enabled);
+    }
     // The database keys a layout by the connected set: save when nothing else is connected, or
     // when `store` asks and the journal names the panels it darkens. Unjournaled, a physical
     // inherits the virtual-only layout on its next arrival.
     let sole = available_target_keys().is_some_and(|keys| keys.iter().all(|k| keep.contains(k)));
-    let save = sole || (store && crate::layout_db::mark(&target_inventory(), &doomed));
+    let save = sole
+        || (store && disabled.is_empty() && crate::layout_db::mark(&target_inventory(), &doomed));
     if save && !sole {
         tracing::info!(
             darkened = ?doomed,
@@ -1786,9 +1783,10 @@ pub fn set_virtual_primary_ccd(keep: CcdTargetKey) -> Option<SavedConfig> {
 
 /// The snapshot follows ADD, so it may include a monitor that Windows just
 /// enabled. Exclude that path from both the replay and the recovery attempt.
-pub fn restore_displays_ccd(saved: &SavedConfig, disabled: &crate::layout_db::DisabledMonitors) {
+pub fn restore_displays_ccd(saved: &SavedConfig) {
+    let disabled = crate::layout_db::baseline();
     let store = crate::layout_db::holds_connected_set();
-    if restore_displays_ccd_inner(saved, store, disabled) {
+    if restore_displays_ccd_inner(saved, store, &disabled) {
         isolate_journal::clear();
     } else {
         tracing::warn!(
