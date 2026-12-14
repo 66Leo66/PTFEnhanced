@@ -66,6 +66,8 @@ pub(crate) struct SessionHandle {
     /// mid-stream, which must wait for a keyframe and ask for one.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) video_started: std::sync::atomic::AtomicBool,
+    /// Set when the video lane gives up unrecoverably so Kotlin can stop waiting for frames.
+    pub(crate) video_failed: Arc<AtomicBool>,
     /// The background keep-alive's AU drain: the decode thread is down (its Surface is gone) but
     /// something must still pop the frame queue, or the standing-queue detector jumps to live and
     /// asks the host for a keyframe every `FLUSH_COOLDOWN` for the whole background stay. Reuses

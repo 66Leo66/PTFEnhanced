@@ -35,10 +35,11 @@ use crate::feed_rules::{colour_after, one_slice, render_after, Cause, Piece, Sli
 use crate::feed_step::{Feed, Handoff, Step, OVERSIZE_RUN};
 use crate::hold::{Tail, Trial};
 use crate::input_stall::{
-    rung_after_failure, InputStall, OutputSilence, RungFloor, INPUT_STALL_PATIENCE, SETTLED_FRAMES,
+    rung_after_failure, InputStall, OutputSilence, RungFloor, SilentDrop, INPUT_STALL_PATIENCE,
+    SETTLED_FRAMES, SILENT_DROP_WINDOWS,
 };
 use crate::present::verdict::Verdict;
-use crate::run_end::{after_failure, ending, Ending, Retry};
+use crate::run_end::{after_failure, after_silent_drop, ending, Ending, Retry};
 use crate::rung_memory::{Key, Memory};
 use crate::sys::{now_monotonic_ns, sysprop};
 use punktfunk_core::quic::ColorInfo;
@@ -175,6 +176,7 @@ enum RunEnd {
         rendered: u64,
         clean: bool,
         lower: Option<usize>,
+        silent_drop: bool,
     },
     /// The host changed the stream's format at this frame: the next codec is built for it and
     /// takes the frame first.
@@ -283,7 +285,12 @@ pub(super) fn run_async(
             &mut memory,
             carry.take(),
         ) {
-            RunEnd::Stopped => return,
+            RunEnd::Stopped => {
+                if !shutdown.load(Ordering::Relaxed) && !client.is_session_ended() {
+                    opts.video_failed.store(true, Ordering::Release);
+                }
+                return;
+            }
             RunEnd::Reformat(frame) => {
                 log::info!(
                     "decode: the host changed the stream format — rebuilding the decoder for {}",
@@ -297,8 +304,15 @@ pub(super) fn run_async(
                 rendered,
                 clean,
                 lower,
+                silent_drop,
             } => {
-                match after_failure(&mut barren, &mut floor, rendered, clean, lower) {
+                let next = if silent_drop {
+                    let bottom = ladder_for(&client, &opts).0.len().saturating_sub(1);
+                    after_silent_drop(&mut barren, &mut floor, bottom)
+                } else {
+                    after_failure(&mut barren, &mut floor, rendered, clean, lower)
+                };
+                match next {
                     Retry::GiveUp => {
                         let from = codec_mime(client.video_format().codec);
                         if let Some(frame) = other_codec(&client, &shutdown) {
@@ -315,6 +329,7 @@ pub(super) fn run_async(
                             "decode: {barren} rebuilt decoders in a row showed no steady picture — \
                              giving up; video stays frozen until the stream restarts"
                         );
+                        opts.video_failed.store(true, Ordering::Release);
                         return;
                     }
                     Retry::Rebuild { stepped_down: true } => log::warn!(
@@ -607,6 +622,7 @@ fn no_codec(rebuilt: bool, shutdown: &AtomicBool) -> RunEnd {
             rendered: 0,
             clean: false,
             lower: None,
+            silent_drop: false,
         },
         _ => RunEnd::Stopped,
     }
@@ -742,6 +758,7 @@ fn teardown(
         discarded,
         fatal,
         wedged,
+        silent_dropped,
         unclean,
         reformat,
         ..
@@ -778,6 +795,7 @@ fn teardown(
             rendered,
             clean: !unclean,
             lower,
+            silent_drop: silent_dropped,
         },
         Ending::Stopped => RunEnd::Stopped,
     }
@@ -1119,10 +1137,13 @@ struct State {
     /// The codec stopped taking input, or went silent after a feed: this run ends and the codec
     /// is rebuilt.
     wedged: bool,
+    /// Set when the decoder consumed AUs across barren windows without ever emitting a frame.
+    silent_dropped: bool,
     /// The sink's `ShowsNothing` verdict, for `housekeeping` to end the run on.
     shows_nothing: bool,
     stall: InputStall,
     silence: OutputSilence,
+    silent_drop: SilentDrop,
     /// The codec handing back no buffer for a slot it offered, or failing a queue call: it left
     /// the executing state, whether or not its error callback ran. A piece going in clears it.
     refused: InputStall,
@@ -1361,9 +1382,11 @@ impl State {
             recovery_flags: VecDeque::new(),
             fatal: false,
             wedged: false,
+            silent_dropped: false,
             shows_nothing: false,
             stall: InputStall::default(),
             silence: OutputSilence::default(),
+            silent_drop: SilentDrop::default(),
             refused: InputStall::default(),
             backstops: Backstops::new(),
             tally: DecodeTally::new(),
@@ -1896,13 +1919,23 @@ impl State {
             );
             self.wedged = true;
         }
-        self.backstops.poll(
+        let starved = self.backstops.poll(
             &ctx.client,
             self.fed + self.intake.withheld(),
             had_output,
             waiting,
             pass.aus_dropped,
         );
+        if self.silent_drop.poll(self.fed, self.rendered, starved) {
+            log::warn!(
+                "decode: {} AUs fed across {} silent windows with no output — treating the \
+                 decoder as refusing this stream",
+                self.fed,
+                SILENT_DROP_WINDOWS
+            );
+            self.silent_dropped = true;
+            self.wedged = true;
+        }
         if pass.ask_keyframe {
             let _ = ctx.client.request_keyframe();
         }

@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Log
@@ -142,12 +143,22 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (owner === microphone) owner?.permissionResult(granted)
     }
 
+    private val telemetryGate = FirstFrameTelemetryGate()
+
     private val watchdogRunnable = object : Runnable {
         override fun run() {
             val h = sessionHandle
             if (!streamingForeground || h == 0L) return
             if (NativeBridge.nativeSessionEnded(h)) {
                 teardownStream(deliberate = false, errorMsg = "Stream disconnected.")
+                return
+            }
+            if (videoStarted && NativeBridge.nativeVideoFailed(h)) {
+                val codec = NativeBridge.nativeVideoCodecLabel(h).ifBlank { "video" }
+                teardownStream(
+                    deliberate = false,
+                    errorMsg = "This device couldn't decode the $codec stream."
+                )
                 return
             }
 
@@ -174,22 +185,27 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 updateVideoSurfaceLayout()
             }
 
-            // A stopped decoder retains its last sample. Only record freshly drained windows.
-            val panelHz = activePanelModeRefreshHz()
-            val queryTier = statsHudTier.coerceAtLeast(1)
-            val sample = NativeBridge.nativeVideoStatsLines(h, queryTier, false, panelHz, panelHz, "")
-                ?.let { NativeBridge.nativeVideoStatsSample(h) }
-            val decodedWidth = decoded?.get(0) ?: 0
-            sample?.toVideoWindow(decodedWidth, streamModeWidth)?.let { window ->
-                CustomUiBridge.nativeUpdateTelemetry(
-                    window.rttMs, window.mbps, window.fps, window.decodeMs, window.lossPct,
-                    window.fecRepaired, window.scalePct, window.targetKbps, window.rateCut,
-                    window.noOutput, NativeBridge.nativeVideoCodecLabel(h)
-                )
-                overlayView.requestRedraw()
+            val nowMs = SystemClock.uptimeMillis()
+            if (telemetryGate.shouldDrain(awaitingFirstFrame, nowMs)) {
+                // A stopped decoder retains its last sample. Only record freshly drained windows.
+                val panelHz = activePanelModeRefreshHz()
+                val queryTier = statsHudTier.coerceAtLeast(1)
+                val sample = NativeBridge.nativeVideoStatsLines(h, queryTier, false, panelHz, panelHz, "")
+                    ?.let { NativeBridge.nativeVideoStatsSample(h) }
+                val decodedWidth = decoded?.get(0) ?: 0
+                sample?.toVideoWindow(decodedWidth, streamModeWidth)?.let { raw ->
+                    val window = telemetryGate.stabilize(raw, awaitingFirstFrame, nowMs)
+                    CustomUiBridge.nativeUpdateTelemetry(
+                        window.rttMs, window.mbps, window.fps, window.decodeMs, window.lossPct,
+                        window.fecRepaired, window.scalePct, window.targetKbps, window.rateCut,
+                        window.noOutput, NativeBridge.nativeVideoCodecLabel(h)
+                    )
+                    overlayView.requestRedraw()
+                }
             }
             if (awaitingFirstFrame && videoStarted && NativeBridge.nativeVideoReady(h)) {
                 awaitingFirstFrame = false
+                telemetryGate.reset()
                 CustomUiBridge.nativeSetStreamStage(0)
                 updateStreamPointerIcon()
                 mouseController.engageIfWanted()
@@ -909,6 +925,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         viewOnlyMode = viewOnly
         overlaySidebarOpen = false
         awaitingFirstFrame = true
+        telemetryGate.reset()
         mouseController.resetForNewSession()
         touchController.reset()
         statsHudTier = when (statsHud) {
@@ -1106,6 +1123,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         mainHandler.removeCallbacks(watchdogRunnable)
         cancelKeyRepeat()
         awaitingFirstFrame = false
+        telemetryGate.reset()
         viewOnlyMode = false
         overlaySidebarOpen = false
         if (::mouseController.isInitialized) {

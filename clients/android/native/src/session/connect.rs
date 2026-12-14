@@ -937,6 +937,7 @@ fn connect(
                 client,
                 video: Default::default(),
                 video_started: std::sync::atomic::AtomicBool::new(false),
+                video_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 drain: Default::default(),
                 #[cfg(target_os = "android")]
                 audio: Default::default(),

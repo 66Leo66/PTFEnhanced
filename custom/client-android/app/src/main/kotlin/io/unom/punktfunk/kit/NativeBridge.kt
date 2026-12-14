@@ -46,6 +46,7 @@ object NativeBridge {
     )
 
     external fun nativeVideoReady(handle: Long): Boolean
+    external fun nativeVideoFailed(handle: Long): Boolean
     external fun nativeVideoSize(handle: Long): IntArray?
     external fun nativeVideoDecodedSize(handle: Long): IntArray?
     external fun nativeVideoMime(handle: Long): String

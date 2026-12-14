@@ -70,9 +70,34 @@ pub(crate) fn after_failure(
     }
 }
 
+/// Fast escalation when a decoder silently consumes AUs without ever emitting a frame: jump
+/// straight to `bottom` once to rule out reader and vendor keys, then give up on the codec if
+/// the keyless surface rung also yields nothing.
+pub(crate) fn after_silent_drop(
+    barren: &mut u32,
+    floor: &mut RungFloor,
+    bottom: usize,
+) -> Retry {
+    *barren += 1;
+    if floor.rung() < bottom {
+        *floor = RungFloor::starting_at(bottom);
+        return Retry::Rebuild { stepped_down: true };
+    }
+    if *barren >= 2 {
+        Retry::GiveUp
+    } else {
+        Retry::Rebuild {
+            stepped_down: false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{after_failure, ending, Ending, Retry, BARREN_FRAMES, MAX_BARREN_REBUILDS};
+    use super::{
+        after_failure, after_silent_drop, ending, Ending, Retry, BARREN_FRAMES,
+        MAX_BARREN_REBUILDS,
+    };
     use crate::input_stall::{RungFloor, SETTLED_FRAMES};
 
     #[test]
@@ -108,6 +133,29 @@ mod tests {
             })
             .collect();
         (out, floor.rung())
+    }
+
+    #[test]
+    fn silent_drop_jumps_to_bottom_rung_then_gives_up() {
+        let mut barren = 0;
+        let mut floor = RungFloor::default();
+        assert_eq!(
+            after_silent_drop(&mut barren, &mut floor, 4),
+            Retry::Rebuild { stepped_down: true }
+        );
+        assert_eq!(floor.rung(), 4);
+        assert_eq!(after_silent_drop(&mut barren, &mut floor, 4), Retry::GiveUp);
+
+        // Starting on the bottom rung still gets one rebuild before giving up.
+        let mut barren = 0;
+        let mut floor = RungFloor::starting_at(4);
+        assert_eq!(
+            after_silent_drop(&mut barren, &mut floor, 4),
+            Retry::Rebuild {
+                stepped_down: false
+            }
+        );
+        assert_eq!(after_silent_drop(&mut barren, &mut floor, 4), Retry::GiveUp);
     }
 
     #[test]

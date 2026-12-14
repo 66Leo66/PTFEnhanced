@@ -274,6 +274,7 @@ mod imp {
                  input keep working, so the stream will look alive while the screen stays \
                  black. Pick a different codec in Settings to recover."
             );
+            opts.video_failed.store(true, Ordering::Release);
         }
     }
 

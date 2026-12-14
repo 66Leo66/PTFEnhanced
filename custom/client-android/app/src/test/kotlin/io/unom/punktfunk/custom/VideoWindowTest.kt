@@ -56,4 +56,24 @@ class VideoWindowTest {
         old[0] = 0f
         assertNull(old.toVideoWindow(0, 0))
     }
+
+    @Test
+    fun firstFrameTelemetryGateThrottlesDrainsAndDebouncesReceivingDrops() {
+        val gate = FirstFrameTelemetryGate(pollIntervalMs = 1_000L, receivingHoldMs = 2_000L)
+        assertTrue(gate.shouldDrain(awaitingFirstFrame = true, nowMs = 1_000L))
+        assertFalse(gate.shouldDrain(awaitingFirstFrame = true, nowMs = 1_150L))
+        assertFalse(gate.shouldDrain(awaitingFirstFrame = true, nowMs = 1_999L))
+        assertTrue(gate.shouldDrain(awaitingFirstFrame = true, nowMs = 2_000L))
+
+        val active = VideoWindow(10f, 12f, 0, 0f, 0f, 0, 0, 20_000, 0, true)
+        val idle = active.copy(mbps = 0f, noOutput = false)
+        assertEquals(12f, gate.stabilize(active, awaitingFirstFrame = true, nowMs = 1_000L).mbps, 0f)
+        // Brief zero-byte windows within receivingHoldMs keep the receiving state steady.
+        assertEquals(12f, gate.stabilize(idle, awaitingFirstFrame = true, nowMs = 2_000L).mbps, 0f)
+        // Sustained silence past receivingHoldMs clears the held rate.
+        assertEquals(0f, gate.stabilize(idle, awaitingFirstFrame = true, nowMs = 3_000L).mbps, 0f)
+        // Once streaming begins, every tick drains and passes raw zero-byte windows through.
+        assertTrue(gate.shouldDrain(awaitingFirstFrame = false, nowMs = 3_150L))
+        assertEquals(0f, gate.stabilize(idle, awaitingFirstFrame = false, nowMs = 3_150L).mbps, 0f)
+    }
 }
