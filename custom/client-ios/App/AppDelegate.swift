@@ -1,7 +1,23 @@
+import PunktfunkKit
 import UIKit
 
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        // Warm one-shot decoder probes and Metal shaders off the main actor before the first connect.
+        DispatchQueue.global(qos: .utility).async {
+            _ = MetalWaveletDecoder.supported
+            _ = AV1.hardwareDecodeSupported
+            _ = Stage444Probe.hwDecode444_8bit
+            _ = Stage444Probe.hwDecode444_10bit
+            MetalVideoPresenter.warm()
+        }
+        return true
+    }
+
     func application(
         _ application: UIApplication,
         configurationForConnecting connectingSceneSession: UISceneSession,
