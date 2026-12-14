@@ -221,6 +221,15 @@ pub(super) async fn run_pump(mut args: WorkerArgs) {
             welcome.chroma_format,
         )
     };
+    let decoder_cap_kbps = params.decoder_max_kbps.for_codec(welcome.codec);
+    if let Some(cap) = decoder_cap_kbps {
+        tracing::info!(
+            codec = welcome.codec,
+            decoder_cap_kbps = cap,
+            stream_cap_kbps,
+            "adaptive bitrate: bounding stream ceiling to client decoder bitrate limit"
+        );
+    }
     let pyrowave_floor_kbps = pyrowave.then(|| {
         crate::pyrowave::kbps_for(
             &priced,
@@ -416,6 +425,7 @@ pub(super) async fn run_pump(mut args: WorkerArgs) {
         serves_ramp,
         audio_reserved_kbps,
         stream_cap_kbps,
+        decoder_cap_kbps,
         pyrowave_floor_kbps,
         refresh_hz,
         nack: !params.frame_parts,

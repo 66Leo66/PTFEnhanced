@@ -34,6 +34,8 @@ pub struct Facts {
     pub refresh_hz: u32,
     /// The mode and codec ceiling at the negotiated geometry; PyroWave's pin.
     pub stream_cap_kbps: u32,
+    /// Client hardware decoder bitrate limit for the negotiated codec, kbps (`None` = unknown).
+    pub decoder_cap_kbps: Option<u32>,
     /// PyroWave: [`crate::pyrowave::BPP_FLOOR`] at the negotiated geometry.
     pub pyrowave_floor_kbps: Option<u32>,
     /// Audio's wire reservation, spent whether video flows or not.
@@ -107,6 +109,15 @@ impl Feed {
         let explicit = (!automatic)
             .then_some(facts.resolved_bitrate_kbps)
             .filter(|&kbps| kbps > 0);
+        let env_cap = env_u32("PUNKTFUNK_ABR_MAX_MBPS").map(|m| m.saturating_mul(1_000));
+        let decoder_cap = (!pyrowave)
+            .then_some(facts.decoder_cap_kbps)
+            .flatten()
+            .filter(|&k| k > 0);
+        let ceiling_cap_kbps = match (env_cap, decoder_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let mut driver = Driver::new(
             DriverConfig {
                 start_kbps: if automatic {
@@ -114,8 +125,7 @@ impl Feed {
                 } else {
                     0
                 },
-                ceiling_cap_kbps: env_u32("PUNKTFUNK_ABR_MAX_MBPS")
-                    .map(|m| m.saturating_mul(1_000)),
+                ceiling_cap_kbps,
                 stream_cap_kbps: facts.stream_cap_kbps,
                 refresh_hz: facts.refresh_hz,
                 codec: facts.codec,
@@ -243,6 +253,7 @@ mod tests {
                 chroma_format: crate::quic::CHROMA_IDC_420,
                 refresh_hz: 60,
                 stream_cap_kbps: 90_000,
+                decoder_cap_kbps: None,
                 pyrowave_floor_kbps: None,
                 audio_reserved_kbps: 0,
                 marks_repeats: true,
@@ -272,6 +283,7 @@ mod tests {
                 chroma_format: crate::quic::CHROMA_IDC_420,
                 refresh_hz: 60,
                 stream_cap_kbps: 1_200_000,
+                decoder_cap_kbps: None,
                 pyrowave_floor_kbps: Some(400_000),
                 audio_reserved_kbps: 0,
                 marks_repeats: true,
@@ -290,5 +302,54 @@ mod tests {
             (1_200_000, None),
             "Automatic opens at the pin too"
         );
+    }
+
+    /// Client decoder bitrate limits cap H.26x/AV1 ABR ceilings while leaving PyroWave alone.
+    #[test]
+    fn decoder_cap_bounds_h26x_and_spares_pyrowave() {
+        let hevc = Feed::new(
+            Facts {
+                bitrate_kbps: 0,
+                resolved_bitrate_kbps: 20_000,
+                codec: CODEC_HEVC,
+                bit_depth: 8,
+                chroma_format: crate::quic::CHROMA_IDC_444,
+                refresh_hz: 144,
+                stream_cap_kbps: 1_067_955,
+                decoder_cap_kbps: Some(160_000),
+                pyrowave_floor_kbps: None,
+                audio_reserved_kbps: 0,
+                marks_repeats: true,
+                serves_ramp: true,
+                probe_only: false,
+            },
+            HostLink::default(),
+            LinkFacts::default(),
+            Instant::now(),
+        );
+        assert_eq!(hevc.driver.stream_cap_kbps, 160_000);
+        assert_eq!(hevc.driver.ceiling_cap_kbps, Some(160_000));
+
+        let pyro = Feed::new(
+            Facts {
+                bitrate_kbps: 0,
+                resolved_bitrate_kbps: 1_200_000,
+                codec: CODEC_PYROWAVE,
+                bit_depth: 8,
+                chroma_format: crate::quic::CHROMA_IDC_444,
+                refresh_hz: 144,
+                stream_cap_kbps: 1_200_000,
+                decoder_cap_kbps: Some(160_000),
+                pyrowave_floor_kbps: Some(400_000),
+                audio_reserved_kbps: 0,
+                marks_repeats: true,
+                serves_ramp: true,
+                probe_only: false,
+            },
+            HostLink::default(),
+            LinkFacts::default(),
+            Instant::now(),
+        );
+        assert_eq!(pyro.driver.stream_cap_kbps, 1_200_000);
     }
 }

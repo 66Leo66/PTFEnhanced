@@ -706,6 +706,31 @@ pub struct ConnectParams {
     /// Ask the host to refuse unpaired or expired connects immediately (`Unpaired` /
     /// `AccessExpired`) instead of parking in the operator approval queue.
     pub fail_fast_unpaired: bool,
+    /// Client hardware decoder bitrate ceilings per codec, in kbps (`0` = unknown).
+    pub decoder_max_kbps: DecoderBitrateCaps,
+}
+
+/// Hardware decoder bitrate ceilings declared by the client, in kbps (`0` = unknown).
+/// Bounds ABR's stream ceiling and bring-up ramp so gigabit LAN sessions stay within
+/// the decoder's sustainable bitrate range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecoderBitrateCaps {
+    pub h264_kbps: u32,
+    pub hevc_kbps: u32,
+    pub av1_kbps: u32,
+}
+
+impl DecoderBitrateCaps {
+    /// Declared decoder ceiling for wire `codec`, in kbps. `None` when unknown or PyroWave.
+    pub fn for_codec(self, codec: u8) -> Option<u32> {
+        let kbps = match codec {
+            crate::quic::CODEC_H264 => self.h264_kbps,
+            crate::quic::CODEC_HEVC => self.hevc_kbps,
+            crate::quic::CODEC_AV1 => self.av1_kbps,
+            _ => 0,
+        };
+        (kbps > 0).then_some(kbps)
+    }
 }
 
 /// Longest a dial waits on an operator once the host said it is asking. The host answers
@@ -787,6 +812,7 @@ impl ConnectParams {
             on_pending: None,
             max_wire_mtu: None,
             fail_fast_unpaired: false,
+            decoder_max_kbps: DecoderBitrateCaps::default(),
         }
     }
 }

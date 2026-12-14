@@ -22,6 +22,7 @@ impl DataPump {
                 chroma_format: self.chroma_format,
                 refresh_hz: self.refresh_hz,
                 stream_cap_kbps: self.stream_cap_kbps,
+                decoder_cap_kbps: self.decoder_cap_kbps,
                 pyrowave_floor_kbps: self.pyrowave_floor_kbps,
                 audio_reserved_kbps: self.audio_reserved_kbps,
                 marks_repeats: self.marks_repeats,
