@@ -7,8 +7,6 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.hardware.display.DisplayManager
-import android.media.MediaCodecList
-import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -16,6 +14,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.util.Log
 import android.view.Display
 import android.view.Gravity
 import android.view.InputDevice
@@ -818,23 +817,6 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun decodableVideoCodecs(): Int {
-        var bits = 0x01 or 0x02 // H.264 | HEVC
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val hasHwAv1 = runCatching {
-                MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
-                    !info.isEncoder &&
-                        info.isHardwareAccelerated &&
-                        info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AV1, ignoreCase = true) }
-                }
-            }.getOrDefault(false)
-            if (hasHwAv1) {
-                bits = bits or 0x04 // AV1
-            }
-        }
-        return bits
-    }
-
     private fun sessionMicrophone(handle: Long) = SessionMicrophone(
         stream = streamExecutor,
         ui = mainExecutor,
@@ -960,39 +942,47 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         CustomUiBridge.nativeSetStreamStage(2)
         setStreamingUiState(true)
 
-        val codecs = decodableVideoCodecs()
-        val preferredCodec = if (hevc444) 0x02 else 0
-
-        val reqJson = JSONObject().apply {
-            put("host", dialHost)
-            put("port", dialPort)
-            put("width", reqW)
-            put("height", reqH)
-            put("refresh_hz", reqFps)
-            put("host_screen", hostScreen)
-            put("cert_pem", certPem)
-            put("key_pem", keyPem)
-            put("pin_hex", fpHex)
-            put("bitrate_kbps", bitrateKbps)
-            put("video_codecs", codecs)
-            if (preferredCodec != 0) {
-                put("preferred_codec", preferredCodec)
-            }
-            put("hevc_444", hevc444)
-            put("timeout_ms", if (wireMtuCap > 0) 15000L else 8000L)
-            put("device_name", deviceName)
-            put("client_cursor", false)
-            put("video_fit", "fit")
-            put("dialer", "PTFEnhanced-Android")
-            if (wireMtuCap > 0) {
-                put("max_wire_mtu", wireMtuCap)
-            }
-        }.toString()
-
         streamExecutor.execute {
             if (sessions.generation != gen || !streamingForeground) {
                 return@execute
             }
+
+            val offer = AndroidVideoDecoders.offer(DecodeNeed(reqW, reqH, desiredFps), hevc444)
+            if (hevc444 && !offer.hevc444) {
+                Log.i(
+                    "PtfEnhanced",
+                    "HEVC 4:4:4 requested, but no hardware HEVC 4:4:4 decoder is listed; using 4:2:0"
+                )
+            }
+            val reqJson = JSONObject().apply {
+                put("host", dialHost)
+                put("port", dialPort)
+                put("width", reqW)
+                put("height", reqH)
+                put("refresh_hz", reqFps)
+                put("host_screen", hostScreen)
+                put("cert_pem", certPem)
+                put("key_pem", keyPem)
+                put("pin_hex", fpHex)
+                put("bitrate_kbps", bitrateKbps)
+                put("video_codecs", offer.codecBits)
+                if (offer.preferredCodec != 0) {
+                    put("preferred_codec", offer.preferredCodec)
+                }
+                put("hevc_444", offer.hevc444)
+                put("ten_bit_sdr", offer.tenBitSdr)
+                put("multi_slice_ok", offer.multiSliceOk)
+                put("frame_parts_ok", offer.framePartsOk)
+                put("studio_range", offer.studioRange)
+                put("timeout_ms", if (wireMtuCap > 0) 15000L else 8000L)
+                put("device_name", deviceName)
+                put("client_cursor", false)
+                put("video_fit", "fit")
+                put("dialer", "PTFEnhanced-Android")
+                if (wireMtuCap > 0) {
+                    put("max_wire_mtu", wireMtuCap)
+                }
+            }.toString()
 
             val handle = NativeBridge.nativeConnect(reqJson)
             if (handle == 0L) {
@@ -1073,6 +1063,9 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         val hPx = surfaceHeight.coerceAtLeast(videoSurface.height)
         val targetMode = pickStreamDisplayMode(currentStreamHz.toFloat())
         val panelFps = (targetMode?.refreshRate ?: panelRefreshRateHz()).roundToInt().coerceIn(30, 240)
+        val display = activeDisplay()
+        val appVsyncOffsetNs = display?.appVsyncOffsetNanos ?: 0L
+        val presentationDeadlineNs = display?.presentationDeadlineNanos ?: 0L
         pinStreamDisplayRate(currentStreamHz.toFloat())
         videoStarted = true
         streamExecutor.execute {
@@ -1080,21 +1073,23 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 videoStarted = false
                 return@execute
             }
+            val mime = NativeBridge.nativeVideoMime(h)
+            val picked = AndroidVideoDecoders.pickDecoder(mime)
             NativeBridge.nativeVideoDrain(h, false)
             NativeBridge.nativeStartVideo(
                 handle = h,
                 surface = surf,
-                decoderName = "",
+                decoderName = picked?.name.orEmpty(),
                 lowLatencyMode = true,
-                lowLatencyFeature = false,
-                decoderPixelRate = 0L,
+                lowLatencyFeature = picked?.lowLatencyFeature == true,
+                decoderPixelRate = picked?.pixelRate ?: 0L,
                 isTv = false,
                 chromeOs = false,
                 presentPriority = 0,
                 smoothBuffer = 0,
                 panelFps = panelFps,
-                appVsyncOffsetNs = 0L,
-                presentationDeadlineNs = 0L,
+                appVsyncOffsetNs = appVsyncOffsetNs,
+                presentationDeadlineNs = presentationDeadlineNs,
                 surfaceW = w,
                 surfaceH = hPx
             )

@@ -276,6 +276,16 @@ fn video_caps(hdr: bool, ten_bit_sdr: bool, multi_slice: bool) -> u8 {
     caps
 }
 
+/// Adds `VIDEO_CAP_444` only when an advertised codec can carry 4:4:4 (HEVC or PyroWave).
+fn chroma_444_caps(base_caps: u8, chroma_444: bool, advertised: u8) -> u8 {
+    use punktfunk_core::quic::{CODEC_HEVC, CODEC_PYROWAVE, VIDEO_CAP_444};
+    if chroma_444 && advertised & (CODEC_HEVC | CODEC_PYROWAVE) != 0 {
+        base_caps | VIDEO_CAP_444
+    } else {
+        base_caps
+    }
+}
+
 /// The `Hello`'s `CLIENT_CAP_*` bits for the session-level asks.
 ///
 /// `pad_audio_ok` is the session negotiation, separate from the per-pad arrival bits: without it
@@ -803,19 +813,27 @@ fn connect(
     // input without declaring the feature.
     let force_parts = force_parts_sysprop();
     let frame_parts = frame_parts_ok || force_parts;
+    let advertised = advertised_codecs(video_codecs);
+    let caps = chroma_444_caps(
+        video_caps(hdr_enabled, ten_bit_sdr, multi_slice_ok),
+        hevc_444,
+        advertised,
+    );
+    let four_four_four = caps & punktfunk_core::quic::VIDEO_CAP_444 != 0;
     // The connect-time capability readout (`adb logcat -s pf.caps`): slice-progressive delivery
     // needs multi_slice and partial_frame (or the sysprop), and this line says which it has.
     log::info!(
         target: "pf.caps",
-        "decoder caps: multi_slice={} partial_frame={}{} hdr={} ten_bit_sdr={} studio_range={} \
-         codec_bits={:#x}",
+        "decoder caps: multi_slice={} partial_frame={}{} hdr={} ten_bit_sdr={} four_four_four={} \
+         studio_range={} codec_bits={:#x}",
         multi_slice_ok,
         frame_parts_ok,
         if force_parts { " (FORCED by sysprop)" } else { "" },
         hdr_enabled,
         ten_bit_sdr,
+        four_four_four,
         studio_range,
-        video_codecs,
+        advertised,
     );
     let pin: Option<[u8; 32]> = if pin_hex.is_empty() {
         None
@@ -844,10 +862,6 @@ fn connect(
     // playback.
     let (audio_rate_hz, audio_bits) =
         resolve_requested_audio_format(audio_rate_hz, audio_bits, audio_channels);
-    let mut caps = video_caps(hdr_enabled, ten_bit_sdr, multi_slice_ok);
-    if hevc_444 {
-        caps |= punktfunk_core::quic::VIDEO_CAP_444;
-    }
     let params = ConnectParams {
         probe_only: delivery_flags & punktfunk_core::quic::EXT_DELIVERY_PROBE_ONLY != 0,
         compositor: CompositorPref::from_u8(compositor_pref),
@@ -869,7 +883,7 @@ fn connect(
         video_fit: punktfunk_core::video_fit::VideoFit::from_name(&video_fit),
         // Codecs this device decodes (`VideoDecoders.decodableCodecBits`). The host echoes its
         // pick in `connector.codec`.
-        video_codecs: advertised_codecs(video_codecs),
+        video_codecs: advertised,
         preferred_codec,
         // Android forwards no display volume (the panel tone-maps PQ itself via the Surface
         // dataspace + static metadata); the host keeps its virtual-display EDID defaults.
@@ -1950,6 +1964,28 @@ mod decoder_tests {
         assert!(
             pair(" ", " ").is_some(),
             "blank is not empty, and is not trimmed"
+        );
+    }
+
+    #[test]
+    fn chroma_444_cap_requires_hevc_or_pyrowave_advertised() {
+        use punktfunk_core::quic::{
+            CODEC_AV1, CODEC_H264, CODEC_HEVC, CODEC_PYROWAVE, VIDEO_CAP_444, VIDEO_CAP_MULTI_SLICE,
+        };
+        let base = VIDEO_CAP_MULTI_SLICE;
+        assert_eq!(chroma_444_caps(base, false, CODEC_H264 | CODEC_HEVC), base);
+        assert_eq!(
+            chroma_444_caps(base, true, CODEC_H264 | CODEC_AV1),
+            base,
+            "H.264/AV1 alone cannot carry 4:4:4"
+        );
+        assert_eq!(
+            chroma_444_caps(base, true, CODEC_H264 | CODEC_HEVC),
+            base | VIDEO_CAP_444
+        );
+        assert_eq!(
+            chroma_444_caps(base, true, CODEC_H264 | CODEC_PYROWAVE),
+            base | VIDEO_CAP_444
         );
     }
 
