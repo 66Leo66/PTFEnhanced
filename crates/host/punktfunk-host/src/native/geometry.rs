@@ -333,10 +333,10 @@ impl Tenure {
         matches!(self.0, Kind::Own)
     }
 
-    /// A codec ask may rebuild the capture: not a mirror's. A joiner's is asked again at each
-    /// change ([`Hold`]).
+    /// A codec ask rebuilds the stream's capture or encoder without changing a mirror's physical
+    /// monitor mode. A joiner's is asked again at each change ([`Hold`]).
     pub(crate) fn may_change_format(&self) -> bool {
-        !matches!(self.0, Kind::Mirror)
+        true
     }
 
     /// The display request shares the live display instead of creating one.
@@ -627,8 +627,8 @@ pub(crate) mod tests {
                 os(true, true, Some((Build::Once, true)), (false, true), true, Portal),
                 os(false, false, None, (false, true), false, Wgc), Wanted),
             row(Mirror, (true, false, false, false, true),
-                os(false, false, once(), (false, false), true, Portal),
-                os(false, false, once(), (false, false), false, Wgc), Wanted),
+                os(false, true, once(), (false, false), true, Portal),
+                os(false, true, once(), (false, false), false, Wgc), Wanted),
         ]
     }
 

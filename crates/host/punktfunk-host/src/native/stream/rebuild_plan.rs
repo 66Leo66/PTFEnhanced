@@ -312,7 +312,8 @@ pub(super) fn plan(ask: &RebuildAsk, f: &RebuildFacts) -> Option<RebuildPlan> {
             ..at_live
         },
         // The depth, HDR and chroma rule judges the mode the session runs (S2-5). A joiner
-        // took the display's format at admission and does not follow it.
+        // took the display's format at admission and does not follow it. A mirror has no
+        // further screens to rebase.
         RebuildAsk::Format(codec) => RebuildPlan {
             reason: SwapReason::Format,
             display: Some(match f.hold {
@@ -323,7 +324,11 @@ pub(super) fn plan(ask: &RebuildAsk, f: &RebuildFacts) -> Option<RebuildPlan> {
             stops_joining,
             epilogue: Epilogue {
                 tell: Some(Tell::Codec),
-                screens: Screens::Rebase,
+                screens: if f.tenure.mirrors() {
+                    Screens::Keep
+                } else {
+                    Screens::Rebase
+                },
                 ..rebuilt
             },
             rollback: Rollback {
@@ -1016,6 +1021,30 @@ mod tests {
                     epilogue: Epilogue {
                         tell: Some(Tell::Codec),
                         screens: Screens::Rebase,
+                        ..REBUILT
+                    },
+                    rollback: Rollback {
+                        tell: Some(Tell::Codec),
+                        ..SURVIVES
+                    },
+                    ..at_live(SwapReason::Format, Build::Once)?
+                })
+            },
+        },
+        Row {
+            name: "a mirror's codec change rebuilds without rebasing further screens",
+            ask: || RebuildAsk::Format(Codec::H264),
+            facts: |f| {
+                f.tenure = Tenure::of(None, true);
+                f.plan.mirrored = true;
+            },
+            want: || {
+                Some(RebuildPlan {
+                    display: Some(DisplayChange::Format(Codec::H264)),
+                    trace: Some("format"),
+                    epilogue: Epilogue {
+                        tell: Some(Tell::Codec),
+                        screens: Screens::Keep,
                         ..REBUILT
                     },
                     rollback: Rollback {

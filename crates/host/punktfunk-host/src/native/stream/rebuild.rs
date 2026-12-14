@@ -452,7 +452,10 @@ impl StreamState {
             }
             Some(DisplayChange::Format(codec)) => {
                 let v = self.resolve_live(codec, plan.intent.mode());
-                self.show(v.display_hdr, &mut prep);
+                // A mirrored monitor is external: leave its display HDR and cursor requests alone.
+                if !self.display.tenure.mirrors() {
+                    self.show(v.display_hdr, &mut prep);
+                }
                 tracing::info!(from = ?prep.before.plan.codec, to = ?codec,
                     bit_depth = v.bit_depth, hdr = v.hdr, chroma = ?v.chroma,
                     "rebuilding the pipeline for a codec change");
@@ -2384,6 +2387,39 @@ pub(crate) mod tests {
             assert_eq!(f.st.plan.codec, runs, "lit {lit}");
             let heard = f.codecs.try_recv().ok();
             assert_eq!(heard, Some(changes.then_some(H264)), "lit {lit}");
+        }
+    }
+
+    /// A mirrored monitor honours a codec ask without touching the monitor's HDR or cursor
+    /// request; a failed build restores the prior codec and replies `None`.
+    #[test]
+    fn a_mirrors_codec_change_rebuilds_without_relighting_the_display() {
+        use crate::encode::Codec::H264;
+        for succeeds in [true, false] {
+            let mut f = super::super::swap::tests::fake();
+            let (_, facts) = on_display(&mut f, Case::Mirror);
+            let keyframes = Arc::new(AtomicU32::new(0));
+            let (ask, before) = (RebuildAsk::Format(H264), f.st.plan.codec);
+            assert_ne!(before, H264);
+            let plan = rebuild_plan::plan(&ask, &facts).expect("mirror codec rebuild");
+            assert_eq!(plan.display, Some(DisplayChange::Format(H264)));
+            assert_eq!(plan.epilogue.screens, Screens::Keep);
+            let run = if succeeds {
+                Script::Pipeline(SMALL, 20_000)
+            } else {
+                Script::Fails
+            };
+            let out = f
+                .st
+                .perform(plan, ask, |_, plan, _, _| script(run, plan, &keyframes));
+            assert_eq!(matches!(out, Ok(Rebuilt::Built)), succeeds);
+            assert_eq!(
+                f.display.lock().unwrap().hdr,
+                None,
+                "mirror must not relight the physical display"
+            );
+            assert_eq!(f.st.plan.codec, if succeeds { H264 } else { before });
+            assert_eq!(f.codecs.try_recv().ok(), Some(succeeds.then_some(H264)));
         }
     }
 
