@@ -32,7 +32,7 @@ pub(crate) fn preflight(management_cli: bool) {
     }
 }
 
-/// Undo what a prior host left on the display stack, before any session touches it.
+/// Recover devices and display paths before the first session starts.
 pub(crate) fn serve_startup_recover() {
     // First-comer-wins: claim before any client, or an idle service loses the driver to a stray host.
     crate::vdisplay::manager::claim_instance_eagerly();
@@ -41,8 +41,7 @@ pub(crate) fn serve_startup_recover() {
     // Unpin AMD connector emulation a prior host locked. The pin outlives the process
     // (and can outlive a reboot).
     pf_win_display::adl_emul::startup_recover();
-    // Re-light Exclusive CCD-isolate panels. After the devnode leg so re-enabled
-    // monitors exist for the EXTEND preset (the snapshot was process memory).
+    // CCD can find the saved paths once PnP has re-enabled their monitors.
     isolate_journal::startup_recover();
     // Turn NVIDIA Instant Replay back on if a prior host paused it and died.
     super::instant_replay::startup_recover();

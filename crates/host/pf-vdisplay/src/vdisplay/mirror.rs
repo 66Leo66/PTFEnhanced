@@ -144,14 +144,13 @@ impl VirtualDisplay for MirrorDisplay {
 }
 
 impl MirrorDisplay {
-    /// Windows: the monitor itself is the output. Nothing is created; the keepalive holds only
-    /// the head's [`Streaming`] claim. The capture worker opens the monitor by the name resolved
-    /// here, and the target carries no driver process because no driver is involved.
+    /// Wake the console before resolving the monitor. Windows can reassign its
+    /// display name on wake or after an RDP session.
     #[cfg(target_os = "windows")]
     fn create_windows(&mut self) -> Result<VirtualOutput> {
-        let inventory = pf_win_display::display_events::snapshot_or_query()
-            .targets
-            .to_vec();
+        crate::manager::wake_console_display()?;
+        let inventory = pf_win_display::win_display::target_inventory_checked()
+            .map_err(|e| anyhow::anyhow!("read monitors for desktop capture: {e:?}"))?;
         let monitors = monitors::from_inventory(inventory.clone());
         let target = monitors::resolve(&monitors, &self.connector)?;
         check_mirrorable(target, self.compositor)?;

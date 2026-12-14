@@ -14,6 +14,8 @@
 //! Evidence: `design/windows-wgc-capture.md` §4.
 
 mod cursor_blend;
+#[cfg(any(target_os = "windows", test))]
+mod startup;
 
 #[cfg(target_os = "windows")]
 mod control;

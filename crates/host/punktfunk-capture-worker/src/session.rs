@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use pf_driver_proto::encode::au::{self, AuHeader};
 use pf_driver_proto::encode::{self as wire, SetEncodeReply};
-use pf_encode_session::drive::{Drive, Rates, MAX_INFLIGHT};
+use pf_encode_session::drive::{Drive, FrameSource, Rates, MAX_INFLIGHT};
 use pf_encode_session::open::{fail_reply, open_listed};
 use pf_encode_session::section::{AuSection, EncodeSession, SessionThread};
 use pf_encode_session::targets::source_format;
@@ -84,7 +84,7 @@ impl SessionThread for EncodeThread {
     }
 }
 
-/// The thread body: open, build the pool, report, then drive until stopped.
+/// Opens and resets use the applied rate and the size after cropping and scaling.
 fn run(stop: RawHandle, ctx: ThreadCtx) {
     // MMCSS, as the driver's encode thread: the session must keep its cadence under a game
     // that takes every core. Best-effort, and the task ends with the thread.
@@ -97,12 +97,12 @@ fn run(stop: RawHandle, ctx: ThreadCtx) {
     let fail = |status, f| {
         let _ = ctx.opened.send(fail_reply(status, f));
     };
-    let opened = open_listed(
-        &session.open_request(),
-        &source.adapter,
-        &source.device,
-        &knob,
-    );
+    let Some((request, framing)) =
+        crate::startup::framed_request(session.open_request(), source.size())
+    else {
+        return fail(wire::SET_ENCODE_POOL, (-4, "framing"));
+    };
+    let opened = open_listed(&request, &source.adapter, &source.device, &knob);
     let (mut enc, spec, reply) = match opened {
         Ok(x) => x,
         Err(reply) => {
@@ -115,30 +115,34 @@ fn run(stop: RawHandle, ctx: ThreadCtx) {
     if source_format(spec.kind) != source.format {
         return fail(wire::SET_ENCODE_POOL, (-4, "fmt"));
     }
-    let size = (spec.width, spec.height);
-    let framing = session.request.framing();
-    let expected_source = framing.as_ref().map_or(size, |f| f.source);
-    if source.size() != expected_source {
+    if source.size() != framing.source {
         return fail(wire::SET_ENCODE_POOL, (-4, "size"));
     }
     let pool = match Pool::build(
         &source.device,
         &source.context,
         spec.kind,
-        size,
-        framing.as_ref(),
+        framing,
         spec.full_range,
     ) {
         Ok(p) => Arc::new(p),
         Err(f) => return fail(wire::SET_ENCODE_POOL, f),
     };
+    // Attach submits the retained picture synchronously. A failed conversion
+    // leaves the pool empty even when the capture has a desktop texture.
+    source.attach(pool.clone(), session.clone());
+    if !pool.has_full() {
+        source.detach(&pool);
+        return fail(wire::SET_ENCODE_POOL, (-4, "first_picture"));
+    }
     tracing::info!(
         backend = reply.backend_opened,
         width = spec.width,
         height = spec.height,
         kind = ?spec.kind,
         fps = spec.fps,
-        scaled = framing.as_ref().is_some_and(|f| f.scales()),
+        captured = ?framing.source,
+        scaled = framing.scales(),
         "encoder open"
     );
     // A slot the encoder holds stays out of the arrival handler's reach until its access unit
@@ -153,8 +157,6 @@ fn run(stop: RawHandle, ctx: ThreadCtx) {
     section.store_u32(offset_of!(AuHeader, frames_input), 1);
     let opened_kbps = reply.applied_bitrate_kbps;
     section.store_u32(offset_of!(AuHeader, applied_bitrate_kbps), opened_kbps);
-    // From here the capture fills the pool, starting with the picture it already holds.
-    source.attach(pool.clone(), session.clone());
     if ctx.opened.send(reply).is_err() {
         source.detach(&pool);
         return;

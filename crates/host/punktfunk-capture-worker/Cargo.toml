@@ -21,12 +21,15 @@ path = "src/main.rs"
 tracing = "0.1"
 # Stderr is a pipe the host relays into its own log; this process needs a subscriber to write it.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+pf-driver-proto = { path = "../pf-driver-proto" }
+
+[dev-dependencies]
+bytemuck = "1.19"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 anyhow = "1"
 # The protocol structs are Pod; pinned to pf-driver-proto's so the graph resolves one bytemuck.
 bytemuck = "1.19"
-pf-driver-proto = { path = "../pf-driver-proto" }
 # The session loop, the AU writer, the backend open and the slot targets — the driver's own.
 pf-encode-session = { path = "../pf-encode-session" }
 pf-encode-win = { path = "../pf-encode-win" }

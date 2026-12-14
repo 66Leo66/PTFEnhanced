@@ -197,6 +197,10 @@ impl DdaSource {
         lock(&self.shared.feed).size
     }
 
+    pub(crate) fn has_picture(&self) -> bool {
+        lock(&self.shared.feed).last.is_some()
+    }
+
     pub(crate) fn attach(&self, pool: Arc<Pool>, session: Arc<EncodeSession>) {
         let mut feed = lock(&self.shared.feed);
         feed.sink = Some((pool, session));
@@ -572,6 +576,8 @@ fn composite_cursor(
     }
 }
 
+/// A pointer update can arrive before the first desktop present. Only a present
+/// seeds the picture that the encoder can reuse over a still desktop.
 #[allow(clippy::too_many_arguments)]
 fn capture_thread(
     device: ID3D11Device,
@@ -648,6 +654,7 @@ fn capture_thread(
                 continue;
             }
             Err(e) if is_reopenable(e.code()) => {
+                lock(&shared.feed).last = None;
                 tracing::info!(
                     gdi = %gdi,
                     code = format!("{:#010x}", e.code().0 as u32),
@@ -712,7 +719,7 @@ fn capture_thread(
         let mut resized_to: Option<(u32, u32)> = None;
         {
             let _guard = AcquiredFrame(&dupl);
-            if (info.LastPresentTime != 0 || !have_desktop)
+            if info.LastPresentTime != 0
                 && let Some(res) = desktop_res
                 && let Ok(tex) = res.cast::<ID3D11Texture2D>()
             {

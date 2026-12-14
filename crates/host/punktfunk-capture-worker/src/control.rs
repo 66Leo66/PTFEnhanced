@@ -88,8 +88,7 @@ impl Worker {
         }
     }
 
-    /// `OPEN_SOURCE`: replace whatever is captured now. The session on the old capture stops
-    /// first; the host opens a new one on the reply.
+    /// Report success once the new source holds a picture for the encoder.
     fn open_source(&mut self, req: &proto::OpenSource) -> proto::SourceReply {
         self.stop_session();
         self.source = None;
@@ -116,7 +115,11 @@ impl Worker {
             };
             let _ = tx.send(kind::SOURCE_GONE, 0, &gone);
         });
-        match Source::open(req, self.use_dda, on_resize, on_gone) {
+        let opened = Source::open(req, self.use_dda, on_resize, on_gone).and_then(|source| {
+            source.wait_for_picture()?;
+            Ok(source)
+        });
+        match opened {
             Ok(source) => {
                 let (width, height) = source.size();
                 self.source = Some(Arc::new(source));

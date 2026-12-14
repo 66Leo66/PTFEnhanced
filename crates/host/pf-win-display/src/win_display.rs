@@ -158,15 +158,8 @@ pub fn query_display_config(flags: QUERY_DISPLAY_CONFIG_FLAGS) -> Result<SavedCo
     Err(CcdError::Query(last))
 }
 
-/// Force the desktop into EXTEND topology - the programmatic equivalent of the Win+P / DisplaySwitch
-/// "Extend" shortcut. Windows defaults a FRESHLY-ADDED monitor into CLONE/duplicate mode when a
-/// physical display is already active (e.g. a laptop panel): a cloned IddCx output shares the panel's
-/// source, so the OS never commits a distinct path for it, never calls ASSIGN_SWAPCHAIN, and capture
-/// sees no frames (`resolve_gdi_name` stays `None`).
-/// Applying the EXTEND preset across the live set of connected displays makes the new IddCx monitor its
-/// OWN active path, so the rest of bring-up (`resolve_gdi_name` -> `set_active_mode` ->
-/// `isolate_displays_ccd`) proceeds. Best-effort + idempotent: a no-op on a single-display (already
-/// sole/extended) box, so it is safe to call unconditionally.
+/// Windows' global Extend preset. Only the live diagnostic uses this because
+/// Windows may turn on every connected display.
 pub fn force_extend_topology() {
     let rc = crate::input_desktop::retry_set_display_config(|| {
         // SAFETY: both arrays are None — the OS recomputes the preset; no
@@ -205,17 +198,14 @@ pub fn adapter_left_session(key: CcdTargetKey) -> bool {
     })
 }
 
-/// EXPLICITLY activate `target_id` into its own display path — the last resort when neither the OS
-/// auto-activate nor the EXTEND preset lights a freshly-ADDed IDD target. A closed laptop lid makes
-/// Windows skip the auto-activate, and `SDC_TOPOLOGY_EXTEND` then reports success with no path
-/// committed for the IDD.
-///
-/// This is the supplied-config apply Windows' own display Settings uses to turn a monitor on: query
-/// ALL paths, keep every currently-active path verbatim, and append the target's inactive path with a
-/// source not already driving another display — mode indices invalidated so `SDC_ALLOW_CHANGES` lets
-/// the OS pick modes for the new path. Returns `true` when the apply reports success; the caller
-/// still re-polls [`resolve_gdi_name`] to confirm the path actually committed.
+/// A virtual target can arrive while Windows is switching physical paths.
+/// Keep that intermediate layout out of the display database.
 pub fn activate_target_path(key: CcdTargetKey) -> bool {
+    activate_path(key, false)
+}
+
+/// Only stored-layout repair persists the supplied paths.
+pub(crate) fn activate_path(key: CcdTargetKey, persist: bool) -> bool {
     let Ok((paths, modes)) = query_display_config(QDC_ALL_PATHS) else {
         return false;
     };
@@ -260,16 +250,15 @@ pub fn activate_target_path(key: CcdTargetKey) -> bool {
     new_path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
     supplied.push(new_path);
 
-    // Persist so the next same-identity ADD auto-activates and skips this fallback.
+    let mut flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+    if persist {
+        flags |= SDC_SAVE_TO_DATABASE;
+    }
 
     // SAFETY: CCD contract — slices, so pointer and length agree; both outlive
     // this synchronous call. `retry_set_display_config` binds the input desktop.
     let rc = crate::input_desktop::retry_set_display_config(|| unsafe {
-        SetDisplayConfig(
-            Some(supplied.as_slice()),
-            Some(modes.as_slice()),
-            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE,
-        )
+        SetDisplayConfig(Some(supplied.as_slice()), Some(modes.as_slice()), flags)
     });
     if rc == 0 {
         tracing::info!(
@@ -902,10 +891,7 @@ fn query_active_config() -> Option<SavedConfig> {
     }
 }
 
-/// Count currently-ACTIVE display paths whose target is not in `keep` — i.e. displays
-/// that would still be lit besides the managed virtual set. `None` on query failure. Used to VERIFY
-/// isolation actually took, and (in the `primary` topology) to detect a physical that is ALREADY
-/// active so we can skip a force-EXTEND that would reset its refresh.
+/// Count remaining active paths outside the group to verify isolation.
 pub fn count_other_active(keep: &[CcdTargetKey]) -> Option<u32> {
     let (paths, _) = query_active_config()?;
     Some(
@@ -962,10 +948,87 @@ pub fn target_inventory() -> Vec<TargetInventory> {
     target_inventory_checked().unwrap_or_default()
 }
 
-/// [`target_inventory`] with the query failure kept distinct from "no targets" (`Err`) — the
-/// display actor keeps its last-known-good snapshot on `Err` and publishes an empty one on `Ok`.
+/// Keep a read failure distinct from an empty inventory.
 pub fn target_inventory_checked() -> Result<Vec<TargetInventory>, CcdError> {
     let (paths, modes) = query_display_config(QDC_ALL_PATHS)?;
+    Ok(inventory_from_paths(&paths, &modes))
+}
+
+/// Read the disabled monitors before Windows sees the virtual target.
+pub fn disabled_monitors() -> crate::layout_db::DisabledMonitors {
+    match target_inventory_checked() {
+        Ok(inv) => crate::layout_db::DisabledMonitors::before_add(&inv),
+        Err(error) => {
+            tracing::warn!(
+                ?error,
+                "display inventory unavailable before virtual display creation"
+            );
+            Default::default()
+        }
+    }
+}
+
+/// Confirm a physical monitor is active before dropping an unwanted path.
+/// Read the modes again after any activation since Windows can remap the sources.
+pub fn keep_disabled(disabled: &crate::layout_db::DisabledMonitors) {
+    if disabled.is_empty() {
+        return;
+    }
+    let Ok((mut paths, mut modes)) = query_display_config(QDC_ALL_PATHS) else {
+        return;
+    };
+    let mut inv = inventory_from_paths(&paths, &modes);
+    if let Some(key) = disabled.replacement(&inv) {
+        if !activate_target_path(key) {
+            return;
+        }
+        let Ok(current) = query_display_config(QDC_ALL_PATHS) else {
+            return;
+        };
+        (paths, modes) = current;
+        inv = inventory_from_paths(&paths, &modes);
+    }
+    let unwanted = disabled.reactivated(&inv);
+    if unwanted.is_empty() {
+        return;
+    }
+    for p in &mut paths {
+        if unwanted.contains(&path_target_key(p)) {
+            p.flags &= !DISPLAYCONFIG_PATH_ACTIVE;
+        }
+    }
+    let (kept, mut modes) = keep_only_supplied(&paths, &modes);
+    anchor_kept_sources_at_origin(&kept, &mut modes);
+    // SAFETY: both slices belong to this query and outlive the synchronous apply.
+    let rc = crate::input_desktop::retry_set_display_config(|| unsafe {
+        SetDisplayConfig(
+            Some(&kept),
+            Some(&modes),
+            SDC_APPLY
+                | SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                | SDC_ALLOW_CHANGES
+                | SDC_FORCE_MODE_ENUMERATION,
+        )
+    });
+    if rc != 0 {
+        tracing::warn!(
+            rc,
+            ?unwanted,
+            "Windows kept previously disabled monitors active"
+        );
+    } else {
+        tracing::info!(
+            ?unwanted,
+            "restored disabled monitors after topology change"
+        );
+    }
+}
+
+/// An active target can have several inactive paths on other sources.
+fn inventory_from_paths(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    modes: &[DISPLAYCONFIG_MODE_INFO],
+) -> Vec<TargetInventory> {
     // Targets driven by an ACTIVE path, by complete key (target ids are only unique per adapter).
     let active: Vec<CcdTargetKey> = paths
         .iter()
@@ -974,12 +1037,14 @@ pub fn target_inventory_checked() -> Result<Vec<TargetInventory>, CcdError> {
         .collect();
     let mut seen: Vec<CcdTargetKey> = Vec::new();
     let mut out = Vec::new();
-    for p in &paths {
+    for p in paths {
         let t = &p.targetInfo;
         let key = path_target_key(p);
-        // `targetAvailable` == a monitor is connected; an ACTIVE target is included regardless
-        // (the flag reads FALSE transiently right after a removal).
-        if (!t.targetAvailable.as_bool() && !active.contains(&key)) || seen.contains(&key) {
+        let is_active = active.contains(&key);
+        if (is_active && p.flags & DISPLAYCONFIG_PATH_ACTIVE == 0)
+            || (!is_active && !t.targetAvailable.as_bool())
+            || seen.contains(&key)
+        {
             continue;
         }
         seen.push(key);
@@ -994,7 +1059,6 @@ pub fn target_inventory_checked() -> Result<Vec<TargetInventory>, CcdError> {
             external_physical = false;
             tech = "punktfunk-virtual";
         }
-        let is_active = active.contains(&key);
         // Inactive paths have INVALID modeInfoIdx — stay zeroed, do not index 0xffffffff.
         let (mut gdi_name, mut x, mut y, mut width, mut height) =
             (String::new(), 0i32, 0i32, 0u32, 0u32);
@@ -1048,44 +1112,31 @@ pub fn target_inventory_checked() -> Result<Vec<TargetInventory>, CcdError> {
             source_adapter_luid,
         });
     }
-    Ok(out)
+    out
 }
 
-/// Crash-recovery journal for exclusive isolate: a marker so a fresh host can
-/// undo a dead one's deactivated physicals.
-///
-/// The pre-isolate snapshot is process memory only, so a crash leaves the desk
-/// dark. A stored isolate is [`crate::layout_db`]'s.
-/// Same shape as [`monitor_devnode`](crate::monitor_devnode): mark while live,
-/// clear on a clean restore, re-light at startup if a marker survived.
-///
-/// Recover with the EXTEND preset, not a saved CCD blob: that blob pins the
-/// dead virtual's target ids (`ERROR_BAD_CONFIGURATION`), and those ids are
-/// stale after a reboot.
+/// A crash leaves the live isolate's target keys on disk. Recovery can activate
+/// those paths individually once the console session lists them again.
 pub mod isolate_journal {
     use std::sync::Mutex;
 
     use super::CcdTargetKey;
 
-    /// What we last wrote, so the exclusive re-assert watchdog's repeat isolates don't rewrite the
-    /// file every couple of seconds. `None` = "no marker known to be on disk".
-    static LAST: Mutex<Option<Vec<CcdTargetKey>>> = Mutex::new(None);
+    /// Reassertions can see a transient layout. Only the first isolate owns the restore.
+    static MARKED: Mutex<bool> = Mutex::new(false);
 
     fn path() -> std::path::PathBuf {
         pf_paths::config_dir().join("display-isolate-active.json")
     }
 
-    /// Record that `deactivated` physicals are off for a live exclusive isolate.
-    /// Best-effort: a journal we cannot write costs crash recovery, not the session.
-    ///
-    /// The on-disk schema is the KEYED one — `[[adapter_luid, target_id], …]`. The older
-    /// `[target_id, …]` shape is still READ (see [`pending`]) but never written.
+    /// Preserve the original physical monitors across reassertions and sibling changes.
     pub fn mark(deactivated: &[CcdTargetKey]) {
-        if deactivated.is_empty() {
-            return; // nothing deactivated — nothing for a later host to put back
+        let mut marked = MARKED.lock().unwrap_or_else(|e| e.into_inner());
+        if *marked {
+            return;
         }
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.as_deref() == Some(deactivated) {
+        if deactivated.is_empty() {
+            *marked = true;
             return;
         }
         let p = path();
@@ -1097,7 +1148,7 @@ pub mod isolate_journal {
             .map(|k| (k.adapter_luid, k.target_id))
             .collect();
         match std::fs::write(&p, serde_json::to_vec_pretty(&rows).unwrap_or_default()) {
-            Ok(()) => *last = Some(deactivated.to_vec()),
+            Ok(()) => *marked = true,
             Err(e) => tracing::warn!(
                 error = %e,
                 "display isolate: could not write the crash-recovery journal — if this host dies \
@@ -1106,37 +1157,41 @@ pub mod isolate_journal {
         }
     }
 
-    /// Drop the marker. Idempotent.
+    /// Allow the next group to record its own baseline.
     pub fn clear() {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut marked = MARKED.lock().unwrap_or_else(|e| e.into_inner());
         let _ = std::fs::remove_file(path());
-        *last = None;
+        *marked = false;
     }
 
-    /// If a previous host left exclusive isolate live, re-light with EXTEND.
-    /// Call once, early in `serve`, before any session. Gated on the marker,
-    /// not "is anything active", so a headless host is never forced awake.
+    /// Recover the monitors the previous host disabled. Keep the marker if the
+    /// console is unavailable during a session switch.
     pub fn startup_recover() {
         let Some(targets) = pending() else {
             return;
         };
-        tracing::warn!(
-            deactivated = ?targets,
-            "display isolate: a previous host exited with the operator's display(s) deactivated for \
-             an exclusive session and never restored them — forcing the extend preset so the desk is \
-             not left dark"
-        );
-        super::force_extend_topology();
-        clear();
+        if crate::console_session_mismatch().is_some() {
+            return;
+        }
+        let Ok(inv) = super::target_inventory_checked() else {
+            return;
+        };
+        let missing = crate::layout_db::recovery_targets(&targets, &inv);
+        for key in &missing {
+            super::activate_target_path(*key);
+        }
+        if super::target_inventory_checked().is_ok_and(|now| {
+            now.iter()
+                .any(|t| t.active && (t.external_physical || t.internal_panel))
+                && crate::layout_db::recovery_targets(&targets, &now).is_empty()
+        }) {
+            clear();
+        } else {
+            tracing::warn!(?targets, "display recovery awaits the saved monitors");
+        }
     }
 
-    /// The marker a previous host left behind, if any (its deactivated targets) — the *decision*
-    /// half of [`startup_recover`], split out so the recovery rule is testable without driving a
-    /// real `SetDisplayConfig` against the machine running the test.
-    ///
-    /// Reads the keyed schema first, then the older `Vec<u32>` one (its keys carry
-    /// `adapter_luid = 0`, which is fine — the ids only feed a log line before the EXTEND
-    /// recovery).
+    /// Legacy entries carry only an id. A zero LUID requires an unambiguous match.
     pub fn pending() -> Option<Vec<CcdTargetKey>> {
         let bytes = std::fs::read(path()).ok()?;
         if let Ok(rows) = serde_json::from_slice::<Vec<(i64, u32)>>(&bytes) {
@@ -1154,7 +1209,7 @@ pub mod isolate_journal {
     mod tests {
         use super::*;
 
-        /// `PUNKTFUNK_CONFIG_DIR` and `LAST` are process-global — cases must not interleave.
+        /// `PUNKTFUNK_CONFIG_DIR` and `MARKED` are process-global.
         static ENV: Mutex<()> = Mutex::new(());
 
         fn with_temp_dir(name: &str, f: impl FnOnce(&std::path::Path)) {
@@ -1165,7 +1220,7 @@ pub mod isolate_journal {
             // SAFETY: `_g` holds ENV, which serializes every test that
             // reads or writes `PUNKTFUNK_CONFIG_DIR` in this binary.
             unsafe { std::env::set_var("PUNKTFUNK_CONFIG_DIR", &dir) };
-            clear(); // reset LAST and any leftover marker
+            clear();
             f(&dir);
             clear();
             // SAFETY: still under `_g` — same serialization as the set above.
@@ -1226,26 +1281,16 @@ pub mod isolate_journal {
             });
         }
 
-        /// The re-assert watchdog re-isolates every couple of seconds while something fights it;
-        /// that must not mean a disk write per cycle.
+        /// A reassertion can see only a previously disabled display.
         #[test]
-        fn repeating_the_same_mark_does_not_rewrite_the_file() {
-            with_temp_dir("cached", |dir| {
-                let file = dir.join("display-isolate-active.json");
+        fn reassertions_preserve_the_original_restore_targets() {
+            with_temp_dir("cached", |_| {
                 mark(&[k(1, 7)]);
-                // Overwrite behind the journal's back rather than comparing mtimes — a filesystem
-                // whose timestamp resolution is coarser than two back-to-back writes would let an
-                // mtime assertion pass without proving anything.
-                std::fs::write(&file, b"SENTINEL").unwrap();
-                mark(&[k(1, 7)]);
-                assert_eq!(
-                    std::fs::read(&file).unwrap(),
-                    b"SENTINEL",
-                    "an unchanged mark must not rewrite the journal"
-                );
-                // A CHANGED set still lands — the group grew/shrank and recovery must follow it.
-                mark(&[k(1, 7), k(1, 8)]);
-                assert_eq!(pending(), Some(vec![k(1, 7), k(1, 8)]));
+                mark(&[k(1, 8)]);
+                assert_eq!(pending(), Some(vec![k(1, 7)]));
+                clear();
+                mark(&[k(1, 8)]);
+                assert_eq!(pending(), Some(vec![k(1, 8)]));
             });
         }
 
@@ -1455,10 +1500,6 @@ pub fn isolate_displays_ccd_checked(
     );
     Some((saved, IsolateOutcome::Unverified { attempts: 4 }))
 }
-
-// Do not add an eviction without SDC_FORCE_MODE_ENUMERATION: a topology change
-// still bounces the swap-chain and then stops presenting. Eviction always
-// goes through [`isolate_displays_ccd`].
 
 /// Keep-only supplied config: ACTIVE paths (caller already cleared doomed
 /// ones) and the mode entries they reference, indexes remapped. Some
@@ -1743,27 +1784,16 @@ pub fn set_virtual_primary_ccd(keep: CcdTargetKey) -> Option<SavedConfig> {
     Some(saved)
 }
 
-/// The dark-sink futility latch: `(target_id, monitor_device_path)` keys of connected external
-/// displays that stayed dark THROUGH a force-EXTEND. A sink the EXTEND preset demonstrably
-/// cannot light (an off/standby TV, a KVM switched away) will not light on the next teardown
-/// either — without the latch [`restore_displays_ccd`]'s backstop re-warns and re-forces on
-/// EVERY teardown, forever. Process-lifetime on purpose: a host restart
-/// re-probes once, in case the sink meanwhile became lightable.
-static DARK_SINKS_FUTILE: std::sync::Mutex<Vec<(CcdTargetKey, String)>> =
-    std::sync::Mutex::new(Vec::new());
-
-/// Restore the topology saved by [`isolate_displays_ccd`] (teardown, before
-/// the virtual is removed). A set holding a stored isolate gets this layout stored instead.
-pub fn restore_displays_ccd(saved: &SavedConfig) {
+/// The snapshot follows ADD, so it may include a monitor that Windows just
+/// enabled. Exclude that path from both the replay and the recovery attempt.
+pub fn restore_displays_ccd(saved: &SavedConfig, disabled: &crate::layout_db::DisabledMonitors) {
     let store = crate::layout_db::holds_connected_set();
-    // The marker goes only once the desk is known lit (or nothing external is connected). A
-    // host that dies mid-restore, or a restore that lit nothing, leaves it for the next start.
-    if restore_displays_ccd_inner(saved, store) {
+    if restore_displays_ccd_inner(saved, store, disabled) {
         isolate_journal::clear();
     } else {
         tracing::warn!(
             "display isolate (CCD): the restore left every external display dark — keeping the \
-             crash-recovery marker so the next host start forces extend"
+             crash-recovery marker for the next host start"
         );
     }
 }
@@ -1838,27 +1868,42 @@ fn prune_saved_config_for_targets(
     (kept, new_modes, dropped)
 }
 
-/// `true` when no connected external display is left dark — the restore lit one, the backstop
-/// did, or there is none to light. `store` replaces the connected set's stored isolate.
-fn restore_displays_ccd_inner(saved: &SavedConfig, store: bool) -> bool {
+/// A failed replay can retry only the physical paths in the saved layout.
+fn restore_displays_ccd_inner(
+    saved: &SavedConfig,
+    store: bool,
+    disabled: &crate::layout_db::DisabledMonitors,
+) -> bool {
     let (saved_paths, saved_modes) = saved;
     if saved_paths.is_empty() {
         return true;
     }
     // Prune absent targets first: one stale path (or orphaned mode) makes
     // SetDisplayConfig reject the whole array with 0x57 — nothing restores.
-    let (kept, pruned_modes, dropped);
-    let (paths, modes): (&Vec<_>, &Vec<_>) = match available_target_keys() {
+    let (kept, mut pruned_modes, dropped);
+    let available = if disabled.is_empty() {
+        available_target_keys()
+    } else {
+        let Ok(inv) = target_inventory_checked() else {
+            return false;
+        };
+        Some(
+            inv.iter()
+                .filter(|t| !disabled.contains(t))
+                .map(|t| t.key)
+                .collect(),
+        )
+    };
+    let (paths, modes): (&Vec<_>, &Vec<_>) = match available {
         Some(avail) => {
             (kept, pruned_modes, dropped) =
                 prune_saved_config_for_targets(saved_paths, saved_modes, &avail);
             if dropped > 0 {
-                tracing::warn!(
+                anchor_kept_sources_at_origin(&kept, &mut pruned_modes);
+                tracing::info!(
                     dropped,
                     kept = kept.len(),
-                    "display isolate (CCD): snapshot references target(s) that are no longer \
-                     attached (unplugged mid-session?) — pruned them so the survivors can restore \
-                     (a verbatim replay fails whole with rc=0x57)"
+                    "excluded missing or disabled display paths from restore"
                 );
             }
             (&kept, &pruned_modes)
@@ -1866,7 +1911,6 @@ fn restore_displays_ccd_inner(saved: &SavedConfig, store: bool) -> bool {
         // Availability query failed — replay verbatim.
         None => (saved_paths, saved_modes),
     };
-    let mut apply_rc = 0i32; // 0 also when replay was skipped
     if paths.is_empty() {
         tracing::warn!(
             "display isolate (CCD): nothing from the topology snapshot is still attached — \
@@ -1882,7 +1926,6 @@ fn restore_displays_ccd_inner(saved: &SavedConfig, store: bool) -> bool {
         let rc = crate::input_desktop::retry_set_display_config(|| unsafe {
             SetDisplayConfig(Some(paths.as_slice()), Some(modes.as_slice()), flags)
         });
-        apply_rc = rc;
         if rc == 0 {
             if store {
                 crate::layout_db::forget_if_lit();
@@ -1895,57 +1938,18 @@ fn restore_displays_ccd_inner(saved: &SavedConfig, store: bool) -> bool {
             );
         }
     }
-    // If every connected external is still dark after apply, force EXTEND. Internals do not
-    // count as lightable — a closed clamshell must stay off. rc=0 can still re-light nothing.
-    // Checked, because an unwrapped query failure reads as "nothing is connected" and skips
-    // the backstop; not-restored keeps the caller's recovery marker instead.
-    let inventory = match target_inventory_checked() {
-        Ok(i) => i,
-        Err(e) => {
-            tracing::warn!(
-                error = ?e,
-                "display isolate (CCD): cannot read the target inventory after the restore — \
-                 leaving the desk unverified rather than assuming nothing is connected"
-            );
-            return false;
-        }
+    let Ok(inventory) = target_inventory_checked() else {
+        return false;
     };
-    let (connected, lit) = inventory
-        .iter()
-        .filter(|t| t.external_physical)
-        .fold((0u32, 0u32), |(c, a), t| (c + 1, a + u32::from(t.active)));
-    // A lit internal panel is a lit desk: "PC screen only" leaves a connected TV dark on purpose.
-    let panel_lit = inventory.iter().any(|t| t.internal_panel && t.active);
-    if connected > 0 && lit == 0 && !panel_lit {
-        let dark: Vec<(CcdTargetKey, String)> = inventory
-            .iter()
-            .filter(|t| t.external_physical && !t.active)
-            .map(|t| (t.key, t.monitor_device_path.clone()))
-            .collect();
-        // Same dark set already survived EXTEND: unlightable sink, not a
-        // failed restore. A panel that can light succeeds the first force.
-        if *DARK_SINKS_FUTILE.lock().unwrap() == dark {
-            tracing::debug!(
-                connected,
-                "display isolate (CCD): the connected external display(s) stayed dark through \
-                 an earlier force-EXTEND — an unlightable sink (off/standby TV), not a failed \
-                 restore; leaving the topology be"
-            );
-            return false;
-        }
-        tracing::warn!(
-            "display isolate (CCD): no external physical display active after the restore (rc={apply_rc:#x}, connected={connected}) — forcing the extend preset so the desk is not left dark"
-        );
-        force_extend_topology();
-        // Still dark after EXTEND: remember the set and stop re-forcing.
-        // Anything lit clears the latch.
-        let lit_after = target_inventory()
-            .iter()
-            .any(|t| t.external_physical && t.active);
-        *DARK_SINKS_FUTILE.lock().unwrap() = if lit_after { Vec::new() } else { dark };
-        return lit_after;
+    let lit = |t: &TargetInventory| (t.external_physical || t.internal_panel) && t.active;
+    if inventory.iter().any(lit) || !inventory.iter().any(|t| t.external_physical) {
+        return true;
     }
-    true
+    let targets: Vec<_> = paths.iter().map(path_target_key).collect();
+    for key in crate::layout_db::recovery_targets(&targets, &inventory) {
+        activate_target_path(key);
+    }
+    target_inventory_checked().is_ok_and(|now| now.iter().any(lit))
 }
 
 /// Live CCD queries. `#[ignore]` so an un-instrumented run is `ignored`, not a

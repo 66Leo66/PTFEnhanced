@@ -163,6 +163,12 @@ jobs:
           mirrored_worker_receives_framing a_mirrored_view_reopens tenure_rows
           native::access::tests:: patch_native_access
           native_pairing::tests::watch_publishes_on_set_access_and_unpair
+      - name: Test capture startup and monitor recovery
+        shell: pwsh
+        run: >-
+          cargo test --release --locked -p punktfunk-capture-worker -p pf-win-display
+          -p pf-vdisplay --lib -- --test-threads=1 startup::tests layout_db::tests
+          isolate_journal::tests prune_saved_config_tests reassertion_leaves_disabled_monitors
       - name: Build PTFEnhanced Web Console bundle (optional drop-in update)
         shell: pwsh
         working-directory: web

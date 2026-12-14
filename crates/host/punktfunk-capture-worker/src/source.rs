@@ -499,6 +499,23 @@ impl Source {
         })
     }
 
+    /// The host can still try WGC if Desktop Duplication opens without delivering pixels.
+    pub fn wait_for_picture(&self) -> Result<(), Refusal> {
+        let start = std::time::Instant::now();
+        let ready = crate::startup::wait_for_picture(
+            || match &self.backend {
+                Backend::Wgc(wgc) => lock(&wgc.shared.feed).last.is_some(),
+                Backend::Dda(dda) => dda.has_picture(),
+            },
+            || start.elapsed(),
+            std::thread::sleep,
+        );
+        if !ready {
+            return Err((proto::SOURCE_OPEN_FAILED, 0, "first_picture"));
+        }
+        Ok(())
+    }
+
     /// The size the capture's frames are now.
     pub fn size(&self) -> (u32, u32) {
         match &self.backend {

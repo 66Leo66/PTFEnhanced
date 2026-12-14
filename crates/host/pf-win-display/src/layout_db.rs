@@ -9,6 +9,109 @@
 
 use crate::snapshot::{CcdTargetKey, TargetInventory};
 
+/// The device path can identify a physical monitor after an adapter change.
+struct Monitor {
+    key: CcdTargetKey,
+    path: String,
+}
+
+impl Monitor {
+    fn matches(&self, t: &TargetInventory) -> bool {
+        if self.path.is_empty() || t.monitor_device_path.is_empty() {
+            self.key == t.key
+        } else {
+            self.path.eq_ignore_ascii_case(&t.monitor_device_path)
+        }
+    }
+}
+
+/// Keep an enabled monitor to return to if Windows switches to a disabled one.
+#[derive(Default)]
+pub struct DisabledMonitors {
+    disabled: Vec<Monitor>,
+    enabled: Vec<Monitor>,
+}
+
+impl DisabledMonitors {
+    pub fn before_add(inv: &[TargetInventory]) -> Self {
+        let mut baseline = Self::default();
+        for t in inv
+            .iter()
+            .filter(|t| !t.ours && (t.external_physical || t.internal_panel))
+        {
+            let monitor = Monitor {
+                key: t.key,
+                path: t.monitor_device_path.clone(),
+            };
+            if t.active {
+                baseline.enabled.push(monitor);
+            } else {
+                baseline.disabled.push(monitor);
+            }
+        }
+        baseline
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.disabled.is_empty()
+    }
+
+    pub fn enabled_keys(&self) -> Vec<CcdTargetKey> {
+        self.enabled.iter().map(|m| m.key).collect()
+    }
+
+    pub fn contains(&self, t: &TargetInventory) -> bool {
+        !t.ours && self.disabled.iter().any(|m| m.matches(t))
+    }
+
+    /// Return to a known monitor before removing the only active physical path.
+    pub fn replacement(&self, inv: &[TargetInventory]) -> Option<CcdTargetKey> {
+        if inv
+            .iter()
+            .any(|t| t.active && (t.external_physical || t.internal_panel) && !self.contains(t))
+        {
+            return None;
+        }
+        inv.iter()
+            .find(|t| !t.ours && !t.active && self.enabled.iter().any(|m| m.matches(t)))
+            .map(|t| t.key)
+    }
+
+    /// Only undo automatic activation when another physical display still shows the desk.
+    pub fn reactivated(&self, inv: &[TargetInventory]) -> Vec<CcdTargetKey> {
+        if !inv
+            .iter()
+            .any(|t| t.active && (t.external_physical || t.internal_panel) && !self.contains(t))
+        {
+            return Vec::new();
+        }
+        inv.iter()
+            .filter(|t| t.active && self.contains(t))
+            .map(|t| t.key)
+            .collect()
+    }
+}
+
+/// A crash marker names the monitors that the host switched off. A disconnected
+/// adapter or an ambiguous legacy id gives us no safe target to enable.
+pub fn recovery_targets(saved: &[CcdTargetKey], inv: &[TargetInventory]) -> Vec<CcdTargetKey> {
+    let mut targets = Vec::new();
+    for key in saved {
+        let mut matches = inv.iter().filter(|t| {
+            !t.ours
+                && (t.external_physical || t.internal_panel)
+                && (t.key == *key || (key.adapter_luid == 0 && t.target_id == key.target_id))
+        });
+        if let Some(t) = matches.next()
+            && matches.next().is_none()
+            && !t.active
+        {
+            targets.push(t.key);
+        }
+    }
+    targets
+}
+
 /// One stored isolate. Device paths are lowercased: the OS does not keep their case stable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stored {
@@ -142,21 +245,23 @@ mod imp {
         write(&path(), &journal);
     }
 
-    /// A monitor joined the desktop. When the connected set came up from an isolate a dead host
-    /// stored, light the panels it keeps dark; each light stores the new layout.
-    pub fn repair() {
+    /// A monitor disabled before this group opened takes precedence over an old journal.
+    pub fn repair(disabled: &super::DisabledMonitors) {
         let journal = read(&path());
         if journal.is_empty() {
             return;
         }
         let inv = crate::win_display::target_inventory();
-        let Some(keys) = to_relight(&journal, &inv) else {
+        let Some(mut keys) = to_relight(&journal, &inv) else {
             return;
         };
+        if !disabled.enabled.is_empty() {
+            keys.retain(|key| !inv.iter().any(|t| t.key == *key && disabled.contains(t)));
+        }
         if !keys.is_empty() {
             let lit = keys
                 .iter()
-                .filter(|k| crate::win_display::activate_target_path(**k))
+                .filter(|k| crate::win_display::activate_path(**k, true))
                 .count();
             tracing::info!(
                 dark = keys.len(),
@@ -218,6 +323,46 @@ mod tests {
 
     const ASUS: &str = r"\\?\DISPLAY#AUSAA02#5&1332526&0&UID4352#{guid}";
     const OURS: &str = r"\\?\DISPLAY#PNK0000#5&1234abcd&0&UID259#{guid}";
+
+    #[test]
+    fn recovery_only_enables_a_saved_physical_target() {
+        let a = t(1, ASUS, false, false);
+        let mut b = t(1, "second", false, false);
+        b.key.adapter_luid += 1;
+        let v = t(259, OURS, true, true);
+        let saved = [b.key, v.key];
+        let legacy = [CcdTargetKey::new(0, 1)];
+        let inv = [a, b.clone(), v];
+        assert_eq!(recovery_targets(&saved, &inv), [b.key]);
+        assert!(recovery_targets(&legacy, &inv).is_empty());
+        assert!(recovery_targets(&saved, &inv[..1]).is_empty());
+        assert_eq!(recovery_targets(&legacy, &inv[1..]), [b.key]);
+        b.active = true;
+        assert!(recovery_targets(&saved, &[b]).is_empty());
+    }
+
+    #[test]
+    fn only_the_monitor_disabled_before_add_is_restored_to_off() {
+        let mut a = t(1, ASUS, false, false);
+        let mut b = t(2, "second", true, false);
+        let virtual_display = t(259, OURS, true, true);
+        let disabled = DisabledMonitors::before_add(&[a.clone(), b.clone()]);
+        a.active = true;
+        assert_eq!(
+            disabled.reactivated(&[a.clone(), b.clone(), virtual_display.clone()]),
+            [a.key]
+        );
+        a.key = CcdTargetKey::new(42, 5);
+        a.monitor_device_path.make_ascii_lowercase();
+        assert_eq!(disabled.reactivated(&[a.clone(), b.clone()]), [a.key]);
+        assert_eq!(disabled.replacement(&[a.clone(), b.clone()]), None);
+        b.active = false;
+        b.key = CcdTargetKey::new(42, 6);
+        assert_eq!(disabled.replacement(&[a.clone(), b.clone()]), Some(b.key));
+        assert_eq!(disabled.replacement(&[a.clone()]), None);
+        assert!(disabled.reactivated(&[a, b, virtual_display]).is_empty());
+        assert!(!disabled.contains(&t(1, "replacement", true, false)));
+    }
 
     fn stored(dark: &[&str]) -> Stored {
         Stored {
