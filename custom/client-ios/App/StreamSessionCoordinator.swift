@@ -3,7 +3,6 @@ import Foundation
 import PunktfunkKit
 import UIKit
 import UniformTypeIdentifiers
-import VideoToolbox
 
 /// Coordinates active streaming sessions (`PunktfunkKit`) in response to JSON actions emitted by
 /// the shared Rust `egui` UI (`pf_custom_ios_*`).
@@ -74,22 +73,31 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
                 let scalePct = UInt8(obj["scale_pct"] as? Int ?? 0)
                 let bwMode = UInt8(obj["bandwidth_mode"] as? Int ?? 0)
                 let targetKbps = UInt32(obj["target_kbps"] as? Int ?? 0)
-                let panelMaxFps = UInt32(hostVC?.view.window?.screen.maximumFramesPerSecond ?? 60)
-                let desiredHz = maxFps > 0 ? min(maxFps, max(panelMaxFps, 60)) : max(panelMaxFps, 60)
-                if desiredHz > currentStreamHz && currentStreamWidth > 0 && currentStreamHeight > 0 {
-                    currentStreamHz = desiredHz
+                let screen = hostVC?.view.window?.screen ?? NativeDisplay.screen
+                let panelMaxFps = UInt32(
+                    clamping: ExternalDisplay.nativeMode?.hz ?? screen.maximumFramesPerSecond
+                )
+                let refresh = StreamRefreshPlan.resolve(maxFps: maxFps, panelMaxFps: panelMaxFps)
+                let supportsPolicy = connection?.supportsStreamPolicy ?? false
+                if refresh.needsModeSwitch(
+                    currentDisplayHz: currentStreamHz,
+                    supportsStreamPolicy: supportsPolicy
+                ), currentStreamWidth > 0, currentStreamHeight > 0 {
+                    currentStreamHz = refresh.desiredHz
                     connection?.requestMode(
                         width: currentStreamWidth,
                         height: currentStreamHeight,
-                        refreshHz: desiredHz
+                        refreshHz: refresh.desiredHz
                     )
                 }
-                _ = connection?.setStreamPolicy(
-                    maxFps: maxFps,
-                    scalePct: scalePct,
-                    bandwidthMode: bwMode,
-                    targetKbps: targetKbps
-                )
+                if supportsPolicy {
+                    _ = connection?.setStreamPolicy(
+                        maxFps: refresh.policyMaxFps,
+                        scalePct: scalePct,
+                        bandwidthMode: bwMode,
+                        targetKbps: targetKbps
+                    )
+                }
             case "set_mouse_mode":
                 let gameCapture = obj["game_capture"] as? Bool ?? false
                 streamVC?.pointerCaptureOverride = gameCapture
@@ -167,21 +175,27 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         currentClipboardEnabled = clipboardSyncEnabled
         firstFrameSeen = false
 
-        let screenBounds = hostVC?.view.window?.screen.nativeBounds ?? UIScreen.main.nativeBounds
+        let screen = hostVC?.view.window?.screen ?? NativeDisplay.screen
+        let screenBounds = screen.nativeBounds
         let nativeW = max(UInt32(screenBounds.width), UInt32(screenBounds.height)) & ~1
         let nativeH = min(UInt32(screenBounds.width), UInt32(screenBounds.height)) & ~1
-        let width = reqWidth > 0 ? (reqWidth & ~1) : max(nativeW, 1280)
-        let height = reqHeight > 0 ? (reqHeight & ~1) : max(nativeH, 720)
-        let panelMaxFps = UInt32(hostVC?.view.window?.screen.maximumFramesPerSecond ?? 60)
-        let refreshHz = maxFps > 0 ? maxFps : max(panelMaxFps, 60)
+        let externalMode = ExternalDisplay.nativeMode
+        let baseW = externalMode.map { UInt32(max($0.width, 0)) & ~1 } ?? nativeW
+        let baseH = externalMode.map { UInt32(max($0.height, 0)) & ~1 } ?? nativeH
+        let width = reqWidth > 0 ? (reqWidth & ~1) : max(baseW, 1280)
+        let height = reqHeight > 0 ? (reqHeight & ~1) : max(baseH, 720)
+        let panelMaxFps = UInt32(
+            clamping: externalMode?.hz ?? screen.maximumFramesPerSecond
+        )
+        let refresh = StreamRefreshPlan.resolve(maxFps: maxFps, panelMaxFps: panelMaxFps)
         currentStreamWidth = width
         currentStreamHeight = height
-        currentStreamHz = refreshHz
+        currentStreamHz = refresh.openHz
 
         var effective = EffectiveSettings()
         effective.width = Int(width)
         effective.height = Int(height)
-        effective.refreshHz = Int(refreshHz)
+        effective.refreshHz = Int(refresh.openHz)
         effective.bitrateKbps = Int(bitrateKbps)
         effective.hostScreen = hostScreen
         effective.enable444 = hevc444
@@ -190,17 +204,14 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         effective.micEnabled = micEnabled
         effective.echoCancel = true
         effective.gamepadForwarding = !viewOnly
+        let baseEffective = effective
 
-        var videoCodecs: UInt8 = PunktfunkConnection.codecH264 | PunktfunkConnection.codecHEVC
-        if VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) {
-            videoCodecs |= PunktfunkConnection.codecAV1
-        }
-        let videoCaps = PunktfunkConnection.videoCaps(
-            tenBit: true,
-            hdr: false,
-            chroma444: hevc444
+        let displayHDR = NativeDisplay.presentsHDR
+        let displayMM = DevicePanel.pictureSizeMM(
+            mode: (width, height),
+            fit: VideoFit(name: baseEffective.videoFit),
+            onExternal: externalMode != nil
         )
-        let preferredCodec: UInt8 = hevc444 ? PunktfunkConnection.codecHEVC : 0
         let pinData = Self.hexToData(fpHex)
         let identity: ClientIdentity? =
             (!certPem.isEmpty && !keyPem.isEmpty) ? ClientIdentity(certPEM: certPem, keyPEM: keyPem) : nil
@@ -214,22 +225,31 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         eguiView?.requestRedraw()
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let resolved = StreamVideoOffer.build(
+                base: baseEffective,
+                mode: (width, height, refresh.openHz),
+                displayHDR: displayHDR,
+                askHevc444: hevc444
+            )
+            let offer = resolved.offer
             let result = Result {
                 try PunktfunkConnection(
                     host: dialHost,
                     port: dialPort,
-                    width: width,
-                    height: height,
-                    refreshHz: refreshHz,
+                    width: offer.width,
+                    height: offer.height,
+                    refreshHz: offer.hz,
+                    displayMM: displayMM,
                     pinSHA256: pinData,
                     identity: identity,
-                    bitrateKbps: bitrateKbps,
-                    videoCaps: videoCaps,
-                    videoCodecs: videoCodecs,
-                    preferredCodec: preferredCodec,
+                    bitrateKbps: offer.bitrateKbps,
+                    videoCaps: offer.videoCaps,
+                    videoCodecs: offer.videoCodecs,
+                    preferredCodec: offer.preferredCodec,
+                    videoFit: offer.videoFit,
                     deviceName: deviceName,
                     timeoutMs: 10_000,
-                    settings: effective,
+                    settings: resolved.settings,
                     maxWireMtu: wireMtuCap
                 )
             }
@@ -245,7 +265,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
                 case .success(let conn):
                     self.startActiveSession(
                         conn: conn,
-                        maxFps: maxFps,
+                        refresh: refresh,
                         scalePct: scalePct,
                         bwMode: bwMode,
                         targetKbps: targetKbps,
@@ -260,22 +280,39 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
 
     private func startActiveSession(
         conn: PunktfunkConnection,
-        maxFps: UInt32,
+        refresh: StreamRefreshPlan,
         scalePct: UInt8,
         bwMode: UInt8,
         targetKbps: UInt32,
         gameCapture: Bool
     ) {
         connection = conn
+        if conn.width > 0 && conn.height > 0 {
+            currentStreamWidth = conn.width
+            currentStreamHeight = conn.height
+        }
+        if conn.refreshHz > 0 {
+            currentStreamHz = conn.refreshHz
+        }
         sessionInputs = SessionInputs(connection: conn)
         let supportsPolicy = conn.supportsStreamPolicy
         pf_custom_ios_set_host_supports_stream_policy(supportsPolicy)
         if supportsPolicy {
             _ = conn.setStreamPolicy(
-                maxFps: maxFps,
+                maxFps: refresh.policyMaxFps,
                 scalePct: scalePct,
                 bandwidthMode: bwMode,
                 targetKbps: targetKbps
+            )
+        } else if refresh.needsModeSwitch(
+            currentDisplayHz: currentStreamHz,
+            supportsStreamPolicy: false
+        ), currentStreamWidth > 0, currentStreamHeight > 0 {
+            currentStreamHz = refresh.desiredHz
+            conn.requestMode(
+                width: currentStreamWidth,
+                height: currentStreamHeight,
+                refreshHz: refresh.desiredHz
             )
         }
 
@@ -294,7 +331,17 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
             onSessionEnd: { [weak self] in
                 DispatchQueue.main.async {
                     guard let self, self.connectGeneration == gen else { return }
-                    self.teardownStream(deliberate: false, errorMsg: "Session ended by remote host")
+                    let presented = self.firstFrameSeen || (self.streamVC?.hasPresentedVideo ?? false)
+                    let active = self.connection
+                    let message = StreamSessionEnd.message(
+                        endReasonRaw: active?.sessionEndReason.rawValue ?? 0,
+                        hostRejectionMessage: active?.endRejectionMessage
+                            ?? active?.endRejection?.userMessage,
+                        firstFrameSeen: presented,
+                        codecWire: active?.resolvedCodec ?? PunktfunkConnection.codecHEVC,
+                        isChroma444: active?.isChroma444 ?? false
+                    )
+                    self.teardownStream(deliberate: false, errorMsg: message)
                 }
             },
             onDecodedSize: { [weak self] width, _ in

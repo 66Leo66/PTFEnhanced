@@ -351,6 +351,10 @@ jobs:
             custom/client-ios/App/StreamAudio.swift custom/client-ios/Tests/StreamAudioTests.swift \
             -o "$RUNNER_TEMP/stream-audio"
           "$RUNNER_TEMP/stream-audio"
+          swiftc -target "$(uname -m)-apple-macosx14.0" \
+            custom/client-ios/App/StreamVideoOffer.swift custom/client-ios/Tests/StreamVideoOfferTests.swift \
+            -o "$RUNNER_TEMP/stream-video-offer"
+          "$RUNNER_TEMP/stream-video-offer"
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Seed shallow windows-rs git cache & fast CI release config
