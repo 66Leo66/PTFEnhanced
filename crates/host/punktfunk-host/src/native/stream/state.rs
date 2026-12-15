@@ -347,8 +347,9 @@ pub(super) struct StreamState {
     pub(super) ends: LoopEnds,
 }
 
-/// The video format `plan` encodes at `bit_depth` over `capturer` now, as a `StreamConfig` names
-/// it: an HDR session whose source composes SDR is 8-bit BT.709 (`session_plan::live_depth`).
+/// The video format `plan` encodes at `bit_depth` over `capturer` now: an HDR session whose
+/// source composes SDR is 8-bit BT.709 (`session_plan::live_depth`), built through the
+/// Welcome's [`session_format`](crate::native::handshake::session_format).
 pub(super) fn format_of(
     plan: &crate::session_plan::SessionPlan,
     capturer: &dyn crate::capture::Capturer,
@@ -357,23 +358,12 @@ pub(super) fn format_of(
     let (hdr, bit_depth) =
         crate::session_plan::live_depth(plan.hdr, capturer.colour().hdr_meta.is_some(), bit_depth);
     let color = punktfunk_core::quic::ColorInfo::for_session(hdr, plan.full_range(hdr, bit_depth));
-    video_format(plan.codec, bit_depth, color, plan.chroma)
-}
-
-/// The format as a `StreamConfig` names it. `color` is `ColorInfo::for_session`'s: the HDR
-/// verdict at the plan's range.
-pub(in crate::native) fn video_format(
-    codec: crate::encode::Codec,
-    bit_depth: u8,
-    color: punktfunk_core::quic::ColorInfo,
-    chroma: crate::encode::ChromaFormat,
-) -> punktfunk_core::quic::VideoFormat {
-    punktfunk_core::quic::VideoFormat {
-        codec: crate::encode::codec_to_wire(codec),
+    crate::native::handshake::session_format(
+        crate::encode::codec_to_wire(plan.codec),
         bit_depth,
         color,
-        chroma_format: crate::encode::chroma_idc(chroma),
-    }
+        plan.chroma,
+    )
 }
 
 impl StreamState {
@@ -531,6 +521,12 @@ impl StreamState {
     /// a client that takes no configs; `/status` the mode and format; the admission row the
     /// mode a later joiner is admitted at.
     pub(super) fn tell(&self, corrects: bool) {
+        let format = format_of(&self.plan, &*self.live.capturer, self.bit_depth);
+        self.tell_format(corrects, format);
+    }
+
+    /// [`Self::tell`] with the epoch's format already read.
+    fn tell_format(&self, corrects: bool, format: punktfunk_core::quic::VideoFormat) {
         let g = &self.live.geometry;
         let delivered = g.delivered();
         let packed = pack_mode(delivered.width, delivered.height, delivered.refresh_hz);
@@ -538,7 +534,6 @@ impl StreamState {
         let m = g.intent().mode();
         let admitted = (m.width, m.height, m.refresh_hz);
         crate::vdisplay::admission::publish_mode(self.facts.life.stop_flag(), admitted);
-        let format = format_of(&self.plan, &*self.live.capturer, self.bit_depth);
         crate::session_status::set_format(
             self.live_session.id,
             self.plan.codec,
@@ -559,16 +554,17 @@ impl StreamState {
             });
     }
 
-    /// Epoch 0 is told when bring-up adopted an ask, or when the first build delivers or
-    /// encodes other than the Welcome said. Only an adopted ask the display missed corrects a
-    /// client that takes no configs.
+    /// Epoch 0 is told when bring-up adopted an ask, or when the first build's geometry or
+    /// encoded format differs from the Welcome. Only an adopted ask the display missed corrects
+    /// a client that takes no configs.
     fn tell_connect(&self, adopted: bool) {
         let (g, t) = (&self.live.geometry, &self.facts.terms);
         let delivered = g.delivered();
         let built = (delivered, g.picture().wire(delivered));
         let welcome = (t.hello.mode, t.intent.picture().wire(t.hello.mode));
-        if adopted || built != welcome {
-            self.tell(adopted && delivered != g.intent().mode());
+        let format = format_of(&self.plan, &*self.live.capturer, self.bit_depth);
+        if adopted || built != welcome || format != t.welcome_format() {
+            self.tell_format(adopted && delivered != g.intent().mode(), format);
         }
     }
 
@@ -1792,7 +1788,7 @@ mod tests {
         assert_eq!(rx.try_recv().ok(), Some((60_000, AckReason::Granted)));
     }
 
-    use crate::native::geometry::{Geometry, Intent};
+    use crate::native::geometry::{Geometry, Intent, Tenure};
     use crate::native::handshake::tests::mode;
 
     /// A mode and the view it is shown at, as the rows spell an intent.
@@ -2154,7 +2150,7 @@ mod tests {
             ..pipe
         };
         f.st.live = first_live(pipe, &mut f.st.display, &f.st.shared, kbps, &retarget_tx);
-        (f.st.plan, f.st.bit_depth) = (*plan, 8);
+        (f.st.plan, f.st.bit_depth) = (*plan, plan.bit_depth);
         f.st.tell_connect(adopted);
         let rate = retarget.try_recv().ok().map(|(kbps, _)| kbps);
         (f.told.try_recv().ok(), rate)
@@ -2254,13 +2250,152 @@ mod tests {
         }
     }
 
+    /// Make the fake a mirror at `m` with `verdict`, and return its plan.
+    fn mirror_terms(
+        f: &mut super::super::swap::tests::Fake,
+        m: punktfunk_core::Mode,
+        verdict: crate::native::handshake::Verdict,
+    ) -> crate::session_plan::SessionPlan {
+        let terms = Arc::get_mut(&mut f.st.facts.terms).expect("the fake's own terms");
+        let tenure = Tenure::of(None, true);
+        terms.verdict = verdict;
+        terms.tenure = tenure;
+        terms.hello.mode = m;
+        let codec = terms.codec;
+        terms.intent = Intent::at_hello(m, None, &tenure, codec);
+        let mut plan = crate::session_plan::SessionPlan::resolve(
+            &terms.encoder,
+            terms.verdict.bit_depth,
+            terms.verdict.hdr,
+            terms.verdict.chroma,
+            terms.codec,
+            false,
+            false,
+            terms.slices,
+        )
+        .mirroring(true);
+        plan.studio_asked = terms.studio_asked;
+        plan
+    }
+
+    /// A mirror's identical mode and picture do not hide a first build whose encoded format
+    /// differs from the Welcome: an HDR Welcome over an SDR source is told as 8-bit SDR.
+    #[test]
+    fn a_mirror_connect_tells_a_format_only_downgrade() {
+        use crate::encode::{ChromaFormat::Yuv420, Codec::H265};
+        use crate::native::handshake::Verdict;
+        use punktfunk_core::quic::{ColorInfo, CHROMA_IDC_420, CODEC_HEVC};
+        let m = mode(64, 32, 60);
+        let size = (m.width, m.height);
+        let intent = Intent::at_hello(m, None, &Tenure::of(None, true), H265);
+        let verdict = |bit_depth, hdr| Verdict {
+            bit_depth,
+            hdr,
+            chroma: Yuv420,
+            display_hdr: hdr,
+        };
+        let rows = [
+            ("matching SDR", verdict(8, false), false, false),
+            ("matching HDR", verdict(10, true), true, false),
+            (
+                "HDR Welcome over SDR source",
+                verdict(10, true),
+                false,
+                true,
+            ),
+        ];
+        for (name, verdict, source_hdr, told) in rows {
+            let mut f = super::super::swap::tests::fake();
+            let plan = mirror_terms(&mut f, m, verdict);
+            let mut pipe = first_pipeline(m, size, 20_000);
+            if source_hdr {
+                pipe.capturer = Box::new(pf_capture::FakeCapturer {
+                    colour: pf_capture::ColourFacts {
+                        hdr_meta: Some(pf_frame::hdr::generic_hdr10()),
+                        sdr_fp16: false,
+                    },
+                    ..Default::default()
+                });
+            }
+            let (d, _) = connected(&mut f, pipe, (intent, 20_000), false, &plan);
+            let Some(d) = d else {
+                assert!(!told, "{name}: expected a format tell");
+                continue;
+            };
+            assert!(told, "{name}: unexpected tell");
+            assert_eq!(
+                (d.epoch, d.delivered, d.picture.mode(), d.picture.wire(m)),
+                (0, m, m, None),
+                "{name}"
+            );
+            assert_eq!(d.format.bit_depth, 8, "{name}");
+            assert_eq!(
+                d.format.color,
+                ColorInfo::for_session(false, plan.full_range(false, 8)),
+                "{name}"
+            );
+            assert_eq!(d.format.chroma_format, CHROMA_IDC_420, "{name}");
+            assert_eq!(d.format.codec, CODEC_HEVC, "{name}");
+            assert!(
+                !d.corrects,
+                "{name}: a format-only downgrade does not correct"
+            );
+            assert!(
+                !crate::native::control::tests::older_client_hears(&d),
+                "{name}"
+            );
+        }
+    }
+
+    /// Each format field is compared: a first build differing only in chroma, range or codec is
+    /// told at the same geometry.
+    #[test]
+    fn a_mirror_connect_tells_every_format_field() {
+        use crate::encode::{ChromaFormat, Codec};
+        use crate::native::handshake::Verdict;
+        let m = mode(64, 32, 60);
+        let size = (m.width, m.height);
+        let verdict = Verdict {
+            bit_depth: 8,
+            hdr: false,
+            chroma: ChromaFormat::Yuv420,
+            display_hdr: false,
+        };
+        let intent = Intent::at_hello(m, None, &Tenure::of(None, true), Codec::H265);
+        let cases: [(&str, fn(&mut crate::session_plan::SessionPlan)); 3] = [
+            ("chroma", |p| p.chroma = ChromaFormat::Yuv444),
+            ("range", |p| {
+                let range = p.rgb_full_range;
+                p.rgb_full_range = crate::encode::RgbFullRange {
+                    sdr: !range.sdr,
+                    ..range
+                }
+            }),
+            ("codec", |p| p.codec = Codec::H264),
+        ];
+        for (name, edit) in cases {
+            let mut f = super::super::swap::tests::fake();
+            let mut plan = mirror_terms(&mut f, m, verdict);
+            edit(&mut plan);
+            let pipe = first_pipeline(m, size, 20_000);
+            let (d, _) = connected(&mut f, pipe, (intent, 20_000), false, &plan);
+            let d = d.unwrap_or_else(|| panic!("{name} mismatch is told"));
+            assert_eq!(
+                d.format,
+                format_of(&plan, &*f.st.live.capturer, plan.bit_depth),
+                "{name}"
+            );
+            assert_ne!(d.format, f.st.facts.terms.welcome_format(), "{name}");
+            assert!(!d.corrects, "{name}");
+        }
+    }
+
     /// U14: a seat's session opens on the route its handshake picked, the seat's own gamescope
     /// in Game Mode or its KWin desktop, and a joiner of the seat's screen asks to join. The
     /// pick (`session_switch::connect_route`) reads the host's role and sets the input backend,
     /// and a joiner takes the owner's route inside the handshake: neither runs here.
     #[test]
     fn a_seat_session_opens_on_the_seats_route() {
-        use crate::native::geometry::Tenure;
         use crate::vdisplay::Compositor::{Gamescope, Kwin};
         use crate::vdisplay::GamescopeRoute::Spawn;
         let verdict = crate::native::tests::Verdict::Wanted;

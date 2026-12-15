@@ -580,7 +580,12 @@ pub(crate) struct StreamCommon {
 impl StreamCommon {
     /// The intent and video format the Welcome promised.
     pub(crate) fn opened_as(&self) -> (super::geometry::Intent, punktfunk_core::quic::VideoFormat) {
-        let format = state::video_format(self.codec, self.bit_depth, self.color, self.chroma);
+        let format = crate::native::handshake::session_format(
+            crate::encode::codec_to_wire(self.codec),
+            self.bit_depth,
+            self.color,
+            self.chroma,
+        );
         (self.intent, format)
     }
 }

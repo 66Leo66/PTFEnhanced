@@ -579,6 +579,22 @@ pub(super) struct Negotiation<'a> {
     pub(super) rollover: Option<[u8; 32]>,
 }
 
+/// The wire video format from its fields. The Welcome and every epoch format build here, so
+/// a difference between them is real.
+pub(in crate::native) fn session_format(
+    codec: u8,
+    bit_depth: u8,
+    color: punktfunk_core::quic::ColorInfo,
+    chroma: crate::encode::ChromaFormat,
+) -> punktfunk_core::quic::VideoFormat {
+    punktfunk_core::quic::VideoFormat {
+        codec,
+        bit_depth,
+        color,
+        chroma_format: crate::encode::chroma_idc(chroma),
+    }
+}
+
 /// The control task and stream share the negotiated terms. A live bandwidth
 /// policy supersedes the opening mode without changing the original Hello.
 pub(in crate::native) struct SessionTerms {
@@ -637,6 +653,23 @@ pub(in crate::native) struct SessionTerms {
 }
 
 impl SessionTerms {
+    /// The wire format the Welcome states: codec, depth, colour/range and chroma.
+    pub(in crate::native) fn welcome_format(&self) -> punktfunk_core::quic::VideoFormat {
+        let full_range = crate::session_plan::full_range_for(
+            &self.encoder,
+            self.studio_asked,
+            self.codec,
+            self.verdict.hdr,
+            self.verdict.bit_depth,
+        );
+        session_format(
+            self.codec_bit,
+            self.verdict.bit_depth,
+            punktfunk_core::quic::ColorInfo::for_session(self.verdict.hdr, full_range),
+            self.verdict.chroma,
+        )
+    }
+
     /// The connector of the monitor this session mirrors, if it mirrors one.
     pub(in crate::native) fn mirrored(&self) -> Option<&str> {
         mirrored(self.screen.as_ref())
@@ -1079,6 +1112,7 @@ fn wants_chacha(hello: &Hello) -> bool {
 /// The Welcome for the settled terms: what the client opens its decoder, audio device and
 /// input from.
 fn welcome(n: &Negotiation<'_>, t: &SessionTerms) -> Welcome {
+    let format = t.welcome_format();
     Welcome {
         mode: t.hello.mode,
         fec: FecConfig {
@@ -1105,23 +1139,13 @@ fn welcome(n: &Negotiation<'_>, t: &SessionTerms) -> Welcome {
             .unwrap_or(CompositorPref::Auto),
         gamepad: t.gamepad,
         bitrate_kbps: t.bitrate_kbps,
-        bit_depth: t.verdict.bit_depth,
-        // Mastering metadata (ST.2086 + CLL) rides the 0xCE datagram. The range is the one the
-        // session plan encodes at.
-        color: punktfunk_core::quic::ColorInfo::for_session(
-            t.verdict.hdr,
-            crate::session_plan::full_range_for(
-                &t.encoder,
-                t.studio_asked,
-                t.codec,
-                t.verdict.hdr,
-                t.verdict.bit_depth,
-            ),
-        ),
-        chroma_format: crate::encode::chroma_idc(t.verdict.chroma),
+        bit_depth: format.bit_depth,
+        // Mastering metadata (ST.2086 + CLL) rides the 0xCE datagram; this is its colour.
+        color: format.color,
+        chroma_format: format.chroma_format,
         audio_channels: t.audio_channels,
         // Negotiated codec; the client must not assume HEVC.
-        codec: t.codec_bit,
+        codec: format.codec,
         host_caps: welcome_host_caps(n, t),
         // `0` keeps the client's saved port: the standalone binary has no management API, and a
         // seat's answers on loopback only, so the box's stays the one its library comes from.
@@ -1746,8 +1770,7 @@ pub(super) struct FormatFacts {
     pub(super) owner_hdr: Option<bool>,
     /// A joiner's: the format of the capture it shares, the ceiling of its own.
     pub(super) owner_format: Option<crate::vdisplay::admission::SampleFormat>,
-    /// The monitor the session mirrors, by connector. Its own HDR state bounds the stream's
-    /// where the capture composes HDR from any display (macOS).
+    /// The monitor the session mirrors, by connector. Its own HDR state bounds the stream's.
     pub(super) mirrored: Option<String>,
     /// The rule runs again when the source moves: the session reaches another compositor, or
     /// its content turns HDR or SDR. Only for a client that rebuilds its decoder at an epoch,
@@ -1766,6 +1789,17 @@ pub(super) struct Verdict {
     pub(super) hdr: bool,
     pub(super) chroma: crate::encode::ChromaFormat,
     pub(super) display_hdr: bool,
+}
+
+/// Whether the Windows display snapshot has an active target named `connector` in HDR.
+#[cfg(any(target_os = "windows", test))]
+fn windows_mirror_hdr(
+    targets: &[pf_win_display::snapshot::TargetInventory],
+    connector: &str,
+) -> bool {
+    targets
+        .iter()
+        .any(|t| t.active && t.gdi_name.eq_ignore_ascii_case(connector) && t.hdr == Some(true))
 }
 
 impl FormatFacts {
@@ -1797,19 +1831,29 @@ impl FormatFacts {
         }
     }
 
-    /// Whether the monitor this session mirrors can show HDR now. macOS composes PQ from any
-    /// display, so an SDR panel would stream SDR content as HDR. Elsewhere, and for a session's
-    /// own screen, the capture's answer already covers it.
+    /// Whether the mirrored physical output is HDR now. Only an affirmative per-output probe
+    /// counts: SDR and unknown stay SDR. A session's own screen or a joiner has no mirror.
     fn mirror_has_hdr(&self) -> bool {
         let Some(connector) = &self.mirrored else {
             return true;
         };
+        #[cfg(target_os = "linux")]
+        {
+            pf_capture::output_hdr(connector) == Some(true)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let snapshot = pf_win_display::display_events::snapshot_or_query();
+            windows_mirror_hdr(&snapshot.targets, connector)
+        }
         #[cfg(target_os = "macos")]
-        return crate::vdisplay::display_hdr(connector);
-        #[cfg(not(target_os = "macos"))]
+        {
+            crate::vdisplay::display_hdr(connector)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
             let _ = connector;
-            true
+            false
         }
     }
 
@@ -1894,8 +1938,10 @@ impl FormatFacts {
         // 24H2 composes the virtual display in SDR wide colour unless this host saw it refused
         // (`sdr10_source`), with no opt-in. Linux non-PyroWave 4:4:4 SDR is clamped to 8-bit below.
         let sdr10_widen = self.sdr10_widen;
-        // A Windows joiner captures through WGC, which reads an SDR display at 8 bits.
+        // A mirrored output never inherits the virtual display's own SDR10 source, and a
+        // Windows joiner captures through a worker (DDA or WGC), which reads SDR at 8 bits.
         let sdr10_source = crate::capture::capturer_delivers_sdr10_for(compositor, gamescope_route)
+            && self.mirrored.is_none()
             && !(cfg!(windows) && self.owner_hdr.is_some());
         let sdr10_chain_ok = (sdr10_widen || sdr10_source)
             && codec_carries_sdr10(codec, sdr10_source)
@@ -2984,6 +3030,102 @@ pub(crate) mod tests {
             cfg!(target_os = "linux")
         );
         assert!(codec_carries_sdr10(Codec::PyroWave, true));
+    }
+
+    /// A session of its own or a joiner has no mirror and keeps the capture's HDR answer.
+    #[test]
+    fn an_unmirrored_session_keeps_its_capture_hdr_answer() {
+        let own = FormatFacts {
+            video_caps: 0,
+            compositor: None,
+            gamescope_route: None,
+            sdr10_widen: false,
+            studio_asked: Default::default(),
+            owner_hdr: None,
+            owner_format: None,
+            mirrored: None,
+            follows: false,
+            content_hdr: None,
+        };
+        assert!(own.mirror_has_hdr(), "own display");
+        let joiner = FormatFacts {
+            owner_hdr: Some(false),
+            ..own.clone()
+        };
+        assert!(joiner.mirror_has_hdr(), "joiner");
+    }
+
+    /// A Windows mirror names one active display target; only that target's affirmative HDR
+    /// answer counts.
+    #[test]
+    fn a_windows_mirror_target_is_hdr_only_when_active_and_affirmed() {
+        let target = |gdi: &str, active: bool, hdr: Option<bool>| {
+            pf_win_display::snapshot::TargetInventory {
+                key: pf_win_display::snapshot::CcdTargetKey::new(0, 1),
+                target_id: 1,
+                active,
+                external_physical: true,
+                internal_panel: false,
+                tech: "HDMI",
+                friendly: "ACME TV".into(),
+                monitor_device_path: String::new(),
+                ours: false,
+                gdi_name: gdi.into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                primary: true,
+                hdr,
+                wcg: Some(false),
+                sdr_white_level: None,
+                source_id: 1,
+                source_adapter_luid: 0,
+            }
+        };
+        let display = r"\\.\DISPLAY1";
+        let hdr = target(display, true, Some(true));
+        assert!(windows_mirror_hdr(&[hdr.clone()], display));
+        assert!(windows_mirror_hdr(&[hdr.clone()], r"\\.\display1"));
+        assert!(!windows_mirror_hdr(&[hdr], r"\\.\DISPLAY2"));
+        assert!(!windows_mirror_hdr(
+            &[target(display, false, Some(true))],
+            display
+        ));
+        assert!(!windows_mirror_hdr(
+            &[target(display, true, Some(false))],
+            display
+        ));
+        assert!(!windows_mirror_hdr(&[target(display, true, None)], display));
+    }
+
+    /// The Welcome's format is built from the terms' codec, depth, colour range and chroma.
+    #[test]
+    fn welcome_format_carries_the_terms_fields() {
+        use crate::encode::{ChromaFormat::Yuv444, Codec::H265};
+        use punktfunk_core::quic::{ColorInfo, CHROMA_IDC_444, CODEC_HEVC};
+        let encoder = crate::encode::resolve();
+        let mut terms = terms_for(hello_at(mode(64, 32, 60)), encoder);
+        terms.codec = H265;
+        terms.verdict = Verdict {
+            bit_depth: 10,
+            hdr: true,
+            chroma: Yuv444,
+            display_hdr: true,
+        };
+        let format = terms.welcome_format();
+        let range = crate::session_plan::full_range_for(
+            &terms.encoder,
+            terms.studio_asked,
+            terms.codec,
+            true,
+            10,
+        );
+        assert_eq!(format.codec, CODEC_HEVC);
+        assert_eq!(format.bit_depth, 10);
+        assert_eq!(format.chroma_format, CHROMA_IDC_444);
+        assert_eq!(format.color, ColorInfo::for_session(true, range));
     }
 
     /// 1472-byte discovery ceiling minus QUIC header + AEAD. Same number `pcm`'s ladder test uses.
