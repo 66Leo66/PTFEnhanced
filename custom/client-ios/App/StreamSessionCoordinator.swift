@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import Network
 import PunktfunkKit
 import UIKit
 import UniformTypeIdentifiers
@@ -15,6 +16,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
     private var streamVC: StreamViewController?
     private var sessionAudio: StreamAudio?
     private var sessionInputs: SessionInputs?
+    private let ethernetStatus = WiredEthernetStatus()
 
     private var exportPicker: UIDocumentPickerViewController?
     private var statsTimer: Timer?
@@ -22,6 +24,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
     private var currentStreamWidth: UInt32 = 0
     private var currentStreamHeight: UInt32 = 0
     private var currentStreamHz: UInt32 = 60
+    private var lastRequestedHz: UInt32 = 60
     private var currentStatsTier = "off"
     private var currentViewOnly = false
     private var currentMicEnabled = false
@@ -80,10 +83,10 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
                 let refresh = StreamRefreshPlan.resolve(maxFps: maxFps, panelMaxFps: panelMaxFps)
                 let supportsPolicy = connection?.supportsStreamPolicy ?? false
                 if refresh.needsModeSwitch(
-                    currentDisplayHz: currentStreamHz,
+                    lastRequestedHz: lastRequestedHz,
                     supportsStreamPolicy: supportsPolicy
                 ), currentStreamWidth > 0, currentStreamHeight > 0 {
-                    currentStreamHz = refresh.desiredHz
+                    lastRequestedHz = refresh.desiredHz
                     connection?.requestMode(
                         width: currentStreamWidth,
                         height: currentStreamHeight,
@@ -169,6 +172,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         let statsHud = obj["stats_hud"] as? String ?? "off"
         let wireMtuCap = UInt16(obj["wire_mtu_cap"] as? Int ?? 0)
         let directLan = obj["direct_lan"] as? Bool ?? false
+        let wiredEthernet = ethernetStatus.isWiredEthernet
 
         currentStatsTier = statsHud
         currentViewOnly = viewOnly
@@ -192,6 +196,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         currentStreamWidth = width
         currentStreamHeight = height
         currentStreamHz = refresh.openHz
+        lastRequestedHz = refresh.openHz
 
         var effective = EffectiveSettings()
         effective.width = Int(width)
@@ -232,6 +237,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
                 displayHDR: displayHDR,
                 askHevc444: hevc444,
                 directLan: directLan,
+                wiredEthernet: wiredEthernet,
                 wireMtuCap: wireMtuCap
             )
             let offer = resolved.offer
@@ -308,10 +314,10 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
                 targetKbps: targetKbps
             )
         } else if refresh.needsModeSwitch(
-            currentDisplayHz: currentStreamHz,
+            lastRequestedHz: lastRequestedHz,
             supportsStreamPolicy: false
         ), currentStreamWidth > 0, currentStreamHeight > 0 {
-            currentStreamHz = refresh.desiredHz
+            lastRequestedHz = refresh.desiredHz
             conn.requestMode(
                 width: currentStreamWidth,
                 height: currentStreamHeight,
@@ -551,4 +557,23 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         }
         return out
     }
+}
+
+/// Keeps the latest wired-Ethernet path status; starts false until the monitor reports.
+private final class WiredEthernetStatus {
+    private let lock = NSLock()
+    private let monitor = NWPathMonitor()
+    private var wired = false
+
+    init() {
+        monitor.pathUpdateHandler = { [weak self] path in
+            let wired = path.status == .satisfied && path.usesInterfaceType(.wiredEthernet)
+            self?.lock.withLock { self?.wired = wired }
+        }
+        monitor.start(queue: DispatchQueue(label: "io.unom.punktfunk.ethernet", qos: .utility))
+    }
+
+    deinit { monitor.cancel() }
+
+    var isWiredEthernet: Bool { lock.withLock { wired } }
 }

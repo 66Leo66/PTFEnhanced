@@ -585,6 +585,7 @@
 	"ended_unexpected": "The stream stopped unexpectedly",
 	"ended_no_codec": "This device can't decode {codec}, and no other codec is left to try",
 	"ended_decode_failed": "Couldn't start decoding the {codec} video on this device",
+	"ended_decode_failed_444": "Couldn't decode the 4:4:4 video. Turn off 4:4:4 or lower the resolution.",
 	"ring_group_session": "Stream",
 	"ring_group_input": "Input",
 	"ring_group_view": "View",

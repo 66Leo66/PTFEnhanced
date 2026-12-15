@@ -360,6 +360,59 @@ jobs:
       - name: Seed shallow windows-rs git cache & fast CI release config
         shell: bash
         run: bash scripts/ci/seed-windows-rs-shallow.sh
+      - name: Test StreamVideoOffer with PunktfunkKit linked
+        run: |
+          ROOT="$PWD"
+          cargo run -q -p gen-headers
+          bash scripts/gen-l10n-apple.sh
+          MACOSX_DEPLOYMENT_TARGET=14.0 CARGO_PROFILE_DEV_DEBUG=0 \
+            cargo build --locked -p pf-custom-ios-native
+          STAGE="$RUNNER_TEMP/stream-video-offer-xcf"
+          rm -rf "$STAGE" "$ROOT/clients/apple/PunktfunkCore.xcframework"
+          mkdir -p "$STAGE/include"
+          {
+            echo "#define PUNKTFUNK_FEATURE_QUIC 1"
+            cat include/punktfunk_core.h
+          } > "$STAGE/include/punktfunk_core.h"
+          cp include/punktfunk_console.h "$STAGE/include/"
+          cat > "$STAGE/include/module.modulemap" <<'EOF'
+          module PunktfunkCore {
+              header "punktfunk_core.h"
+              header "punktfunk_console.h"
+              export *
+          }
+          EOF
+          xcodebuild -create-xcframework \
+            -library "$ROOT/target/debug/libpf_custom_ios_native.a" \
+            -headers "$STAGE/include" \
+            -output "$ROOT/clients/apple/PunktfunkCore.xcframework"
+          codesign --force --timestamp=none --sign - clients/apple/PunktfunkCore.xcframework
+          WORK="$RUNNER_TEMP/stream-video-offer-package"
+          rm -rf "$WORK"
+          mkdir -p "$WORK/Sources/StreamVideoOfferKit"
+          cp -R clients/apple "$WORK/apple"
+          cp custom/client-ios/App/StreamVideoOffer.swift custom/client-ios/Tests/StreamVideoOfferTests.swift \
+            "$WORK/Sources/StreamVideoOfferKit/"
+          cat > "$WORK/Package.swift" <<'EOF'
+          // swift-tools-version: 5.9
+          import PackageDescription
+
+          let package = Package(
+              name: "StreamVideoOfferKit",
+              platforms: [.macOS(.v14)],
+              dependencies: [.package(path: "apple")],
+              targets: [
+                  .executableTarget(
+                      name: "StreamVideoOfferKit",
+                      dependencies: [.product(name: "PunktfunkKit", package: "apple")],
+                      path: "Sources/StreamVideoOfferKit"
+                  ),
+              ]
+          )
+          EOF
+          cd "$WORK"
+          swift run -Xlinker -dead_strip
+          rm -rf "$ROOT/clients/apple/PunktfunkCore.xcframework"
       - name: Build unsigned sideloadable i(Pad)OS arm64 IPA
         env:
           PTF_VERSION: ${{ needs.meta.outputs.version }}
