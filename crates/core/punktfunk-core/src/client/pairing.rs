@@ -319,6 +319,36 @@ impl NativeClient {
         on_pending: Option<Arc<dyn Fn() + Send + Sync>>,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<[u8; 32]> {
+        Self::probe_access_route(
+            host,
+            port,
+            identity,
+            pin,
+            name,
+            timeout,
+            max_wire_mtu,
+            fail_fast_unpaired,
+            on_pending,
+            cancel,
+        )
+        .map(|(host_fingerprint, _)| host_fingerprint)
+    }
+
+    /// [`Self::probe_access`] with the authenticated connection's actual peer IP, so a
+    /// caller can classify the path without resolving the host again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn probe_access_route(
+        host: &str,
+        port: u16,
+        identity: (&str, &str),
+        pin: Option<[u8; 32]>,
+        name: &str,
+        timeout: Duration,
+        max_wire_mtu: Option<u16>,
+        fail_fast_unpaired: bool,
+        on_pending: Option<Arc<dyn Fn() + Send + Sync>>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<([u8; 32], std::net::IpAddr)> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -357,10 +387,11 @@ impl NativeClient {
                         }
                     })?;
                 let host_fp = observed.lock().unwrap().ok_or(PunktfunkError::Crypto)?;
+                let peer = conn.remote_address().ip();
                 match knock_once(&conn, name, None, fail_fast_unpaired, on_pending.as_deref()).await {
                     Ok(_) => {
                         conn.close(crate::quic::QUIT_CLOSE_CODE.into(), b"access probe");
-                        Ok(host_fp)
+                        Ok((host_fp, peer))
                     }
                     Err(e) => {
                         if conn.close_reason().is_none() {
@@ -368,7 +399,7 @@ impl NativeClient {
                                 .await;
                         }
                         if access_granted(&conn) {
-                            return Ok(host_fp);
+                            return Ok((host_fp, peer));
                         }
                         Err(match reject_from_close(&conn) {
                             Some((r, said)) => PunktfunkError::Rejected(r, said),

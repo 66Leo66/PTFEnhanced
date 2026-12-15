@@ -914,6 +914,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         val micEnabled = obj.optBoolean("mic_enabled", false)
         val statsHud = obj.optString("stats_hud", "off")
         val wireMtuCap = obj.optInt("wire_mtu_cap", 0)
+        val directLan = obj.optBoolean("direct_lan", false)
 
         stopSessionInputs()
         clipboardRequested = clipboardEnabled
@@ -964,8 +965,15 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 return@execute
             }
 
-            val offer = AndroidVideoDecoders.offer(DecodeNeed(reqW, reqH, desiredFps), hevc444)
-            if (hevc444 && !offer.hevc444) {
+            val offer = AndroidVideoDecoders.offer(
+                DecodeNeed(reqW, reqH, desiredFps),
+                hevc444,
+                directLan = directLan,
+                wireMtuCap = wireMtuCap,
+                bitrateKbps = bitrateKbps,
+                openMode = DecodeNeed(reqW, reqH, reqFps),
+            )
+            if (hevc444 && !offer.hevc444 && !offer.pyrowave) {
                 Log.i(
                     "PtfEnhanced",
                     "HEVC 4:4:4 requested, but no hardware HEVC 4:4:4 decoder is listed; using 4:2:0"
@@ -986,7 +994,10 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 if (offer.preferredCodec != 0) {
                     put("preferred_codec", offer.preferredCodec)
                 }
-                put("hevc_444", offer.hevc444)
+                put("hevc_444", offer.hevc444 || offer.pyrowave)
+                if (offer.pyrowaveBppX100 > 0) {
+                    put("pyrowave_bpp_x100", offer.pyrowaveBppX100)
+                }
                 put("ten_bit_sdr", offer.tenBitSdr)
                 put("multi_slice_ok", offer.multiSliceOk)
                 put("frame_parts_ok", offer.framePartsOk)

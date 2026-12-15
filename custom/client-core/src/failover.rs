@@ -109,6 +109,10 @@ pub struct PairResultInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProbedHost {
     pub host_fingerprint: [u8; 32],
+    /// The authenticated access probe's actual remote IP.
+    pub peer: std::net::IpAddr,
+    /// The probed route is a direct private/LAN path, not EasyTier, WAN, CGNAT or a tunnel.
+    pub direct_lan: bool,
 }
 
 /// Production [`HostDialer`] backed by `NativeClient::probe_access` so failover verifies
@@ -160,7 +164,7 @@ impl HostDialer for LiveNativeDialer {
         let max_wire_mtu = address
             .is_easytier()
             .then(|| settings.clamped_easytier_mtu());
-        let res = NativeClient::probe_access(
+        let res = NativeClient::probe_access_route(
             dial_host,
             dial_port,
             identity,
@@ -183,7 +187,14 @@ impl HostDialer for LiveNativeDialer {
         }
 
         match res {
-            Ok(host_fingerprint) => DialAttemptResult::Connected(ProbedHost { host_fingerprint }),
+            Ok((host_fingerprint, peer)) => {
+                let direct_lan = crate::direct_lan::classify_route(address, peer);
+                DialAttemptResult::Connected(ProbedHost {
+                    host_fingerprint,
+                    peer,
+                    direct_lan,
+                })
+            }
             Err(PunktfunkError::Rejected(RejectReason::AccessExpired, msg)) => {
                 DialAttemptResult::AuthRequired {
                     kind: AuthErrorKind::CredentialExpired,

@@ -1550,24 +1550,16 @@ pub fn render_stream_prefs_controls(
         ui,
         lang,
         "A",
-        tr(
-            lang,
-            "HEVC 4:4:4 (Sharp Office Text)",
-            "HEVC 4:4:4（办公文字锐利）",
-        ),
+        lang.message(pf_l10n::client::player_enable_444),
         &mut prefs.hevc_444,
     ) {
         changed = true;
     }
     ui.add(
         egui::Label::new(
-            RichText::new(tr(
-                lang,
-                "Codec Policy: Hardware HEVC / AV1 / H.264 (PyroWave never auto-selected on EasyTier or Auto bandwidth).",
-                "编码策略：优先硬件 HEVC / AV1 / H.264（EasyTier 或自动码率下不自动使用 PyroWave）。",
-            ))
-            .size(11.5)
-            .color(theme::TEXT_MUTED),
+            RichText::new(lang.message(pf_l10n::client::enhanced_codec_policy))
+                .size(11.5)
+                .color(theme::TEXT_MUTED),
         )
         .wrap(),
     );

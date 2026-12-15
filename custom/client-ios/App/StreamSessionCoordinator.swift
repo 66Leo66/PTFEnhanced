@@ -168,6 +168,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         let micEnabled = obj["mic_enabled"] as? Bool ?? false
         let statsHud = obj["stats_hud"] as? String ?? "off"
         let wireMtuCap = UInt16(obj["wire_mtu_cap"] as? Int ?? 0)
+        let directLan = obj["direct_lan"] as? Bool ?? false
 
         currentStatsTier = statsHud
         currentViewOnly = viewOnly
@@ -229,7 +230,9 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
                 base: baseEffective,
                 mode: (width, height, refresh.openHz),
                 displayHDR: displayHDR,
-                askHevc444: hevc444
+                askHevc444: hevc444,
+                directLan: directLan,
+                wireMtuCap: wireMtuCap
             )
             let offer = resolved.offer
             let result = Result {

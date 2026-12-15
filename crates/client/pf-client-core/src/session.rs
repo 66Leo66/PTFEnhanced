@@ -48,9 +48,9 @@ pub struct SessionParams {
     /// Soft `quic::CODEC_*` bit (`0` = auto). The host honors it when it can; the
     /// resolved codec drives the decoder.
     pub preferred_codec: u8,
-    /// `quic::CODEC_*` bits to drop from advertised decode caps. `0` ordinarily; a
-    /// [`SessionEvent::CodecFallback`] retry sets it. Codec is fixed at Welcome, so a
-    /// fresh Hello is the only lever.
+    /// `quic::CODEC_*` bits to drop from advertised decode caps. Set by initial client
+    /// policy (such as PyroWave exclusion) or a [`SessionEvent::CodecFallback`] retry.
+    /// Codec is fixed at Welcome, so a fresh Hello is the only lever.
     pub exclude_codecs: u8,
     /// Advertised `quic::VIDEO_CAP_*` bits, built by `video::video_caps_for`. The host
     /// still gates the upgrade behind `PUNKTFUNK_10BIT`.
@@ -625,11 +625,13 @@ struct ConnectPlan {
 
 fn connect_plan(params: &SessionParams) -> ConnectPlan {
     // `PUNKTFUNK_PREFER_PYROWAVE=1`: the host only ever picks PyroWave when the
-    // client names it as `preferred_codec`.
+    // client names it as `preferred_codec`. An explicit exclusion wins.
     #[allow(unused_mut)]
     let mut preferred = params.preferred_codec;
     #[cfg(all(any(target_os = "linux", windows), feature = "pyrowave"))]
-    if crate::env_on("PUNKTFUNK_PREFER_PYROWAVE") == Some(true) {
+    if crate::env_on("PUNKTFUNK_PREFER_PYROWAVE") == Some(true)
+        && params.exclude_codecs & punktfunk_core::quic::CODEC_PYROWAVE == 0
+    {
         if params.vulkan.as_ref().is_some_and(|v| v.pyrowave_decode) {
             preferred = punktfunk_core::quic::CODEC_PYROWAVE;
         } else {
@@ -666,7 +668,7 @@ fn connect_plan(params: &SessionParams) -> ConnectPlan {
         tracing::info!(
             excluded = params.exclude_codecs,
             advertising = advertised_codecs,
-            "retrying with reduced decode caps"
+            "codec exclusions applied"
         );
     }
     ConnectPlan {

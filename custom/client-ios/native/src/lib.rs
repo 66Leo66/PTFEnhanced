@@ -42,6 +42,7 @@ pub enum IosUiBridgeAction {
     LaunchStream {
         host_name: String,
         route_label: String,
+        direct_lan: bool,
         dial_host: String,
         dial_port: u16,
         fp_hex: String,
@@ -360,7 +361,15 @@ impl IosCustomRuntime {
 
     fn queue_launch(&mut self, spec: Launch) {
         let Launch {
-            host_name, route_label, dial_host, dial_port, fp_hex, prefs, wire_mtu_cap, ..
+            host_name,
+            route_label,
+            dial_host,
+            dial_port,
+            fp_hex,
+            prefs,
+            wire_mtu_cap,
+            direct_lan,
+            ..
         } = spec;
         let (cert_pem, key_pem) = self.store.identity_owned();
         let wire_policy = prefs.to_wire_policy();
@@ -372,6 +381,7 @@ impl IosCustomRuntime {
             .push(IosUiBridgeAction::LaunchStream {
                 host_name,
                 route_label,
+                direct_lan,
                 dial_host,
                 dial_port,
                 fp_hex,
@@ -1261,11 +1271,13 @@ mod tests {
                 ..StreamPrefs::default()
             },
             wire_mtu_cap: None,
+            direct_lan: true,
         });
         let pkt = rt.render_frame(2048, 1536, 2.0, 4096);
         let json = packet_actions_json(&pkt);
         assert!(json.contains("launch_stream"), "json={json}");
         assert!(json.contains("\"touch_mode\":\"trackpad\""), "json={json}");
+        assert!(json.contains("\"direct_lan\":true"), "json={json}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

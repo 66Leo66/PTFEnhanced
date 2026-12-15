@@ -311,6 +311,10 @@ pub const FEATURE_TOUCHPAD_TAPS: u32 = 46;
 pub const FEATURE_FAIL_FAST_AUTH: u32 = 47;
 /// Both ends: client may send [`MSG_STREAM_POLICY`] for live bandwidth, FPS cap, and DRS scale.
 pub const FEATURE_STREAM_POLICY: u32 = 48;
+/// Client: asks 4:4:4 for PyroWave alone, leaving
+/// [`VIDEO_CAP_444`](crate::quic::VIDEO_CAP_444) clear. A host grants 4:4:4 only when the
+/// client advertised and preferred PyroWave and PyroWave won.
+pub const FEATURE_PYROWAVE_444: u32 = 49;
 
 #[cfg(test)]
 mod tests {
@@ -359,6 +363,7 @@ mod tests {
         ("FEATURE_TOUCHPAD_TAPS", FEATURE_TOUCHPAD_TAPS),
         ("FEATURE_FAIL_FAST_AUTH", FEATURE_FAIL_FAST_AUTH),
         ("FEATURE_STREAM_POLICY", FEATURE_STREAM_POLICY),
+        ("FEATURE_PYROWAVE_444", FEATURE_PYROWAVE_444),
     ];
 
     /// Every close and stop code either wire uses: v1's live on, and v2 adds its own.
