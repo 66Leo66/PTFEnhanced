@@ -233,7 +233,7 @@ final class SessionPresenter {
 
     private var pump: StreamPump?
     var hasPresentedVideo: Bool {
-        if metalLayer != nil { return stage2?.hasPresentedVideo == true }
+        if let stage2 { return stage2.hasPresentedVideo }
         guard let baseLayer else { return false }
         if #available(iOS 17.4, tvOS 17.4, macOS 14.4, visionOS 1.1, *) {
             return baseLayer.isReadyForDisplay
@@ -374,6 +374,12 @@ final class SessionPresenter {
                     // A report queued before a restart must not rebuild the successor.
                     guard let self, let pipeline, self.stage2 === pipeline else { return }
                     self.rebuildPresentation()
+                }
+            }
+            pipeline.onCodecFamilyChange = { [weak self, weak pipeline] in
+                DispatchQueue.main.async {
+                    guard let self, let pipeline, self.stage2 === pipeline else { return }
+                    self.restartPresentation()
                 }
             }
             let metal = pipeline.layer

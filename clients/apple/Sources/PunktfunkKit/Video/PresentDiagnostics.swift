@@ -316,13 +316,25 @@ final class PresentDebugStats: @unchecked Sendable {
     private var decoded = 0, decodedRepeats = 0, shownRepeats = 0
     private var ok = 0, failed = 0, empty = 0, dropped = 0, gated = 0, noDrawable = 0
     private var maxRenderMs = 0.0
+    /// Grace period after the first submitted render before revealing the video surface when
+    /// the compositor never reports a non-zero `presentedTime` (e.g. a still login screen).
+    static let firstSubmitGrace: CFTimeInterval = 0.25
+    private var everPresented = false
+    private var firstRenderAt: CFTimeInterval?
+
     var hasPresentedVideo: Bool {
+        hasPresentedVideo(now: CACurrentMediaTime(), grace: Self.firstSubmitGrace)
+    }
+
+    func hasPresentedVideo(now: CFTimeInterval, grace: CFTimeInterval) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         #if targetEnvironment(simulator)
-        return ok > 0
+        return firstRenderAt != nil
         #else
-        return lastGlassNs > 0
+        if everPresented { return true }
+        guard let firstRenderAt else { return false }
+        return now - firstRenderAt >= grace
         #endif
     }
 
@@ -411,6 +423,7 @@ final class PresentDebugStats: @unchecked Sendable {
     func renderReturned(ok rendered: Bool, tookMs: Double) {
         lock.lock()
         if rendered {
+            if firstRenderAt == nil { firstRenderAt = CACurrentMediaTime() }
             ok += 1
             inFlight += 1
             maxInFlight = max(maxInFlight, inFlight)
@@ -431,6 +444,7 @@ final class PresentDebugStats: @unchecked Sendable {
         inFlight = max(0, inFlight - 1) // clamp: the handler can beat renderReturned's increment
         if isRepeat { shownRepeats += 1 }
         if let atNs {
+            everPresented = true
             if lastGlassNs > 0 {
                 let glassDeltaNs = atNs - lastGlassNs
                 glassDeltasMs.append(Double(glassDeltaNs) / 1e6)

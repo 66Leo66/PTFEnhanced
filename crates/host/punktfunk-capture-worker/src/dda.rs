@@ -633,7 +633,6 @@ fn capture_thread(
     let mut staging: Option<(u32, u32, ID3D11Texture2D)> = None;
     let mut patch_buf: Vec<u8> = Vec::new();
     let mut last_presence = Instant::now();
-    let mut logged_fmt_mismatch = false;
 
     while !shared.stop.load(Ordering::Acquire) {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -717,6 +716,7 @@ fn capture_thread(
 
         let mut dirty = false;
         let mut resized_to: Option<(u32, u32)> = None;
+        let mut format_mismatch = false;
         {
             let _guard = AcquiredFrame(&dupl);
             if info.LastPresentTime != 0
@@ -740,14 +740,14 @@ fn capture_thread(
                     unsafe { context.CopyResource(&surfaces.desktop, &tex) };
                     have_desktop = true;
                     dirty = true;
-                } else if td.Format != format && !logged_fmt_mismatch {
-                    logged_fmt_mismatch = true;
+                } else if td.Format != format {
                     tracing::warn!(
                         gdi = %gdi,
                         got = td.Format.0,
                         want = format.0,
-                        "DDA delivered unexpected surface format"
+                        "DDA surface format changed; signalling source gone for host rebuild"
                     );
+                    format_mismatch = true;
                 }
             }
             if want_cursor && info.LastMouseUpdateTime != 0 {
@@ -778,6 +778,11 @@ fn capture_thread(
                 }
                 dirty = true;
             }
+        }
+
+        if format_mismatch {
+            shared.mark_gone();
+            break;
         }
 
         if let Some((nw, nh)) = resized_to {

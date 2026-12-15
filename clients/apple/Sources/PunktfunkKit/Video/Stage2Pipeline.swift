@@ -1650,6 +1650,29 @@ private final class RecoveryReport: @unchecked Sendable {
     }
 }
 
+/// Hardware-only decode backstop (4:4:4, AV1). Requires sustained failures over the window
+/// so a multi-second silence gap (such as a Windows desktop switch) cannot trip on two frames.
+struct HardwareDecodeBackstop: Sendable {
+    static let durationNs: UInt64 = 3_000_000_000
+    static let minFailures = 3
+
+    private(set) var firstFailureNs: UInt64?
+    private(set) var failures = 0
+
+    mutating func reset() {
+        firstFailureNs = nil
+        failures = 0
+    }
+
+    mutating func noteFailure(nowNs: UInt64, hardwareOnly: Bool) -> Bool {
+        let sinceNs = firstFailureNs ?? nowNs
+        firstFailureNs = sinceNs
+        failures += 1
+        return hardwareOnly && failures >= Self.minFailures
+            && nowNs >= sinceNs && nowNs - sinceNs >= Self.durationNs
+    }
+}
+
 @MainActor
 public final class Stage2Pipeline {
     private let ring: FrameStore<ReadyFrame>
@@ -1723,6 +1746,9 @@ public final class Stage2Pipeline {
     /// thread, once per wedge. The owner's `WedgePolicy` picks the cure; the pipeline keeps a
     /// live link meanwhile and re-arms once a frame reaches glass. Set before `start`.
     public var onPresentWedged: (@Sendable () -> Void)?
+    /// Fired when a mid-stream format epoch switches between PyroWave and VideoToolbox codecs so
+    /// the presenter restarts with the matching pump without closing the connection. Set before `start`.
+    public var onCodecFamilyChange: (@Sendable () -> Void)?
 
     /// `endToEndMeter` records capture→on-glass per presented frame for the A/V sync loop; the
     /// overlay's stamps reach the core through the connection. Metering never gates the
@@ -1877,6 +1903,7 @@ public final class Stage2Pipeline {
         // stream is all-intra, and partial delivery puts a lossy frame on glass as localized
         // blur, not a freeze). The ready ring, render thread, pacing and meters are shared.
         let presenter = presenter
+        let onCodecFamilyChange = onCodecFamilyChange
         let thread =
             connection.videoCodec == .pyrowave
             ? Self.makePyroWavePump(
@@ -1884,14 +1911,16 @@ public final class Stage2Pipeline {
                 ring: ring, renderSignal: renderSignal,
                 device: presenter.metalDevice, queue: presenter.metalQueue,
                 hud: hud, stats: debugStats, cadence: cadence, rateHint: frameRateHint,
-                onFrame: onFrame, onSessionEnd: onSessionEnd, onDecodedSize: onDecodedSize,
+                onFrame: onFrame, onSessionEnd: onSessionEnd,
+                onCodecFamilyChange: onCodecFamilyChange, onDecodedSize: onDecodedSize,
                 frameHDR: frameHDR,
                 onHdrMeta: { [weak presenter] meta in presenter?.setHdrMeta(meta) },
                 screen: screen)
             : Self.makeVideoToolboxPump(
                 connection: connection, token: token, pumpStopped: pumpStopped,
                 decoder: decoder,
-                onFrame: onFrame, onSessionEnd: onSessionEnd, onDecodedSize: onDecodedSize,
+                onFrame: onFrame, onSessionEnd: onSessionEnd,
+                onCodecFamilyChange: onCodecFamilyChange, onDecodedSize: onDecodedSize,
                 onHdrMeta: { presenter.setHdrMeta($0) }, screen: screen)
         thread.name = "punktfunk-stage2-pump"
         thread.qualityOfService = .userInteractive
@@ -2660,6 +2689,7 @@ public final class Stage2Pipeline {
         decoder: VideoDecoder,
         onFrame: (@Sendable (AccessUnit) -> Void)?,
         onSessionEnd: (@Sendable () -> Void)?,
+        onCodecFamilyChange: (@Sendable () -> Void)?,
         onDecodedSize: (@Sendable (Int, Int) -> Void)?,
         onHdrMeta: @escaping @Sendable (PunktfunkConnection.HdrMeta) -> Void,
         screen: UInt8
@@ -2676,11 +2706,8 @@ public final class Stage2Pipeline {
                 connection.setAccessUnitMemory(pool)
             }
             defer { if lends { connection.releaseAccessUnitMemory(pool) } }
-            // Hardware-only backstop (4:4:4, AV1): 3 s in which every decode fails means this device
-            // can't decode the mode at all, e.g. past a resolution ceiling. End instead of looping on
-            // black. Timed, not counted: after a failure only IDRs reach the decoder.
             var hardwareOnly = connection.isChroma444 || connection.videoCodec == .av1
-            var failingSinceNs: UInt64?
+            var backstop = HardwareDecodeBackstop()
             // Every iteration drains its own autorelease pool: this thread has no runloop, so
             // autoreleased VT/CM temporaries would otherwise accumulate until session end.
             // `false` = session over — exit the loop (the closure can't `break` across itself).
@@ -2689,21 +2716,26 @@ public final class Stage2Pipeline {
                 alive = autoreleasepool { () -> Bool in
                     do {
                         // Background time is not failure time: the intake drains without decoding.
-                        if connection.isVideoDropped { failingSinceNs = nil }
+                        if connection.isVideoDropped { backstop.reset() }
                         // HDR mastering metadata (0xCE) goes to the presenter (→ CAEDRMetadata).
                         guard let ready = try intake.next(
                             onFrame: onFrame, onDecodedSize: onDecodedSize, onHdrMeta: onHdrMeta)
                         else { return true }
                         let au = ready.au
                         if ready.newFormat {
+                            let codec = connection.videoCodec
+                            if codec == .pyrowave {
+                                if !token.isStopped { onCodecFamilyChange?() }
+                                return false
+                            }
                             // Built for the format the connection reads now; the session the
                             // decoder held was the old one's.
                             decoder.setChroma444(connection.isChroma444)
-                            decoder.setCodec(connection.videoCodec)
+                            decoder.setCodec(codec)
                             decoder.setBitDepth(connection.bitDepth)
                             decoder.reset()
-                            hardwareOnly = connection.isChroma444 || connection.videoCodec == .av1
-                            failingSinceNs = nil
+                            hardwareOnly = connection.isChroma444 || codec == .av1
+                            backstop.reset()
                         }
                         // A delta between a loss and its re-anchor references the lost picture. Fed
                         // to VideoToolbox it poisons the session — every later non-IDR AU, the anchor
@@ -2716,16 +2748,14 @@ public final class Stage2Pipeline {
                             decoder.accessUnitMemory = pool
                         }
                         if decoder.decode(au: au, format: f) {
-                            failingSinceNs = nil
+                            backstop.reset()
                         } else {
                             // Submit/decoder error: drop the session and re-gate on the next IDR's
                             // in-band parameter sets (a delta frame can't recover) and keep asking.
                             decoder.reset()
                             intake.requireIDR()
                             let nowNs = DispatchTime.now().uptimeNanoseconds
-                            let sinceNs = failingSinceNs ?? nowNs
-                            failingSinceNs = sinceNs
-                            if hardwareOnly, nowNs - sinceNs >= 3_000_000_000 {
+                            if backstop.noteFailure(nowNs: nowNs, hardwareOnly: hardwareOnly) {
                                 if !token.isStopped { onSessionEnd?() }
                                 return false
                             }
@@ -2753,6 +2783,7 @@ public final class Stage2Pipeline {
         hud: HudSink, stats: PresentDebugStats, cadence: CadenceClock?, rateHint: FrameRateHint,
         onFrame: (@Sendable (AccessUnit) -> Void)?,
         onSessionEnd: (@Sendable () -> Void)?,
+        onCodecFamilyChange: (@Sendable () -> Void)?,
         onDecodedSize: (@Sendable (Int, Int) -> Void)?,
         frameHDR: FrameHDRReporter,
         onHdrMeta: (@Sendable (PunktfunkConnection.HdrMeta) -> Void)?,
@@ -2779,12 +2810,13 @@ public final class Stage2Pipeline {
                 capacity: WaveletAccessUnitPool.capacity(
                     width: Int(mode.width), height: Int(mode.height),
                     chroma444: connection.isChroma444))
+            var decoderTenBit = connection.bitDepth >= 10
             // Compiles the two compute kernels on the session's first frames' thread — ~tens of
             // ms, once per session. Failure = this device can't run the negotiated codec (the
             // advertisement probe should have prevented this); end the session cleanly.
             // Ring past the store: its queued frames, the render thread's, a put-back, the decode.
-            guard let firstPool, let decoder = MetalWaveletDecoder(
-                device: device, queue: queue, tenBit: connection.bitDepth >= 10,
+            guard let firstPool, var decoder = MetalWaveletDecoder(
+                device: device, queue: queue, tenBit: decoderTenBit,
                 ringDepth: max(4, ring.capacity + 3), pool: firstPool)
             else {
                 if !token.isStopped { onSessionEnd?() }
@@ -2817,6 +2849,25 @@ public final class Stage2Pipeline {
                         }
                         guard let au = try pull() else { return true }
                         onFrame?(au)
+                        if au.newFormat {
+                            if connection.videoCodec != .pyrowave {
+                                connection.requestKeyframe()
+                                if !token.isStopped { onCodecFamilyChange?() }
+                                return false
+                            }
+                            let wantTenBit = connection.bitDepth >= 10
+                            if wantTenBit != decoderTenBit {
+                                guard let rebuilt = MetalWaveletDecoder(
+                                    device: device, queue: queue, tenBit: wantTenBit,
+                                    ringDepth: max(4, ring.capacity + 3), pool: pool)
+                                else {
+                                    if !token.isStopped { onSessionEnd?() }
+                                    return false
+                                }
+                                decoder = rebuilt
+                                decoderTenBit = wantTenBit
+                            }
+                        }
                         if let newest = newestIndex,
                            Int32(bitPattern: au.frameIndex &- newest) <= 0 {
                             return true // stale (or duplicate) frame — skip

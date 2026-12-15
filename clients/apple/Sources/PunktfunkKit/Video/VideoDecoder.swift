@@ -164,10 +164,13 @@ public final class VideoDecoder: @unchecked Sendable {
         let needsNew: Bool = {
             guard let session, let format else { return true }
             if CMFormatDescriptionEqual(format, otherFormatDescription: newFormat) { return false }
-            // The output pixel format is chosen from the format's HDR-ness at session creation, so
-            // an SDR→HDR flip the live session would otherwise "accept" must still rebuild — it
-            // would keep emitting 8-bit NV12 for a PQ stream and the presenter would stay SDR.
+            // Output pixel format follows HDR and bit depth at session creation, so a flip must rebuild.
             if Self.isHDRFormat(newFormat) != Self.isHDRFormat(format) { return true }
+            if Self.isTenBitFormat(newFormat, fallbackBitDepth: bitDepth)
+                != Self.isTenBitFormat(format, fallbackBitDepth: bitDepth)
+            {
+                return true
+            }
             // A new desc that the live session can still accept (rare for HEVC) avoids a rebuild.
             return !VTDecompressionSessionCanAcceptFormatDescription(session, formatDescription: newFormat)
         }()
@@ -260,6 +263,17 @@ public final class VideoDecoder: @unchecked Sendable {
             || CFEqual(s, kCVImageBufferTransferFunction_ITU_R_2100_HLG)
     }
 
+    /// True when `format` decodes as 10-bit. Uses the bitstream's `BitsPerComponent` extension
+    /// when present so an 8↔10-bit transition matches the actual NAL units even before config sync.
+    static func isTenBitFormat(_ format: CMVideoFormatDescription, fallbackBitDepth: UInt8) -> Bool {
+        if let bits = CMFormatDescriptionGetExtension(
+            format, extensionKey: kCMFormatDescriptionExtension_BitsPerComponent
+        ) as? NSNumber, bits.intValue >= 8 {
+            return bits.intValue >= 10
+        }
+        return isHDRFormat(format) || fallbackBitDepth >= 10
+    }
+
     /// Replace the session for `newFormat` while `lock` is held.
     ///
     /// Chroma and HDR signaling choose the biplanar output format. Every output is both Metal-
@@ -280,7 +294,7 @@ public final class VideoDecoder: @unchecked Sendable {
         // plane 0 = luma, plane 1 = interleaved chroma uniformly — 4:4:4 just delivers a full-size
         // chroma plane. Depth is its own axis: HDR is always 10-bit, and a 10-bit SDR session
         // (Main10 under BT.709) takes the same P010 / `x444` buffer without being HDR.
-        let tenBit = Self.isHDRFormat(newFormat) || bitDepth >= 10
+        let tenBit = Self.isTenBitFormat(newFormat, fallbackBitDepth: bitDepth)
         let pixelFormat: OSType = {
             switch (chroma444, tenBit) {
             case (false, false): return kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange // NV12

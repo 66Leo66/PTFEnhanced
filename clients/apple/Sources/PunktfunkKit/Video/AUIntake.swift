@@ -36,6 +36,8 @@ struct AUIntake {
     private var unrecoverableSince: Date?
     /// When the current wait for parameter sets began, for the resume log.
     private var awaitingSince = Date.distantPast
+    /// Latches `au.newFormat` across any unadmitted AU so the sink still rebuilds on the next one.
+    private var pendingNewFormat = false
 
     init(connection: PunktfunkConnection, screen: UInt8 = 0) {
         self.connection = connection
@@ -83,6 +85,7 @@ struct AUIntake {
         if au.newFormat {
             // The old codec's parameter sets and reference state end here: wait for this
             // format's own IDR, which this AU usually is.
+            pendingNewFormat = true
             concealer = connection.videoCodec == .hevc ? HevcConcealer() : nil
             av1Concealer = connection.videoCodec == .av1 ? Av1Concealer() : nil
             announceWaveHeals()
@@ -93,6 +96,8 @@ struct AUIntake {
             )
         }
         if !arrival.admit { return nil }
+        let newFormat = pendingNewFormat
+        pendingNewFormat = false
         let concealed: AUPumpState.Concealment
         if let av1Concealer {
             concealed = av1Concealer.verdict(au.data, flags: au.flags)
@@ -132,7 +137,7 @@ struct AUIntake {
                 "video: received AUs but no decodable format (missing/unparsed parameter sets) — requesting an IDR until one seeds it"
             )
         }
-        return Intake(au: au, step: step, idr: idrFormat != nil, newFormat: au.newFormat)
+        return Intake(au: au, step: step, idr: idrFormat != nil, newFormat: newFormat)
     }
 
     /// A further screen's AU. Its lane hands out whole frames from a keyframe on, so there is no
