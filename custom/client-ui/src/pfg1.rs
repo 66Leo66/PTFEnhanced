@@ -12,6 +12,7 @@ pub const PFG1_MAGIC: u32 = 0x3147_4650;
 pub const FLAG_WANTS_KEYBOARD: u32 = 1 << 0;
 pub const FLAG_IN_STREAM: u32 = 1 << 1;
 pub const FLAG_SIDEBAR_OPEN: u32 = 1 << 2;
+pub const FLAG_CONNECTING: u32 = 1 << 3;
 
 struct StoredTex {
     w: usize,

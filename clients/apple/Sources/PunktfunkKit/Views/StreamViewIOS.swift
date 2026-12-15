@@ -314,6 +314,21 @@ public final class StreamViewController: StreamViewControllerBase {
         }
     }
 
+    /// Hide the local iOS cursor over the stream whenever input is captured and the overlay is
+    /// closed, including absolute desktop mode where pointer lock is inactive.
+    public var hidesSystemPointerWhileCaptured = false {
+        didSet {
+            guard hidesSystemPointerWhileCaptured != oldValue, isViewLoaded else { return }
+            pointerInteraction?.invalidate()
+        }
+    }
+
+    /// Re-evaluate local cursor visibility (e.g. after a connecting overlay dismisses).
+    public func invalidatePointerStyle() {
+        guard isViewLoaded else { return }
+        pointerInteraction?.invalidate()
+    }
+
     /// True once the active presenter has a video picture to reveal.
     public var hasPresentedVideo: Bool { presenter.hasPresentedVideo }
 
@@ -410,6 +425,10 @@ public final class StreamViewController: StreamViewControllerBase {
         pointerLock.prefersLocked(wanted: wantsPointerLock)
     }
     public override var prefersHomeIndicatorAutoHidden: Bool { true }
+    #if os(iOS)
+    public override var prefersStatusBarHidden: Bool { true }
+    public override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .all }
+    #endif
 
     // NOTE: we deliberately do NOT override `childViewControllerForPointerLock`. The default
     // returns nil, which tells the system to use THIS controller's own `prefersPointerLocked` —
@@ -1513,10 +1532,11 @@ extension StreamViewController: UIPointerInteractionDelegate {
     public func pointerInteraction(
         _ interaction: UIPointerInteraction, styleFor region: UIPointerRegion
     ) -> UIPointerStyle? {
-        // Hide the local cursor only while the scene is actually pointer-LOCKED — the host draws
-        // its own from GCMouse deltas. Unlocked, it stays visible so the user can aim; the pointer
-        // forwards as an absolute position and both cursors track together.
-        captured && pointerLockEngaged() == true ? .hidden() : nil
+        // Hide the local cursor while the host renders its own pointer over the active stream.
+        let hide = hidesSystemPointerWhileCaptured
+            ? captured && !ringHoldsPointer
+            : captured && pointerLockEngaged() == true
+        return hide ? .hidden() : nil
     }
 }
 #endif

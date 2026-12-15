@@ -12,6 +12,10 @@ final class RootContainerViewController: UIViewController {
 
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .all }
+    override var childForStatusBarHidden: UIViewController? { nil }
+    override var childForHomeIndicatorAutoHidden: UIViewController? { nil }
+    override var childForScreenEdgesDeferringSystemGestures: UIViewController? { nil }
 
     override var childViewControllerForPointerLock: UIViewController? {
         coordinator?.activeStreamController
@@ -69,6 +73,11 @@ final class RootContainerViewController: UIViewController {
         )
     }
 
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        refreshSystemChrome()
+    }
+
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
         pushSafeInsets()
@@ -89,6 +98,7 @@ final class RootContainerViewController: UIViewController {
             child.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
         ])
         child.didMove(toParent: self)
+        refreshSystemChrome()
         setNeedsUpdateOfPrefersPointerLocked()
     }
 
@@ -96,7 +106,14 @@ final class RootContainerViewController: UIViewController {
         child.willMove(toParent: nil)
         child.view.removeFromSuperview()
         child.removeFromParent()
+        refreshSystemChrome()
         setNeedsUpdateOfPrefersPointerLocked()
+    }
+
+    private func refreshSystemChrome() {
+        setNeedsStatusBarAppearanceUpdate()
+        setNeedsUpdateOfHomeIndicatorAutoHidden()
+        setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
     }
 
     // MARK: - Rust Runtime & CoreText System CJK Font Discovery

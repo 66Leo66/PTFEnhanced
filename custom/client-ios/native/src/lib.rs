@@ -17,8 +17,8 @@ use pf_custom_client_core::{
     MouseMode, ResolutionPref, StatsHudMode,
 };
 use pf_custom_client_ui::pfg1::{
-    compute_repaint_delay_ms, encode_packet, TextureMirror, FLAG_IN_STREAM, FLAG_SIDEBAR_OPEN,
-    FLAG_WANTS_KEYBOARD, PFG1_MAGIC,
+    compute_repaint_delay_ms, encode_packet, TextureMirror, FLAG_CONNECTING, FLAG_IN_STREAM,
+    FLAG_SIDEBAR_OPEN, FLAG_WANTS_KEYBOARD, PFG1_MAGIC,
 };
 use pf_custom_client_ui::{
     apply_mobile_metrics, apply_ptfenhanced_theme, fonts, render_ui, AppUiState,
@@ -211,13 +211,15 @@ impl IosCustomRuntime {
             }
             return true;
         }
-        let halo = if is_mouse { 4.0 } else { 12.0 };
+        if is_mouse {
+            return false;
+        }
         let overlay = &self.ui_state.overlay;
         let rect = overlay.last_dock_rect.unwrap_or_else(|| {
             let (w, h) = self.last_screen_pt;
             overlay.dock_rect(egui::vec2(w, h), self.ui_state.safe_insets)
         });
-        rect.expand(halo).contains(pos)
+        rect.expand(12.0).contains(pos)
     }
 
     pub fn push_touch(
@@ -530,6 +532,9 @@ impl IosCustomRuntime {
         }
         if self.ui_state.overlay.sidebar_open {
             flags |= FLAG_SIDEBAR_OPEN;
+        }
+        if self.ui_state.overlay.connecting_stage.is_some() {
+            flags |= FLAG_CONNECTING;
         }
 
         encode_packet(
@@ -1211,6 +1216,13 @@ mod tests {
             rt.last_screen_pt
         );
         assert!(!rt.overlay_consumes_pointer(512.0, 384.0, true));
+        let dock = rt
+            .ui_state
+            .overlay
+            .last_dock_rect
+            .expect("dock pill rect recorded");
+        assert!(rt.overlay_consumes_pointer(dock.center().x, dock.center().y, false));
+        assert!(!rt.overlay_consumes_pointer(dock.center().x, dock.center().y, true));
 
         assert!(rt.toggle_sidebar());
         let pkt3 = rt.render_frame(2048, 1536, 2.0, 4096);

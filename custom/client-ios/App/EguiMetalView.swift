@@ -26,6 +26,7 @@ final class EguiMetalView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     private var lastWantsKeyboard = false
     private var lastInStream = false
     private(set) var sidebarOpen = false
+    private var connectingOverlay = false
     private var primaryTouchId: ObjectIdentifier?
 
     override class var layerClass: AnyClass { CAMetalLayer.self }
@@ -187,8 +188,8 @@ final class EguiMetalView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
                 // Hover and gesture hit tests carry no touches, but they come from a pointer.
                 return lastInStream
             }
-            // Hit-testing can run before UIKit attaches the active touches to the event.
-            // No touch list usually means a finger; treat it as touch input.
+            // Mouse clicks carry a non-empty buttonMask even before UIKit attaches active touches.
+            if !event.buttonMask.isEmpty { return true }
             guard let touches = event.allTouches, !touches.isEmpty else { return false }
             return touches.contains { $0.type == .indirectPointer }
         }()
@@ -219,6 +220,9 @@ final class EguiMetalView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             let oid = ObjectIdentifier(touch)
             let isIndirect = touch.type == .indirectPointer
             if isIndirect {
+                if lastInStream && !sidebarOpen && !connectingOverlay {
+                    continue
+                }
                 switch phase {
                 case PF_CUSTOM_IOS_TOUCH_START:
                     pf_custom_ios_push_pointer_button(0, true, Float(loc.x), Float(loc.y))
@@ -246,6 +250,7 @@ final class EguiMetalView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     }
 
     @objc private func handleHover(_ g: UIHoverGestureRecognizer) {
+        if lastInStream && !sidebarOpen && !connectingOverlay { return }
         let loc = g.location(in: self)
         pf_custom_ios_push_pointer_move(Float(loc.x), Float(loc.y))
         requestRedraw()
@@ -402,6 +407,7 @@ final class EguiMetalView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 
         lastInStream = (flags & UInt32(PF_CUSTOM_IOS_FLAG_IN_STREAM)) != 0
         sidebarOpen = (flags & UInt32(PF_CUSTOM_IOS_FLAG_SIDEBAR_OPEN)) != 0
+        connectingOverlay = (flags & UInt32(PF_CUSTOM_IOS_FLAG_CONNECTING)) != 0
         let wantsKeyboard = (flags & UInt32(PF_CUSTOM_IOS_FLAG_WANTS_KEYBOARD)) != 0
 
         // 1. Apply texture uploads.

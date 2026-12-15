@@ -331,6 +331,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         let svc = StreamViewController()
         svc.captureEnabled = !currentViewOnly
         svc.pointerCaptureOverride = gameCapture
+        svc.hidesSystemPointerWhileCaptured = true
         streamVC = svc
         hostVC?.mountStreamController(svc)
 
@@ -388,6 +389,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
             firstFrameSeen = true
             pf_custom_ios_set_stream_stage(0)
             eguiView?.requestRedraw()
+            streamVC.invalidatePointerStyle()
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in

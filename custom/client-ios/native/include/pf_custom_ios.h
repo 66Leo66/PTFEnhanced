@@ -14,6 +14,7 @@ extern "C" {
 #define PF_CUSTOM_IOS_FLAG_WANTS_KEYBOARD (1u << 0)
 #define PF_CUSTOM_IOS_FLAG_IN_STREAM (1u << 1)
 #define PF_CUSTOM_IOS_FLAG_SIDEBAR_OPEN (1u << 2)
+#define PF_CUSTOM_IOS_FLAG_CONNECTING (1u << 3)
 
 // Touch phase codes for pf_custom_ios_push_touch.
 #define PF_CUSTOM_IOS_TOUCH_START 0
