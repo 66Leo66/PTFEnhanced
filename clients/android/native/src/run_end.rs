@@ -71,15 +71,17 @@ pub(crate) fn after_failure(
 }
 
 /// Fast escalation when a decoder silently consumes AUs without ever emitting a frame: jump
-/// straight to `bottom` once to rule out reader and vendor keys, then give up on the codec if
-/// the keyless surface rung also yields nothing.
+/// straight to `bottom` once on a clean run at an unproven floor to rule out reader and vendor
+/// keys, then give up on the codec if the keyless surface rung also yields nothing. A
+/// loss-tainted run or an already-proven floor never moves the floor.
 pub(crate) fn after_silent_drop(
     barren: &mut u32,
     floor: &mut RungFloor,
     bottom: usize,
+    clean: bool,
 ) -> Retry {
     *barren += 1;
-    if floor.rung() < bottom {
+    if clean && !floor.proven() && floor.rung() < bottom {
         *floor = RungFloor::starting_at(bottom);
         return Retry::Rebuild { stepped_down: true };
     }
@@ -95,8 +97,7 @@ pub(crate) fn after_silent_drop(
 #[cfg(test)]
 mod tests {
     use super::{
-        after_failure, after_silent_drop, ending, Ending, Retry, BARREN_FRAMES,
-        MAX_BARREN_REBUILDS,
+        after_failure, after_silent_drop, ending, Ending, Retry, BARREN_FRAMES, MAX_BARREN_REBUILDS,
     };
     use crate::input_stall::{RungFloor, SETTLED_FRAMES};
 
@@ -140,22 +141,68 @@ mod tests {
         let mut barren = 0;
         let mut floor = RungFloor::default();
         assert_eq!(
-            after_silent_drop(&mut barren, &mut floor, 4),
+            after_silent_drop(&mut barren, &mut floor, 4, true),
             Retry::Rebuild { stepped_down: true }
         );
         assert_eq!(floor.rung(), 4);
-        assert_eq!(after_silent_drop(&mut barren, &mut floor, 4), Retry::GiveUp);
+        assert_eq!(
+            after_silent_drop(&mut barren, &mut floor, 4, true),
+            Retry::GiveUp
+        );
 
         // Starting on the bottom rung still gets one rebuild before giving up.
         let mut barren = 0;
         let mut floor = RungFloor::starting_at(4);
         assert_eq!(
-            after_silent_drop(&mut barren, &mut floor, 4),
+            after_silent_drop(&mut barren, &mut floor, 4, true),
             Retry::Rebuild {
                 stepped_down: false
             }
         );
-        assert_eq!(after_silent_drop(&mut barren, &mut floor, 4), Retry::GiveUp);
+        assert_eq!(
+            after_silent_drop(&mut barren, &mut floor, 4, true),
+            Retry::GiveUp
+        );
+    }
+
+    /// A silent drop on a loss-tainted run says nothing about the rung: the floor stays put.
+    #[test]
+    fn unclean_silent_drop_never_moves_the_floor() {
+        let mut barren = 0;
+        let mut floor = RungFloor::default();
+        assert_eq!(
+            after_silent_drop(&mut barren, &mut floor, 4, false),
+            Retry::Rebuild {
+                stepped_down: false
+            }
+        );
+        assert_eq!(floor.rung(), 0);
+        assert_eq!(
+            after_silent_drop(&mut barren, &mut floor, 4, false),
+            Retry::GiveUp
+        );
+        assert_eq!(floor.rung(), 0);
+    }
+
+    /// A rung that once settled keeps its place through a clean silent drop.
+    #[test]
+    fn a_proven_floor_is_not_demoted_by_silent_drop() {
+        let mut floor = RungFloor::default();
+        assert!(!floor.note_failed(SETTLED_FRAMES, true, Some(1)));
+        assert!(floor.proven());
+        let mut barren = 0;
+        assert_eq!(
+            after_silent_drop(&mut barren, &mut floor, 4, true),
+            Retry::Rebuild {
+                stepped_down: false
+            }
+        );
+        assert_eq!(floor.rung(), 0);
+        assert_eq!(
+            after_silent_drop(&mut barren, &mut floor, 4, true),
+            Retry::GiveUp
+        );
+        assert_eq!(floor.rung(), 0);
     }
 
     #[test]

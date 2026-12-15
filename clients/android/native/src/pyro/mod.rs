@@ -451,6 +451,7 @@ mod imp {
             if !shown {
                 continue; // swapchain was out of date; it has been rebuilt
             }
+            stats.note_submitted();
             if !hint_tried {
                 hint_tried = true;
                 hint = crate::decode::start_hint(client, mode.refresh_hz, opts.low_latency_mode);
