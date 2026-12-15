@@ -106,6 +106,40 @@ impl NoOutput {
     }
 }
 
+/// Consecutive [`NoOutput`] windows with AUs fed to the codec and zero frames rendered before
+/// treating the decoder as silently dropping an unsupported stream (4 × 500 ms = 2 s).
+pub(crate) const SILENT_DROP_WINDOWS: u32 = 4;
+
+/// Trips when a fresh decoder keeps consuming AUs across [`SILENT_DROP_WINDOWS`] barren windows
+/// without emitting a single frame. Input slots keep returning, so [`InputStall`] and
+/// [`OutputSilence`] never trip.
+#[derive(Default)]
+pub(crate) struct SilentDrop {
+    windows: u32,
+    fed_at_trip: u64,
+}
+
+impl SilentDrop {
+    /// One pass after [`NoOutput::poll`]. Resets once any frame renders or when a barren window
+    /// fed no new AUs (for example, withheld frames awaiting an opening IDR after packet loss).
+    pub(crate) fn poll(&mut self, fed: u64, rendered: u64, no_output: bool) -> bool {
+        if rendered > 0 {
+            self.windows = 0;
+            return false;
+        }
+        if !no_output {
+            return false;
+        }
+        if fed <= self.fed_at_trip {
+            self.windows = 0;
+            return false;
+        }
+        self.fed_at_trip = fed;
+        self.windows += 1;
+        self.windows >= SILENT_DROP_WINDOWS
+    }
+}
+
 /// Frames a decoder shows before its rung counts as working on this device. Five seconds
 /// at 60 Hz: a configuration that stops its decoder does so within a few dozen frames,
 /// the pool's worth; one that ran five seconds works.
@@ -177,8 +211,8 @@ impl RungFloor {
 #[cfg(test)]
 mod tests {
     use super::{
-        rung_after_failure, InputStall, NoOutput, OutputSilence, RungFloor, INPUT_STALL_PATIENCE,
-        NO_OUTPUT_PATIENCE, SETTLED_FRAMES,
+        rung_after_failure, InputStall, NoOutput, OutputSilence, RungFloor, SilentDrop,
+        INPUT_STALL_PATIENCE, NO_OUTPUT_PATIENCE, SETTLED_FRAMES, SILENT_DROP_WINDOWS,
     };
     use std::time::{Duration, Instant};
 
@@ -372,6 +406,33 @@ mod tests {
             "640 ms of withheld AUs trips the 500 ms window once"
         );
         assert_eq!(fed_only_trips, 0);
+    }
+
+    #[test]
+    fn silent_drop_trips_only_when_fresh_codec_consumes_aus_with_zero_output() {
+        let mut d = SilentDrop::default();
+        // Withheld AUs never enter MediaCodec (fed stays 0), so loss before an IDR never trips.
+        for _ in 0..10 {
+            assert!(!d.poll(0, 0, true));
+        }
+        // Continuous feeds with zero outputs trip on the SILENT_DROP_WINDOWS-th barren window.
+        for i in 1..SILENT_DROP_WINDOWS {
+            assert!(!d.poll(u64::from(i) * 10, 0, true));
+        }
+        assert!(d.poll(u64::from(SILENT_DROP_WINDOWS) * 10, 0, true));
+        // Once any frame renders, mid-stream stalls never trigger silent-drop escalation.
+        for i in 1..=10 {
+            assert!(!d.poll(100 + i * 10, 1, true));
+        }
+        // A barren window with no new AUs fed breaks the streak.
+        let mut d = SilentDrop::default();
+        assert!(!d.poll(10, 0, true));
+        assert!(!d.poll(20, 0, true));
+        assert!(!d.poll(20, 0, true));
+        assert!(!d.poll(30, 0, true));
+        assert!(!d.poll(40, 0, true));
+        assert!(!d.poll(50, 0, true));
+        assert!(d.poll(60, 0, true));
     }
 
     #[test]

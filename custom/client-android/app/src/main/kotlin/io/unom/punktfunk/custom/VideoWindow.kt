@@ -44,3 +44,53 @@ internal fun FloatArray.toVideoWindow(decodedWidth: Int, modeWidth: Int): VideoW
         noOutput = received > 0f && output == 0f,
     )
 }
+
+/**
+ * Throttles telemetry drains to 1 s during the 150 ms first-frame poll loop and holds the
+ * receiving-data state across brief gaps so the connecting card does not flicker.
+ */
+internal class FirstFrameTelemetryGate(
+    private val pollIntervalMs: Long = 1_000L,
+    private val receivingHoldMs: Long = 2_000L,
+) {
+    private var lastDrainMs: Long = Long.MIN_VALUE
+    private var lastReceivingMs: Long = Long.MIN_VALUE
+    private var lastReceivingMbps: Float = 0f
+
+    fun reset() {
+        lastDrainMs = Long.MIN_VALUE
+        lastReceivingMs = Long.MIN_VALUE
+        lastReceivingMbps = 0f
+    }
+
+    fun shouldDrain(awaitingFirstFrame: Boolean, nowMs: Long): Boolean {
+        if (!awaitingFirstFrame) {
+            lastDrainMs = nowMs
+            return true
+        }
+        if (lastDrainMs != Long.MIN_VALUE && nowMs - lastDrainMs < pollIntervalMs) {
+            return false
+        }
+        lastDrainMs = nowMs
+        return true
+    }
+
+    fun stabilize(window: VideoWindow, awaitingFirstFrame: Boolean, nowMs: Long): VideoWindow {
+        if (!awaitingFirstFrame) {
+            lastReceivingMs = Long.MIN_VALUE
+            lastReceivingMbps = 0f
+            return window
+        }
+        if (window.mbps > 0f) {
+            lastReceivingMs = nowMs
+            lastReceivingMbps = window.mbps
+            return window
+        }
+        if (lastReceivingMs != Long.MIN_VALUE && nowMs - lastReceivingMs < receivingHoldMs) {
+            return window.copy(mbps = lastReceivingMbps)
+        }
+        lastReceivingMs = Long.MIN_VALUE
+        lastReceivingMbps = 0f
+        return window
+    }
+}

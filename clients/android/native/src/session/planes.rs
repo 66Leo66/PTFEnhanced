@@ -70,6 +70,8 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeStartVideo(
                 super::pack_surface_size(surface_w, surface_h),
                 std::sync::atomic::Ordering::Relaxed,
             );
+            h.video_failed
+                .store(false, std::sync::atomic::Ordering::Release);
             let opts = crate::decode::DecodeOptions {
                 decoder_name: decoder,
                 decoder_mime: crate::decode::codec_mime(client.video_format().codec),
@@ -92,6 +94,7 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeStartVideo(
                 restart: h
                     .video_started
                     .swap(true, std::sync::atomic::Ordering::Relaxed),
+                video_failed: h.video_failed.clone(),
             };
             match VideoThread::spawn("pf-decode", move |sd| {
                 crate::decode::run(client, window, sd, st, opts)
@@ -346,6 +349,21 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeStopVideo(
         if let Some(h) = SESSIONS.get(handle) {
             h.video.stop();
         }
+    })
+}
+
+/// `NativeBridge.nativeVideoFailed(handle): Boolean` — true after the video lane gave up
+/// unrecoverably while the session stayed open. False on a `0` or closed handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeVideoFailed(
+    _env: EnvUnowned,
+    _this: JObject,
+    handle: jlong,
+) -> jboolean {
+    jni_guard(false, || {
+        SESSIONS
+            .get(handle)
+            .is_some_and(|h| h.video_failed.load(std::sync::atomic::Ordering::Acquire))
     })
 }
 

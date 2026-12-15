@@ -46,9 +46,12 @@ object NativeBridge {
     )
 
     external fun nativeVideoReady(handle: Long): Boolean
+    external fun nativeVideoFailed(handle: Long): Boolean
     external fun nativeVideoSize(handle: Long): IntArray?
     external fun nativeVideoDecodedSize(handle: Long): IntArray?
+    external fun nativeVideoMime(handle: Long): String
     external fun nativeVideoCodecLabel(handle: Long): String
+    external fun nativePyrowaveCapable(): Boolean
     external fun nativeVideoSourceCrop(handle: Long, left: Float, top: Float, right: Float, bottom: Float)
     external fun nativeVideoSurfaceSize(handle: Long, width: Int, height: Int)
     external fun nativeVideoDrain(handle: Long, on: Boolean)

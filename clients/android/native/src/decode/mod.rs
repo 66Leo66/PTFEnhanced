@@ -91,8 +91,7 @@ impl Backstops {
     /// One pass. `handled` = running total of AUs fed to the codec or withheld from it;
     /// `had_output` = the decoder produced this pass; `au_parked` = an AU is waiting for an
     /// input slot; `losses` = drops this pass that are a loss in their own right (a parked-AU
-    /// overflow). A decoder that owes output with no loss this pass reports starved, which the
-    /// bitrate controller does not judge.
+    /// overflow). Returns `true` when [`NoOutput`] tripped this pass.
     pub(super) fn poll(
         &mut self,
         client: &NativeClient,
@@ -100,7 +99,7 @@ impl Backstops {
         had_output: bool,
         au_parked: bool,
         losses: u64,
-    ) {
+    ) -> bool {
         let now = Instant::now();
         // Frozen with the ask, so the concealment a re-anchoring decoder emits stays off the glass.
         let starved = self.no_output.poll(handled, had_output, now);
@@ -124,6 +123,7 @@ impl Backstops {
             self.last_no_video_req = Some(now);
             let _ = client.request_keyframe();
         }
+        starved
     }
 }
 
@@ -188,6 +188,8 @@ pub(crate) struct DecodeOptions {
     /// Not the session's first video start: the stream is mid-flight, so the fresh decoder
     /// holds no reference picture the next P-frames lean on.
     pub restart: bool,
+    /// Set when the video lane gives up unrecoverably so Kotlin can end the modal cleanly.
+    pub video_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl DecodeOptions {
