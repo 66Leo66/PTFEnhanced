@@ -21,7 +21,8 @@ use super::{ClosedWindow, Driver, DriverConfig, ProbeReport, Tick, WindowRecord}
 use crate::quic::{AckReason, HostLink, HostTiming, LinkFacts};
 use std::time::Instant;
 
-/// What the session negotiated. None of it changes until the session ends.
+/// What the session negotiated. A format change moves the driver's codec
+/// fields and caps; geometry moves on a mode switch.
 pub struct Facts {
     /// The rate the player asked for, kbps. `0` = Automatic, the only case the controller runs.
     pub bitrate_kbps: u32,
@@ -30,6 +31,9 @@ pub struct Facts {
     pub codec: u8,
     pub bit_depth: u8,
     pub chroma_format: u8,
+    /// Initial encoded picture size the stream-shape cap is priced at.
+    pub width: u32,
+    pub height: u32,
     /// Negotiated refresh, not a pending request.
     pub refresh_hz: u32,
     /// The mode and codec ceiling at the negotiated geometry; PyroWave's pin.
@@ -118,6 +122,16 @@ impl Feed {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        let pin_kbps = explicit.filter(|_| pyrowave);
+        let fixed_kbps = explicit.filter(|_| !pyrowave);
+        let floor_kbps = facts.pyrowave_floor_kbps.filter(|_| automatic);
+        let stream_cap_kbps = if pin_kbps.is_none() && floor_kbps.is_none() {
+            facts
+                .stream_cap_kbps
+                .min(ceiling_cap_kbps.unwrap_or(u32::MAX))
+        } else {
+            facts.stream_cap_kbps
+        };
         let mut driver = Driver::new(
             DriverConfig {
                 start_kbps: if automatic {
@@ -125,8 +139,11 @@ impl Feed {
                 } else {
                     0
                 },
-                ceiling_cap_kbps,
-                stream_cap_kbps: facts.stream_cap_kbps,
+                // The controller's cap stays the environment's; the decoder cap
+                // below is enforced through the stream cap so a format change can
+                // raise it again.
+                ceiling_cap_kbps: env_cap,
+                stream_cap_kbps,
                 refresh_hz: facts.refresh_hz,
                 codec: facts.codec,
                 bit_depth: facts.bit_depth,
@@ -137,18 +154,30 @@ impl Feed {
                 probe_target_kbps: env_u32("PUNKTFUNK_ABR_PROBE_KBPS"),
                 ramp: facts.serves_ramp,
                 probe_only: facts.probe_only,
-                pin_kbps: explicit.filter(|_| pyrowave),
-                fixed_kbps: explicit.filter(|_| !pyrowave),
-                floor_kbps: facts.pyrowave_floor_kbps.filter(|_| automatic),
+                pin_kbps,
+                fixed_kbps,
+                floor_kbps,
             },
             now,
         );
+        driver.set_geometry(facts.width, facts.height);
+        driver.set_format_caps(env_cap, ceiling_cap_kbps);
         driver.set_ports(host.facts(), client);
         Feed {
             driver,
             session_start: now,
             host_link: HostLink::default(),
         }
+    }
+
+    /// The host moved the video format: the driver re-derives its decoder
+    /// ceiling and stream-shape bound for the new codec, depth and chroma.
+    pub fn on_format_change(
+        &mut self,
+        format: crate::quic::VideoFormat,
+        decoder_cap_kbps: Option<u32>,
+    ) {
+        self.driver.on_format_change(format, decoder_cap_kbps);
     }
 
     /// Everything the driver hears before this iteration's tick, in the order it hears it,
@@ -251,6 +280,8 @@ mod tests {
                 codec,
                 bit_depth: 8,
                 chroma_format: crate::quic::CHROMA_IDC_420,
+                width: 1920,
+                height: 1080,
                 refresh_hz: 60,
                 stream_cap_kbps: 90_000,
                 decoder_cap_kbps: None,
@@ -281,6 +312,8 @@ mod tests {
                 codec: CODEC_PYROWAVE,
                 bit_depth: 8,
                 chroma_format: crate::quic::CHROMA_IDC_420,
+                width: 1920,
+                height: 1080,
                 refresh_hz: 60,
                 stream_cap_kbps: 1_200_000,
                 decoder_cap_kbps: None,
@@ -314,6 +347,8 @@ mod tests {
                 codec: CODEC_HEVC,
                 bit_depth: 8,
                 chroma_format: crate::quic::CHROMA_IDC_444,
+                width: 3052,
+                height: 2160,
                 refresh_hz: 144,
                 stream_cap_kbps: 1_067_955,
                 decoder_cap_kbps: Some(160_000),
@@ -337,6 +372,8 @@ mod tests {
                 codec: CODEC_PYROWAVE,
                 bit_depth: 8,
                 chroma_format: crate::quic::CHROMA_IDC_444,
+                width: 3052,
+                height: 2160,
                 refresh_hz: 144,
                 stream_cap_kbps: 1_200_000,
                 decoder_cap_kbps: Some(160_000),
@@ -351,5 +388,72 @@ mod tests {
             Instant::now(),
         );
         assert_eq!(pyro.driver.stream_cap_kbps, 1_200_000);
+    }
+
+    /// A format change moves the decoder and shape ceilings both ways, and
+    /// PyroWave ignores the decoder cap.
+    #[test]
+    fn a_format_change_recomputes_the_feed_caps() {
+        use crate::quic::{VideoFormat, CHROMA_IDC_420, CHROMA_IDC_444, CODEC_H264, CODEC_HEVC};
+        let format = |codec, bit_depth, chroma_format| VideoFormat {
+            codec,
+            bit_depth,
+            chroma_format,
+            ..VideoFormat::default()
+        };
+        let facts = |codec, bit_depth, chroma_format, decoder_cap_kbps| Facts {
+            bitrate_kbps: 0,
+            resolved_bitrate_kbps: 20_000,
+            codec,
+            bit_depth,
+            chroma_format,
+            width: 2560,
+            height: 1440,
+            refresh_hz: 120,
+            stream_cap_kbps: 500_000,
+            decoder_cap_kbps,
+            pyrowave_floor_kbps: None,
+            audio_reserved_kbps: 0,
+            marks_repeats: true,
+            serves_ramp: false,
+            probe_only: false,
+        };
+        let mut feed = Feed::new(
+            facts(CODEC_HEVC, 8, CHROMA_IDC_420, Some(160_000)),
+            HostLink::default(),
+            LinkFacts::default(),
+            Instant::now(),
+        );
+        assert_eq!(feed.driver.stream_cap_kbps, 160_000);
+        assert_eq!(feed.driver.ceiling_cap_kbps, Some(160_000));
+        feed.on_format_change(format(CODEC_H264, 8, CHROMA_IDC_420), Some(100_000));
+        assert_eq!(feed.driver.stream_cap_kbps, 100_000);
+        assert_eq!(feed.driver.ceiling_cap_kbps, Some(100_000));
+        feed.on_format_change(format(CODEC_HEVC, 8, CHROMA_IDC_420), Some(160_000));
+        assert_eq!(feed.driver.stream_cap_kbps, 160_000);
+        assert_eq!(feed.driver.ceiling_cap_kbps, Some(160_000));
+
+        let mut feed = Feed::new(
+            facts(CODEC_HEVC, 10, CHROMA_IDC_444, None),
+            HostLink::default(),
+            LinkFacts::default(),
+            Instant::now(),
+        );
+        let ten_bit_444 = feed.driver.stream_cap_kbps;
+        feed.on_format_change(format(CODEC_HEVC, 8, CHROMA_IDC_420), None);
+        let eight_bit_420 =
+            crate::abr::stream_ceiling_kbps(2560, 1440, 120, CODEC_HEVC, 8, CHROMA_IDC_420);
+        assert_eq!(feed.driver.stream_cap_kbps, eight_bit_420);
+        assert!(eight_bit_420 < ten_bit_444);
+
+        let mut feed = Feed::new(
+            facts(CODEC_PYROWAVE, 8, CHROMA_IDC_420, Some(160_000)),
+            HostLink::default(),
+            LinkFacts::default(),
+            Instant::now(),
+        );
+        feed.on_format_change(format(CODEC_PYROWAVE, 10, CHROMA_IDC_444), Some(160_000));
+        assert_eq!(feed.driver.ceiling_cap_kbps, None);
+        assert_eq!(feed.driver.stream_cap_kbps, 500_000);
     }
 }

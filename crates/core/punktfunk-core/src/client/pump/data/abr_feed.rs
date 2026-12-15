@@ -13,6 +13,12 @@ pub(crate) const ABR_TRAJECTORY_WINDOWS: usize = 64;
 impl DataPump {
     /// Seed the feed with the same policy and encoder target the HUD sees at connect.
     pub(super) fn feed(&self, session_start: Instant) -> Feed {
+        let priced = self
+            .shared
+            .anchor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .priced;
         Feed::new(
             Facts {
                 bitrate_kbps: self.shared.fixed_kbps.load(Ordering::Relaxed),
@@ -20,9 +26,11 @@ impl DataPump {
                 codec: self.negotiated_codec,
                 bit_depth: self.bit_depth,
                 chroma_format: self.chroma_format,
+                width: priced.width,
+                height: priced.height,
                 refresh_hz: self.refresh_hz,
                 stream_cap_kbps: self.stream_cap_kbps,
-                decoder_cap_kbps: self.decoder_cap_kbps,
+                decoder_cap_kbps: self.decoder_max_kbps.for_codec(self.negotiated_codec),
                 pyrowave_floor_kbps: self.pyrowave_floor_kbps,
                 audio_reserved_kbps: self.audio_reserved_kbps,
                 marks_repeats: self.marks_repeats,
@@ -38,6 +46,18 @@ impl DataPump {
     /// Apply the control task's events before each tick. A change of rate policy clears
     /// the previous policy's warnings even if its last report window is still open.
     pub(super) fn feed_driver(&mut self, lp: &mut PumpLoop, clock_offset_ns: i64) -> (bool, Tick) {
+        let video_format = *self
+            .shared
+            .video_format
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if lp.video_format != video_format {
+            lp.video_format = video_format;
+            lp.feed.on_format_change(
+                video_format,
+                self.decoder_max_kbps.for_codec(video_format.codec),
+            );
+        }
         let events = drain_events(&self.events);
         if let Some(bandwidth) = events.bandwidth {
             lp.rate_generation = bandwidth.generation;

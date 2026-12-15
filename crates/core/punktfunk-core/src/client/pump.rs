@@ -425,7 +425,7 @@ pub(super) async fn run_pump(mut args: WorkerArgs) {
         serves_ramp,
         audio_reserved_kbps,
         stream_cap_kbps,
-        decoder_cap_kbps,
+        decoder_max_kbps: params.decoder_max_kbps,
         pyrowave_floor_kbps,
         refresh_hz,
         nack: !params.frame_parts,
