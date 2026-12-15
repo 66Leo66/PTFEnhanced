@@ -7,6 +7,8 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.hardware.display.DisplayManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -44,6 +46,7 @@ import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -90,6 +93,9 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     private val sessionHandle: Long get() = sessions.handle
     @Volatile
     private var videoStarted = false
+    private val videoStartGeneration = AtomicLong(0L)
+    @Volatile
+    private var videoRunningGeneration = 0L
     @Volatile
     private var awaitingFirstFrame = false
     @Volatile
@@ -153,7 +159,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 teardownStream(deliberate = false, errorMsg = "Stream disconnected.")
                 return
             }
-            if (videoStarted && NativeBridge.nativeVideoFailed(h)) {
+            if (videoRunningCurrent() && NativeBridge.nativeVideoFailed(h)) {
                 val codec = NativeBridge.nativeVideoCodecLabel(h).ifBlank { "video" }
                 teardownStream(
                     deliberate = false,
@@ -186,12 +192,13 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
             }
 
             val nowMs = SystemClock.uptimeMillis()
-            if (telemetryGate.shouldDrain(awaitingFirstFrame, nowMs)) {
+            if (telemetryGate.canDrain(awaitingFirstFrame, nowMs)) {
                 // A stopped decoder retains its last sample. Only record freshly drained windows.
                 val panelHz = activePanelModeRefreshHz()
                 val queryTier = statsHudTier.coerceAtLeast(1)
-                val sample = NativeBridge.nativeVideoStatsLines(h, queryTier, false, panelHz, panelHz, "")
-                    ?.let { NativeBridge.nativeVideoStatsSample(h) }
+                val lines = NativeBridge.nativeVideoStatsLines(h, queryTier, false, panelHz, panelHz, "")
+                if (lines != null) telemetryGate.noteDrained(nowMs)
+                val sample = lines?.let { NativeBridge.nativeVideoStatsSample(h) }
                 val decodedWidth = decoded?.get(0) ?: 0
                 sample?.toVideoWindow(decodedWidth, streamModeWidth)?.let { raw ->
                     val window = telemetryGate.stabilize(raw, awaitingFirstFrame, nowMs)
@@ -203,7 +210,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                     overlayView.requestRedraw()
                 }
             }
-            if (awaitingFirstFrame && videoStarted && NativeBridge.nativeVideoReady(h)) {
+            if (awaitingFirstFrame && videoRunningCurrent() && NativeBridge.nativeVideoReady(h)) {
                 awaitingFirstFrame = false
                 telemetryGate.reset()
                 CustomUiBridge.nativeSetStreamStage(0)
@@ -549,17 +556,36 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         activeSurface = null
         val h = sessionHandle
-        if (h != 0L && videoStarted) {
-            videoStarted = false
+        val wasStarted = videoStarted
+        val generation = videoStartGeneration.incrementAndGet()
+        videoRunningGeneration = 0L
+        videoStarted = false
+        if (h != 0L && wasStarted) {
             val keepDraining = streamingForeground
             streamExecutor.execute {
                 NativeBridge.nativeStopVideo(h)
+                if (videoStartGeneration.get() == generation) {
+                    videoRunningGeneration = 0L
+                }
                 if (keepDraining && sessionHandle == h) {
                     NativeBridge.nativeVideoDrain(h, true)
                 }
             }
         }
     }
+
+    private fun videoRunningCurrent(): Boolean {
+        val generation = videoStartGeneration.get()
+        return generation != 0L && videoRunningGeneration == generation
+    }
+
+    /** True only when the active network reports Ethernet; Wi-Fi, cellular, and null fail closed. */
+    private fun hasWiredEthernet(): Boolean = runCatching {
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return@runCatching false
+        val network = manager.activeNetwork ?: return@runCatching false
+        manager.getNetworkCapabilities(network)
+            ?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
+    }.getOrDefault(false)
 
     private fun resolveDefaultDeviceName(): String {
         val sysName = runCatching {
@@ -915,11 +941,14 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         val statsHud = obj.optString("stats_hud", "off")
         val wireMtuCap = obj.optInt("wire_mtu_cap", 0)
         val directLan = obj.optBoolean("direct_lan", false)
+        val wiredEthernet = hasWiredEthernet()
 
         stopSessionInputs()
         clipboardRequested = clipboardEnabled
         micRequested = micEnabled
         val gen = sessions.reset()
+        videoStartGeneration.incrementAndGet()
+        videoRunningGeneration = 0L
         videoStarted = false
         gameCaptureMode = gameCapture
         touchModePref = touchMode
@@ -969,6 +998,7 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 DecodeNeed(reqW, reqH, desiredFps),
                 hevc444,
                 directLan = directLan,
+                wiredEthernet = wiredEthernet,
                 wireMtuCap = wireMtuCap,
                 bitrateKbps = bitrateKbps,
                 openMode = DecodeNeed(reqW, reqH, reqFps),
@@ -1104,10 +1134,13 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         val appVsyncOffsetNs = display?.appVsyncOffsetNanos ?: 0L
         val presentationDeadlineNs = display?.presentationDeadlineNanos ?: 0L
         pinStreamDisplayRate(currentStreamHz.toFloat())
+        val generation = videoStartGeneration.incrementAndGet()
         videoStarted = true
         streamExecutor.execute {
-            if (sessionHandle != h || !surf.isValid) {
-                videoStarted = false
+            if (sessionHandle != h || !surf.isValid || videoStartGeneration.get() != generation) {
+                if (videoStartGeneration.get() == generation) {
+                    videoStarted = false
+                }
                 return@execute
             }
             val mime = NativeBridge.nativeVideoMime(h)
@@ -1130,6 +1163,9 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 surfaceW = w,
                 surfaceH = hPx
             )
+            if (videoStartGeneration.get() == generation) {
+                videoRunningGeneration = generation
+            }
             mainHandler.post {
                 if (awaitingFirstFrame && sessionHandle == h) {
                     CustomUiBridge.nativeSetStreamStage(4)
@@ -1154,6 +1190,8 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
         stopSessionInputs()
         sessions.reset()
+        videoStartGeneration.incrementAndGet()
+        videoRunningGeneration = 0L
         videoStarted = false
         hostSupportsStreamPolicy = false
         hostSupportsClipboard = false

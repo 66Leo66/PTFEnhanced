@@ -60,10 +60,14 @@ class VideoWindowTest {
     @Test
     fun firstFrameTelemetryGateThrottlesDrainsAndDebouncesReceivingDrops() {
         val gate = FirstFrameTelemetryGate(pollIntervalMs = 1_000L, receivingHoldMs = 2_000L)
-        assertTrue(gate.shouldDrain(awaitingFirstFrame = true, nowMs = 1_000L))
-        assertFalse(gate.shouldDrain(awaitingFirstFrame = true, nowMs = 1_150L))
-        assertFalse(gate.shouldDrain(awaitingFirstFrame = true, nowMs = 1_999L))
-        assertTrue(gate.shouldDrain(awaitingFirstFrame = true, nowMs = 2_000L))
+        assertTrue(gate.canDrain(awaitingFirstFrame = true, nowMs = 1_000L))
+        // A null stats drain does not consume the cooldown, so the same tick can retry.
+        assertTrue(gate.canDrain(awaitingFirstFrame = true, nowMs = 1_000L))
+        gate.noteDrained(nowMs = 1_000L)
+        assertFalse(gate.canDrain(awaitingFirstFrame = true, nowMs = 1_150L))
+        assertFalse(gate.canDrain(awaitingFirstFrame = true, nowMs = 1_999L))
+        assertTrue(gate.canDrain(awaitingFirstFrame = true, nowMs = 2_000L))
+        gate.noteDrained(nowMs = 2_000L)
 
         val active = VideoWindow(10f, 12f, 0, 0f, 0f, 0, 0, 20_000, 0, true)
         val idle = active.copy(mbps = 0f, noOutput = false)
@@ -73,7 +77,8 @@ class VideoWindowTest {
         // Sustained silence past receivingHoldMs clears the held rate.
         assertEquals(0f, gate.stabilize(idle, awaitingFirstFrame = true, nowMs = 3_000L).mbps, 0f)
         // Once streaming begins, every tick drains and passes raw zero-byte windows through.
-        assertTrue(gate.shouldDrain(awaitingFirstFrame = false, nowMs = 3_150L))
+        assertTrue(gate.canDrain(awaitingFirstFrame = false, nowMs = 3_150L))
+        gate.noteDrained(nowMs = 3_150L)
         assertEquals(0f, gate.stabilize(idle, awaitingFirstFrame = false, nowMs = 3_150L).mbps, 0f)
     }
 }

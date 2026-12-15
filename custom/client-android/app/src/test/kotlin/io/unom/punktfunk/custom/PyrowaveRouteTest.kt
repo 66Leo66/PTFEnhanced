@@ -46,6 +46,7 @@ class PyrowaveRouteTest {
         profiles: Set<Int> = emptySet(),
         askHevc444: Boolean = true,
         directLan: Boolean = true,
+        wiredEthernet: Boolean = true,
         wireMtuCap: Int = 0,
         bitrateKbps: Int = 0,
         openMode: DecodeNeed? = DecodeNeed(2560, 1440, 60),
@@ -57,6 +58,7 @@ class PyrowaveRouteTest {
         vendorApi = 202404,
         hevc444Profiles = profiles,
         directLan = directLan,
+        wiredEthernet = wiredEthernet,
         wireMtuCap = wireMtuCap,
         bitrateKbps = bitrateKbps,
         openMode = openMode,
@@ -80,7 +82,7 @@ class PyrowaveRouteTest {
         assertFalse(offer.pyrowave)
         assertEquals(CODEC_HEVC, offer.preferredCodec)
         assertEquals(allHardwareCodecs, offer.codecBits)
-        assertTrue(offer.tenBitSdr)
+        assertFalse(offer.tenBitSdr)
         assertEquals(0, offer.pyrowaveBppX100)
     }
 
@@ -104,7 +106,7 @@ class PyrowaveRouteTest {
     @Test
     fun eligibleDirectLanAutoRouteEnablesPyrowave444AndKeepsFallbackCodecs() {
         var calls = 0
-        val offer = resolve(probe = { calls++; true })
+        val offer = resolve(wiredEthernet = true, probe = { calls++; true })
         assertEquals(1, calls)
         assertFalse(offer.hevc444Hardware)
         assertFalse(offer.hevc444)
@@ -112,10 +114,24 @@ class PyrowaveRouteTest {
         assertEquals(CODEC_PYROWAVE, offer.preferredCodec)
         assertEquals(allHardwareCodecs or CODEC_PYROWAVE, offer.codecBits)
         assertEquals(100, offer.pyrowaveBppX100)
-        assertFalse(offer.tenBitSdr)
+        assertTrue(offer.tenBitSdr)
         assertTrue(offer.multiSliceOk)
         assertTrue(offer.framePartsOk)
         assertFalse(offer.studioRange)
+    }
+
+    @Test
+    fun wifiDirectLanRejectsPyrowaveWithoutProbing() {
+        var calls = 0
+        val offer = resolve(directLan = true, wiredEthernet = false, probe = { calls++; true })
+        assertEquals(0, calls)
+        assertFalse(offer.pyrowave)
+        assertFalse(offer.hevc444)
+        assertFalse(offer.hevc444Hardware)
+        assertEquals(0, offer.preferredCodec)
+        assertEquals(allHardwareCodecs, offer.codecBits)
+        assertEquals(0, offer.pyrowaveBppX100)
+        assertTrue(offer.tenBitSdr)
     }
 
     @Test
@@ -181,14 +197,52 @@ class PyrowaveRouteTest {
 
     @Test
     fun highModeUsesReducedPyrowaveBpp() {
+        val mode = DecodeNeed(3052, 2160, 120)
         val offer = resolve(
-            openMode = DecodeNeed(3052, 2160, 120),
+            openMode = mode,
             probe = { true },
         )
         assertTrue(offer.pyrowave)
         assertEquals(CODEC_PYROWAVE, offer.preferredCodec)
-        assertEquals(70, offer.pyrowaveBppX100)
+        assertEquals(60, offer.pyrowaveBppX100)
+        assertEquals(70, pyrowaveBppX100For(mode))
         assertFalse(offer.hevc444)
+        assertTrue(offer.tenBitSdr)
+    }
+
+    @Test
+    fun tenBitSdrStaysWhenTenBitPyrowaveFitsBudget() {
+        val offer = resolve(
+            openMode = DecodeNeed(2560, 1440, 120),
+            probe = { true },
+        )
+        assertTrue(offer.pyrowave)
+        assertEquals(100, offer.pyrowaveBppX100)
+        assertTrue(offer.tenBitSdr)
+    }
+
+    @Test
+    fun tenBitSdrDropsWhenTenBitPyrowaveExceedsBudget() {
+        val mode = DecodeNeed(3840, 2160, 120)
+        val offer = resolve(
+            openMode = mode,
+            probe = { true },
+        )
+        assertTrue(offer.pyrowave)
+        assertEquals(55, offer.pyrowaveBppX100)
+        assertNull(pyrowaveBppX100For(mode, tenBit = true))
+        assertFalse(offer.tenBitSdr)
+    }
+
+    @Test
+    fun eightBitOfferStaysEightBitWhenPyrowaveFits() {
+        val eightBitOnly = noHardware444.map {
+            if (it.name == "c2.qti.hevc.decoder") it.copy(profiles = listOf(0x01)) else it
+        }.map {
+            if (it.name == "c2.qti.av1.decoder") it.copy(profiles = listOf(0x01)) else it
+        }
+        val offer = resolve(facts = eightBitOnly, probe = { true })
+        assertTrue(offer.pyrowave)
         assertFalse(offer.tenBitSdr)
     }
 

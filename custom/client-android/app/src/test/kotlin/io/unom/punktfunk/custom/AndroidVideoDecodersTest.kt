@@ -90,6 +90,7 @@ class AndroidVideoDecodersTest {
         )
         assertTrue(asked.hevc444Hardware)
         assertTrue(asked.hevc444)
+        assertFalse(asked.tenBitSdr)
         assertEquals(CODEC_HEVC, asked.preferredCodec)
 
         val unasked = resolveVideoOffer(
@@ -101,7 +102,109 @@ class AndroidVideoDecodersTest {
         )
         assertTrue(unasked.hevc444Hardware)
         assertFalse(unasked.hevc444)
+        assertTrue(unasked.tenBitSdr)
         assertEquals(0, unasked.preferredCodec)
+    }
+
+    @Test
+    fun eightBitHevc444DropsTenBitSdrUnlessTenBitProfileListed() {
+        val withTenBit444 = qti8Elite.map {
+            if (it.name == "c2.qti.hevc.decoder") it.copy(profiles = it.profiles + 0x10 + 0x20) else it
+        }
+        val eightBit = resolveVideoOffer(
+            facts = withTenBit444,
+            askHevc444 = true,
+            api = 37,
+            vendorApi = 202604,
+            hevc444Profiles = setOf(0x10, 0x20),
+        )
+        assertTrue(eightBit.hevc444)
+        assertFalse(eightBit.tenBitSdr)
+
+        val tenBit = resolveVideoOffer(
+            facts = withTenBit444,
+            askHevc444 = true,
+            api = 37,
+            vendorApi = 202604,
+            hevc444Profiles = setOf(0x10, 0x20),
+            hevc444TenBitProfiles = setOf(0x20),
+        )
+        assertTrue(tenBit.hevc444)
+        assertTrue(tenBit.tenBitSdr)
+    }
+
+    @Test
+    fun offerCapabilitiesFollowPickedLowLatencyDecoder() {
+        val dual = qti8Elite.filter { it.mime != "video/hevc" } + listOf(
+            DecoderFacts(
+                name = "c2.qti.hevc.decoder.low_latency",
+                mime = "video/hevc",
+                hardware = true,
+                profiles = listOf(0x01),
+                lowLatency = true,
+                partialFrame = false,
+                maxBitrateKbps = 100_000,
+            ),
+            DecoderFacts(
+                name = "c2.qti.hevc.decoder",
+                mime = "video/hevc",
+                hardware = true,
+                profiles = listOf(0x01, 0x02, 0x10),
+                lowLatency = false,
+                partialFrame = true,
+                maxBitrateKbps = 160_000,
+            ),
+        )
+        val resolved = resolveVideoOfferDetailed(
+            facts = dual,
+            askHevc444 = true,
+            api = 37,
+            vendorApi = 202604,
+            hevc444Profiles = setOf(0x10),
+        )
+        assertEquals("c2.qti.hevc.decoder.low_latency", resolved.picks["video/hevc"]?.name)
+        assertFalse(resolved.offer.tenBitSdr)
+        assertFalse(resolved.offer.hevc444Hardware)
+        assertFalse(resolved.offer.hevc444)
+        assertFalse(resolved.offer.framePartsOk)
+        assertEquals(100_000, resolved.offer.maxHevcKbps)
+    }
+
+    @Test
+    fun offerPicksFittingDecoderOverFasterLowLatencyDecoder() {
+        val dual = qti8Elite.filter { it.mime != "video/hevc" } + listOf(
+            DecoderFacts(
+                name = "c2.qti.hevc.decoder.low_latency",
+                mime = "video/hevc",
+                hardware = true,
+                profiles = listOf(0x01),
+                fits = false,
+                lowLatency = true,
+                partialFrame = false,
+                maxBitrateKbps = 100_000,
+            ),
+            DecoderFacts(
+                name = "c2.qti.hevc.decoder",
+                mime = "video/hevc",
+                hardware = true,
+                profiles = listOf(0x01, 0x02, 0x10),
+                lowLatency = false,
+                partialFrame = true,
+                maxBitrateKbps = 160_000,
+            ),
+        )
+        val resolved = resolveVideoOfferDetailed(
+            facts = dual,
+            askHevc444 = false,
+            api = 37,
+            vendorApi = 202604,
+            hevc444Profiles = setOf(0x10),
+        )
+        assertEquals("c2.qti.hevc.decoder", resolved.picks["video/hevc"]?.name)
+        assertTrue(resolved.offer.tenBitSdr)
+        assertTrue(resolved.offer.hevc444Hardware)
+        assertTrue(resolved.offer.framePartsOk)
+        assertEquals(160_000, resolved.offer.maxHevcKbps)
     }
 
     @Test

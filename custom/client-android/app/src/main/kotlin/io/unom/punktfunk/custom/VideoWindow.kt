@@ -63,16 +63,13 @@ internal class FirstFrameTelemetryGate(
         lastReceivingMbps = 0f
     }
 
-    fun shouldDrain(awaitingFirstFrame: Boolean, nowMs: Long): Boolean {
-        if (!awaitingFirstFrame) {
-            lastDrainMs = nowMs
-            return true
-        }
-        if (lastDrainMs != Long.MIN_VALUE && nowMs - lastDrainMs < pollIntervalMs) {
-            return false
-        }
+    fun canDrain(awaitingFirstFrame: Boolean, nowMs: Long): Boolean {
+        if (!awaitingFirstFrame) return true
+        return lastDrainMs == Long.MIN_VALUE || nowMs - lastDrainMs >= pollIntervalMs
+    }
+
+    fun noteDrained(nowMs: Long) {
         lastDrainMs = nowMs
-        return true
     }
 
     fun stabilize(window: VideoWindow, awaitingFirstFrame: Boolean, nowMs: Long): VideoWindow {
