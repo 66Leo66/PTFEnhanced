@@ -47,6 +47,8 @@ pub(super) struct DataPump {
     /// Mode+codec ceiling ([`crate::abr::stream_ceiling_kbps`]) for the
     /// negotiated geometry, PyroWave's pin; recomputed by the driver on a mode switch.
     pub(super) stream_cap_kbps: u32,
+    /// Client hardware decoder bitrate ceiling for the negotiated codec, kbps.
+    pub(super) decoder_cap_kbps: Option<u32>,
     /// PyroWave: [`crate::pyrowave::BPP_FLOOR`] at the negotiated geometry.
     pub(super) pyrowave_floor_kbps: Option<u32>,
     /// Negotiated refresh, not the request still sitting in `shared.mode`.
@@ -608,6 +610,7 @@ mod tests {
             serves_ramp: false,
             audio_reserved_kbps: 256,
             stream_cap_kbps: 100_000,
+            decoder_cap_kbps: None,
             pyrowave_floor_kbps: None,
             refresh_hz: 60,
             nack: false,

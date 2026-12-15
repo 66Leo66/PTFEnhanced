@@ -169,4 +169,33 @@ class AndroidVideoDecodersTest {
         assertFalse(offer.tenBitSdr)
         assertFalse(offer.multiSliceOk)
     }
+
+    @Test
+    fun normalizesAndPropagatesHardwareDecoderMaxBitratePerCodec() {
+        assertEquals(0, normalizeDecoderMaxKbps(null))
+        assertEquals(0, normalizeDecoderMaxKbps(0))
+        assertEquals(0, normalizeDecoderMaxKbps(5_000_000))
+        assertEquals(160_000, normalizeDecoderMaxKbps(160_000_000))
+        assertEquals(240_000, normalizeDecoderMaxKbps(240_000_000))
+        assertEquals(0, normalizeDecoderMaxKbps(Int.MAX_VALUE))
+
+        val withCaps = qti8Elite.map {
+            when (it.name) {
+                "c2.qti.avc.decoder" -> it.copy(maxBitrateKbps = 120_000)
+                "c2.qti.hevc.decoder" -> it.copy(maxBitrateKbps = 160_000)
+                "c2.qti.av1.decoder" -> it.copy(maxBitrateKbps = 200_000)
+                else -> it.copy(maxBitrateKbps = 50_000)
+            }
+        }
+        val offer = resolveVideoOffer(
+            facts = withCaps,
+            askHevc444 = false,
+            api = 35,
+            vendorApi = 202404,
+            hevc444Profiles = emptySet(),
+        )
+        assertEquals(120_000, offer.maxH264Kbps)
+        assertEquals(160_000, offer.maxHevcKbps)
+        assertEquals(200_000, offer.maxAv1Kbps)
+    }
 }

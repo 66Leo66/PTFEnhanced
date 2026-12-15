@@ -232,6 +232,9 @@ pub struct Driver {
     /// What this mode can use. A mode switch recomputes it; the ramp's start
     /// rate is a share of it.
     stream_cap_kbps: u32,
+    /// Operator or decoder ceiling (`PUNKTFUNK_ABR_MAX_MBPS` / client decoder cap),
+    /// kept so mode switches never lift `stream_cap_kbps` past it.
+    ceiling_cap_kbps: Option<u32>,
     /// A mode switch changes the geometry, not these.
     codec: u8,
     bit_depth: u8,
@@ -269,12 +272,6 @@ pub struct Driver {
 impl Driver {
     pub fn new(cfg: DriverConfig, now: Instant) -> Self {
         let mut abr = BitrateController::new(cfg.start_kbps, cfg.ceiling_cap_kbps);
-        // Bound the probe by stream shape, not raw link capacity: a fat LAN
-        // otherwise licenses rates no inter-coded stream can use.
-        abr.set_stream_cap(cfg.stream_cap_kbps);
-        // Encode thresholds in this session's frame budgets, not the 120 Hz
-        // durations they were calibrated at.
-        abr.set_frame_budget(cfg.refresh_hz);
         let pin_kbps = cfg.pin_kbps.filter(|&pin| pin > 0);
         let fixed_kbps = cfg.fixed_kbps.filter(|&k| k > 0);
         let floor = cfg.floor_kbps.map(|kbps| {
@@ -285,6 +282,18 @@ impl Driver {
                 held: false,
             }
         });
+        let stream_cap_kbps = if pin_kbps.is_none() && floor.is_none() {
+            cfg.stream_cap_kbps
+                .min(cfg.ceiling_cap_kbps.unwrap_or(u32::MAX))
+        } else {
+            cfg.stream_cap_kbps
+        };
+        // Bound the probe by stream shape and decoder/operator cap, not raw link capacity:
+        // a fat LAN otherwise licenses rates no inter-coded stream or mobile decoder can use.
+        abr.set_stream_cap(stream_cap_kbps);
+        // Encode thresholds in this session's frame budgets, not the 120 Hz
+        // durations they were calibrated at.
+        abr.set_frame_budget(cfg.refresh_hz);
         if let Some(pin) = pin_kbps {
             // A pinned session's running rate is the pin itself. The
             // controller is off, so the number windows are judged against
@@ -298,7 +307,7 @@ impl Driver {
             // frame, so `L` is measured, and never burst beside video.
             probe: match pin_kbps
                 .or(fixed_kbps)
-                .or(floor.map(|_| cfg.stream_cap_kbps))
+                .or(floor.map(|_| stream_cap_kbps))
             {
                 Some(pin) => probe::CapacityProbe::for_pinned(
                     cfg.probe && cfg.ramp,
@@ -310,12 +319,13 @@ impl Driver {
                     cfg.probe && cfg.start_kbps > 0,
                     cfg.ramp,
                     cfg.probe_target_kbps,
-                    cfg.stream_cap_kbps,
+                    stream_cap_kbps,
                     cfg.probe_only,
                     now,
                 ),
             },
-            stream_cap_kbps: cfg.stream_cap_kbps,
+            stream_cap_kbps,
+            ceiling_cap_kbps: cfg.ceiling_cap_kbps,
             codec: cfg.codec,
             bit_depth: cfg.bit_depth,
             chroma_format: cfg.chroma_format,
@@ -583,7 +593,8 @@ impl Driver {
                 self.codec,
                 self.bit_depth,
                 self.chroma_format,
-            ),
+            )
+            .min(self.ceiling_cap_kbps.unwrap_or(u32::MAX)),
         };
         // Rebinds an already-learned ceiling downward for the new geometry.
         self.abr.set_stream_cap(self.stream_cap_kbps);
@@ -1309,6 +1320,7 @@ mod tests {
                 chroma_format: crate::quic::CHROMA_IDC_420,
                 refresh_hz: 60,
                 stream_cap_kbps: 200_000,
+                decoder_cap_kbps: None,
                 pyrowave_floor_kbps: None,
                 audio_reserved_kbps: 0,
                 marks_repeats: true,
@@ -2085,5 +2097,51 @@ mod tests {
             stream_ceiling_kbps(0, 0, 0, CODEC_HEVC, 8, CHROMA_IDC_420),
             u32::MAX
         );
+    }
+
+    /// A client decoder cap bounds the ramp's opening jump and persists across mode switches.
+    #[test]
+    fn decoder_cap_bounds_gigabit_ramp_start_and_mode_switch() {
+        use crate::quic::{CHROMA_IDC_444, CODEC_HEVC};
+
+        let base = Instant::now();
+        let raw_cap = stream_ceiling_kbps(3052, 2160, 144, CODEC_HEVC, 8, CHROMA_IDC_444);
+        assert!(raw_cap > 1_000_000);
+
+        let mut d = Driver::new(
+            DriverConfig {
+                start_kbps: 20_000,
+                ceiling_cap_kbps: Some(160_000),
+                stream_cap_kbps: raw_cap,
+                refresh_hz: 144,
+                codec: CODEC_HEVC,
+                bit_depth: 8,
+                chroma_format: CHROMA_IDC_444,
+                audio_reserved_kbps: 0,
+                marks_repeats: true,
+                probe: true,
+                probe_target_kbps: None,
+                ramp: true,
+                probe_only: false,
+                pin_kbps: None,
+                fixed_kbps: None,
+                floor_kbps: None,
+            },
+            base,
+        );
+        assert_eq!(d.stream_cap_kbps, 160_000);
+        let opening = d.on_ramped(
+            probe::Ramped::NoWall {
+                proven_kbps: 240_000,
+            },
+            base,
+        );
+        assert_eq!(opening, Some(160_000 / 3));
+
+        d.on_mode_switch(2560, 1440, 144);
+        assert_eq!(d.stream_cap_kbps, 160_000);
+
+        d.on_mode_switch(1280, 720, 60);
+        assert!(d.stream_cap_kbps < 160_000);
     }
 }

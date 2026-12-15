@@ -303,13 +303,14 @@ impl Shared {
 }
 
 /// Submit one captured GPU texture into the active session pool and update AU header counters.
+/// Returns `true` when the pool took the frame and flushed the shared D3D11 context.
 pub(crate) fn offer_frame(
     sink: Option<&(Arc<Pool>, Arc<EncodeSession>)>,
     tex: &ID3D11Texture2D,
     qpc: u64,
-) {
+) -> bool {
     let Some((pool, session)) = sink else {
-        return;
+        return false;
     };
     let section = &session.section;
     match pool.offer(tex, qpc) {
@@ -318,13 +319,18 @@ pub(crate) fn offer_frame(
             if let Some(n) = recycled {
                 section.store_u64(offset_of!(AuHeader, dropped_total), n);
             }
+            true
         }
-        Offer::Dropped(n) => section.store_u64(offset_of!(AuHeader, dropped_total), n),
+        Offer::Dropped(n) => {
+            section.store_u64(offset_of!(AuHeader, dropped_total), n);
+            false
+        }
         // The session was opened for another size or format: say so where the host looks.
         Offer::Refused => {
             if !session.stale.swap(true, Ordering::AcqRel) {
                 section.store_u32(offset_of!(AuHeader, encoder_state), au::ENCODER_WEDGED);
             }
+            false
         }
     }
 }

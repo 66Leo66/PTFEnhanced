@@ -991,6 +991,15 @@ class PtfEnhancedActivity : ComponentActivity(), SurfaceHolder.Callback {
                 put("multi_slice_ok", offer.multiSliceOk)
                 put("frame_parts_ok", offer.framePartsOk)
                 put("studio_range", offer.studioRange)
+                if (offer.maxH264Kbps > 0) {
+                    put("decoder_max_h264_kbps", offer.maxH264Kbps)
+                }
+                if (offer.maxHevcKbps > 0) {
+                    put("decoder_max_hevc_kbps", offer.maxHevcKbps)
+                }
+                if (offer.maxAv1Kbps > 0) {
+                    put("decoder_max_av1_kbps", offer.maxAv1Kbps)
+                }
                 put("timeout_ms", if (wireMtuCap > 0) 15000L else 8000L)
                 put("device_name", deviceName)
                 put("client_cursor", false)

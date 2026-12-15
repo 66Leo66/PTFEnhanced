@@ -558,6 +558,12 @@ struct ExtraConnectOpts {
     max_wire_mtu: u16,
     #[serde(default)]
     hevc_444: bool,
+    #[serde(default)]
+    decoder_max_h264_kbps: u32,
+    #[serde(default)]
+    decoder_max_hevc_kbps: u32,
+    #[serde(default)]
+    decoder_max_av1_kbps: u32,
 }
 
 /// A `w`×`h` view, or `None` when either side is not positive.
@@ -746,6 +752,11 @@ fn connect(
 ) -> jlong {
     let max_wire_mtu = (extra.max_wire_mtu > 0).then_some(extra.max_wire_mtu);
     let hevc_444 = extra.hevc_444;
+    let decoder_max_kbps = punktfunk_core::client::DecoderBitrateCaps {
+        h264_kbps: extra.decoder_max_h264_kbps,
+        hevc_kbps: extra.decoder_max_hevc_kbps,
+        av1_kbps: extra.decoder_max_av1_kbps,
+    };
     let ConnectRequest {
         host,
         port,
@@ -825,7 +836,7 @@ fn connect(
     log::info!(
         target: "pf.caps",
         "decoder caps: multi_slice={} partial_frame={}{} hdr={} ten_bit_sdr={} four_four_four={} \
-         studio_range={} codec_bits={:#x}",
+         studio_range={} codec_bits={:#x} max_kbps={}/{}/{}",
         multi_slice_ok,
         frame_parts_ok,
         if force_parts { " (FORCED by sysprop)" } else { "" },
@@ -834,6 +845,9 @@ fn connect(
         four_four_four,
         studio_range,
         advertised,
+        decoder_max_kbps.h264_kbps,
+        decoder_max_kbps.hevc_kbps,
+        decoder_max_kbps.av1_kbps,
     );
     let pin: Option<[u8; 32]> = if pin_hex.is_empty() {
         None
@@ -919,6 +933,7 @@ fn connect(
         prompts_unlock,
         unlock,
         max_wire_mtu,
+        decoder_max_kbps,
         ..ConnectParams::new(&host, port, mode, Duration::from_millis(timeout_ms))
     };
     DIAL_PENDING.store(false, Ordering::Relaxed);

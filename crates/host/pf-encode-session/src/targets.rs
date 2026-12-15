@@ -253,6 +253,8 @@ pub struct Targets {
     rgb: Vec<Option<(Tex, Srv)>>,
     /// Per slot: `rgb` holds the frame and the converter has not run yet.
     deferred: Vec<bool>,
+    /// Per slot: queued D3D11 copies, blends, and conversions have been flushed to the GPU.
+    flushed: Vec<bool>,
     /// Per slot: `rgb` holds this slot's picture. Unlike [`Self::deferred`] this survives the
     /// convert in [`Self::frame`], because the scratch keeps the pixels — which is what lets a
     /// cursor-only re-encode restore and re-blend without a compose.
@@ -388,6 +390,7 @@ impl Targets {
             planes,
             rgb: (0..slots).map(|_| None).collect(),
             deferred: vec![false; slots],
+            flushed: vec![false; slots],
             scratch_holds_frame: vec![false; slots],
             blend: None,
             blend_failed: false,
@@ -491,6 +494,7 @@ impl Targets {
                 self.ctx
                     .CopySubresourceRegion(&dst, 0, x, y, 0, patch, 0, Some(&region));
             }
+            self.flushed[i] = false;
             self.under = None;
         }
         // The converter ran over the blended scratch in `frame`; it has to run again over the
@@ -501,15 +505,14 @@ impl Targets {
         Ok(())
     }
 
-    /// One GPU pass from `src` (BGRA or FP16, the source's size) into slot `i`: a copy for the
-    /// composed kinds, the video engine for NV12, a draw for P010 and the planar pair, each
-    /// after the scale pass when framed. With `defer` every slot that is not its own scratch
-    /// copies into its RGB scratch instead and converts in [`Self::frame`], after the cursor
-    /// blend. `src` needs no bind flags beyond what the shader passes read through an SRV
-    /// created per call.
+    /// One GPU pass from `src` (BGRA or FP16, the source's size) into slot `i`. Non-deferred
+    /// passes flush `self.ctx` immediately so the GPU starts copying or converting while the
+    /// encode thread wakes. Deferred passes hold the flush until [`Self::frame`] finishes
+    /// blending and converting.
     pub fn pass(&mut self, src: &Tex, i: usize, defer: bool) -> Result<(), Fail> {
         let _ctx = lock(&CTX);
         self.deferred[i] = false;
+        self.flushed[i] = false;
         self.scratch_holds_frame[i] = false;
         // Fresh pixels: whatever the last blend on this slot covered is gone with them.
         if self.under.is_some_and(|(owner, _)| owner == i) {
@@ -518,11 +521,19 @@ impl Targets {
         if let (Planes::Composed(slots), None) = (&self.planes, &self.scale) {
             // SAFETY: `src` and the slot are live same-size textures on the same device, whose
             // immediate context is multithread-protected by whoever made it.
-            unsafe { self.ctx.CopyResource(&slots[i], src) };
+            unsafe {
+                self.ctx.CopyResource(&slots[i], src);
+                self.ctx.Flush();
+            }
+            self.flushed[i] = true;
             return Ok(());
         }
         if !defer {
-            return self.convert(src, None, i);
+            self.convert(src, None, i)?;
+            // SAFETY: `self.ctx` is live, multithread-protected, and held under `CTX`.
+            unsafe { self.ctx.Flush() };
+            self.flushed[i] = true;
+            return Ok(());
         }
         if self.rgb[i].is_none() {
             let bind = (d3d::D3D11_BIND_RENDER_TARGET.0 | d3d::D3D11_BIND_SHADER_RESOURCE.0) as u32;
@@ -719,9 +730,9 @@ impl Targets {
         }
     }
 
-    /// Wrap filled slot `i` as the frame `submit` takes, after the cursor blend and the
-    /// converter a deferred pass left for this thread. The planar pair signals its fence here,
-    /// so the Vulkan wait orders after the pass however far apart the two threads ran.
+    /// Wrap filled slot `i` as the frame `submit` takes, after any cursor blend and deferred
+    /// conversion. Flushes `self.ctx` whenever this slot has unsubmitted work (including the
+    /// planar shared fence signal) so async encoders never stall behind a headless D3D11 batch.
     pub fn frame(
         &mut self,
         i: usize,
@@ -731,11 +742,13 @@ impl Targets {
         let _ctx = lock(&CTX);
         if let Some((image, scale)) = cursor {
             self.blend(i, &image, scale);
+            self.flushed[i] = false;
         }
         if self.deferred[i] {
             self.deferred[i] = false;
             let (t, v) = self.rgb[i].clone().ok_or((-2, "scratch"))?;
             self.convert(&t, Some(&v), i)?;
+            self.flushed[i] = false;
         }
         let (texture, pyro) = match &mut self.planes {
             Planes::Composed(slots) => (slots[i].clone(), None),
@@ -751,15 +764,15 @@ impl Targets {
                 ..
             } => {
                 *fence_value += 1;
-                // SAFETY: `fence` is the live shared fence on this context's device; `Flush`
-                // submits the queued convert + signal so the Vulkan wait can resolve.
+                // SAFETY: `fence` is the live shared fence on this context's device; the flush
+                // below submits the convert + signal so the Vulkan wait can resolve.
                 unsafe {
                     fence
                         .ctx4
                         .Signal(&fence.fence, *fence_value)
                         .map_err(|_| (-2, "fence"))?;
-                    self.ctx.Flush();
                 }
+                self.flushed[i] = false;
                 let share = PyroFrameShare {
                     cbcr: cbcr[i].0.clone(),
                     fence_handle: Some(fence.handle.as_raw_handle() as isize),
@@ -768,6 +781,11 @@ impl Targets {
                 (y[i].0.clone(), Some(share))
             }
         };
+        if !self.flushed[i] {
+            // SAFETY: `self.ctx` is multithread-protected and serialised by `CTX`.
+            unsafe { self.ctx.Flush() };
+            self.flushed[i] = true;
+        }
         Ok(CapturedFrame {
             width: self.width,
             height: self.height,

@@ -834,8 +834,14 @@ fn capture_thread(
                 0
             };
             let mut feed = lock(&shared.feed);
-            offer_frame(feed.sink.as_ref(), dst, qpc);
+            let taken = offer_frame(feed.sink.as_ref(), dst, qpc);
             feed.last = Some(dst.clone());
+            drop(feed);
+            if !taken {
+                // SAFETY: `context` is multithread-protected; flush copies from `AcquireNextFrame`
+                // even when no encoder slot took the frame.
+                unsafe { context.Flush() };
+            }
         }
     }
 

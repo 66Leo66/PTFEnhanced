@@ -32,6 +32,9 @@ data class VideoOffer(
     val framePartsOk: Boolean,
     val studioRange: Boolean,
     val hevc444Hardware: Boolean,
+    val maxH264Kbps: Int = 0,
+    val maxHevcKbps: Int = 0,
+    val maxAv1Kbps: Int = 0,
 )
 
 /** One decoder's facts for one MIME, extracted from `MediaCodecList`. */
@@ -45,6 +48,7 @@ internal data class DecoderFacts(
     val secureRequired: Boolean = false,
     val partialFrame: Boolean? = false,
     val pixelRate: Long = 0L,
+    val maxBitrateKbps: Int = 0,
 )
 
 /**
@@ -131,6 +135,7 @@ object AndroidVideoDecoders {
             caps.isFeatureSupported(CodecCapabilities.FEATURE_PartialFrame)
         }.getOrNull(),
         pixelRate = caps.videoCapabilities?.let(::pixelRate) ?: 0L,
+        maxBitrateKbps = normalizeDecoderMaxKbps(caps.videoCapabilities?.bitrateRange?.upper),
     )
 
     private fun pixelRate(video: VideoCapabilities): Long = runCatching {
@@ -211,6 +216,17 @@ internal fun limitedOnlyBt709Hal(decoder: String, vendorApi: Int): Boolean {
 }
 
 /**
+ * Converts `VideoCapabilities.bitrateRange.upper` (bps) into kbps for ABR ceiling gating.
+ * Ignores implausibly tiny XML entries (< 10 Mbps) and unbounded `Int.MAX_VALUE` sentinels (>= 1 Gbps).
+ */
+internal fun normalizeDecoderMaxKbps(upperBps: Int?): Int {
+    if (upperBps == null || upperBps <= 0) return 0
+    val kbps = upperBps / 1_000
+    if (kbps < 10_000 || kbps >= 1_000_000) return 0
+    return kbps
+}
+
+/**
  * Resolves honest wire capabilities from probed decoder facts.
  * Never advertises HEVC 4:4:4 unless a usable hardware HEVC decoder lists a 4:4:4 profile.
  */
@@ -273,6 +289,8 @@ internal fun resolveVideoOffer(
         pick != null && limitedOnlyBt709Hal(pick.name, vendorApi)
     }
 
+    val picksByMime = picks.toMap()
+
     return VideoOffer(
         codecBits = codecBits,
         preferredCodec = preferredCodec,
@@ -282,5 +300,8 @@ internal fun resolveVideoOffer(
         framePartsOk = framePartsOk,
         studioRange = studioRange,
         hevc444Hardware = hevc444Hardware,
+        maxH264Kbps = picksByMime["video/avc"]?.maxBitrateKbps ?: 0,
+        maxHevcKbps = picksByMime["video/hevc"]?.maxBitrateKbps ?: 0,
+        maxAv1Kbps = picksByMime["video/av01"]?.maxBitrateKbps ?: 0,
     )
 }
