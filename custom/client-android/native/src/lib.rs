@@ -39,6 +39,7 @@ pub enum AndroidUiBridgeAction {
     LaunchStream {
         host_name: String,
         route_label: String,
+        direct_lan: bool,
         dial_host: String,
         dial_port: u16,
         fp_hex: String,
@@ -385,7 +386,15 @@ impl AndroidCustomRuntime {
 
     fn queue_launch(&mut self, spec: Launch) {
         let Launch {
-            host_name, route_label, dial_host, dial_port, fp_hex, prefs, wire_mtu_cap, ..
+            host_name,
+            route_label,
+            direct_lan,
+            dial_host,
+            dial_port,
+            fp_hex,
+            prefs,
+            wire_mtu_cap,
+            ..
         } = spec;
         let (cert_pem, key_pem) = self.store.identity_owned();
         let wire_policy = prefs.to_wire_policy();
@@ -397,6 +406,7 @@ impl AndroidCustomRuntime {
             .push(AndroidUiBridgeAction::LaunchStream {
                 host_name,
                 route_label,
+                direct_lan,
                 dial_host,
                 dial_port,
                 fp_hex,

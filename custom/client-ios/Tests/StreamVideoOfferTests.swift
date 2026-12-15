@@ -36,87 +36,159 @@ struct StreamVideoOfferTests {
         precondition(fallback == StreamRefreshPlan(openHz: 60, desiredHz: 30, policyMaxFps: 30))
     }
 
+    private static func resolve(
+        ask: Bool = true,
+        hdr: Bool = false,
+        directLan: Bool = true,
+        mtu: UInt16 = 0,
+        kbps: UInt32 = 0,
+        width: UInt32 = 2560,
+        height: UInt32 = 1440,
+        hz: UInt32 = 60,
+        hw8: Bool,
+        hw10: Bool,
+        metal: Bool = true,
+        probed: ((String) -> Void)? = nil
+    ) -> StreamVideoPolicy {
+        func probe(_ name: String, _ answer: Bool) -> Bool {
+            probed?(name)
+            return answer
+        }
+        return StreamVideoPolicy.resolve(
+            askHevc444: ask,
+            displayHDR: hdr,
+            directLan: directLan,
+            wireMtuCap: mtu,
+            bitrateKbps: kbps,
+            width: width,
+            height: height,
+            openHz: hz,
+            hw444EightBit: probe("8", hw8),
+            hw444TenBit: probe("10", hw10),
+            pyroWave: probe("metal", metal)
+        )
+    }
+
     private static func testVideoPolicy() {
-        // When 4:4:4 is off, neither 4:4:4 probe runs.
-        var eightBitProbed = false
-        var tenBitProbed = false
-        let off = StreamVideoPolicy.resolve(
-            askHevc444: false,
-            displayHDR: true,
-            hw444EightBit: { eightBitProbed = true; return true }(),
-            hw444TenBit: { tenBitProbed = true; return true }()
-        )
-        precondition(!eightBitProbed && !tenBitProbed)
+        // When 4:4:4 is off, no probe runs.
+        var probed: [String] = []
+        let off = resolve(
+            ask: false, hdr: true, hw8: true, hw10: true, metal: true,
+            probed: { probed.append($0) })
+        precondition(probed.isEmpty)
         precondition(off == StreamVideoPolicy(
-            codec: "auto",
-            tenBitSdr: true,
-            enable444: false,
-            hw444EightBit: false,
-            hw444TenBit: false
-        ))
+            codec: "auto", tenBitSdr: true, enable444: false,
+            hw444EightBit: false, hw444TenBit: false, pyrowaveBpp: nil))
 
-        // A-series iPhone/iPad (no HW 4:4:4): skips 10-bit probe and cleanly falls back to auto 4:2:0.
-        eightBitProbed = false
-        tenBitProbed = false
-        let aSeries = StreamVideoPolicy.resolve(
-            askHevc444: true,
-            displayHDR: true,
-            hw444EightBit: { eightBitProbed = true; return false }(),
-            hw444TenBit: { tenBitProbed = true; return false }()
-        )
-        precondition(eightBitProbed && !tenBitProbed)
-        precondition(aSeries == StreamVideoPolicy(
-            codec: "auto",
-            tenBitSdr: true,
-            enable444: false,
-            hw444EightBit: false,
-            hw444TenBit: false
-        ))
+        // WAN, unknown, and EasyTier routes arrive as directLan false; no HW 8-bit skips 10.
+        probed = []
+        let wan = resolve(
+            hdr: true, directLan: false, hw8: false, hw10: true,
+            probed: { probed.append($0) })
+        precondition(probed == ["8"])
+        precondition(wan == StreamVideoPolicy(
+            codec: "auto", tenBitSdr: true, enable444: false,
+            hw444EightBit: false, hw444TenBit: false, pyrowaveBpp: nil))
 
-        // M-series iPad Pro (8-bit + 10-bit HW 4:4:4, HDR panel): prefers HEVC 4:4:4 with 10-bit enabled.
-        let mSeriesHdr = StreamVideoPolicy.resolve(
-            askHevc444: true,
-            displayHDR: true,
-            hw444EightBit: true,
-            hw444TenBit: true
-        )
-        precondition(mSeriesHdr == StreamVideoPolicy(
-            codec: "hevc",
-            tenBitSdr: true,
-            enable444: true,
-            hw444EightBit: true,
-            hw444TenBit: true
-        ))
+        // Both HW depths on HDR prefer HEVC 4:4:4 without probing Metal.
+        probed = []
+        let hdrHw = resolve(
+            hdr: true, hw8: true, hw10: true,
+            probed: { probed.append($0) })
+        precondition(probed == ["8", "10"])
+        precondition(hdrHw == StreamVideoPolicy(
+            codec: "hevc", tenBitSdr: true, enable444: true,
+            hw444EightBit: true, hw444TenBit: true, pyrowaveBpp: nil))
 
-        // 8-bit-only HW 4:4:4 on an SDR display drops tenBitSdr so ConnectOffer still allows 8-bit 4:4:4.
-        let eightOnlySdr = StreamVideoPolicy.resolve(
-            askHevc444: true,
-            displayHDR: false,
-            hw444EightBit: true,
-            hw444TenBit: false
-        )
-        precondition(eightOnlySdr == StreamVideoPolicy(
-            codec: "hevc",
-            tenBitSdr: false,
-            enable444: true,
-            hw444EightBit: true,
-            hw444TenBit: false
-        ))
+        // 8-bit-only HW on SDR negotiates 8-bit so ConnectOffer allows 4:4:4.
+        probed = []
+        let sdrHw = resolve(
+            hdr: false, hw8: true, hw10: false,
+            probed: { probed.append($0) })
+        precondition(probed == ["8", "10"])
+        precondition(sdrHw == StreamVideoPolicy(
+            codec: "hevc", tenBitSdr: false, enable444: true,
+            hw444EightBit: true, hw444TenBit: false, pyrowaveBpp: nil))
 
-        // 8-bit-only HW 4:4:4 on an HDR display keeps 10-bit HDR 4:2:0 instead of mis-advertising 4:4:4.
-        let eightOnlyHdr = StreamVideoPolicy.resolve(
-            askHevc444: true,
-            displayHDR: true,
-            hw444EightBit: true,
-            hw444TenBit: false
-        )
-        precondition(eightOnlyHdr == StreamVideoPolicy(
-            codec: "auto",
-            tenBitSdr: true,
-            enable444: false,
-            hw444EightBit: true,
-            hw444TenBit: false
-        ))
+        // 8-bit-only HW on HDR stays 10-bit HDR 4:2:0 on WAN.
+        probed = []
+        let hdrWan = resolve(
+            hdr: true, directLan: false, hw8: true, hw10: false,
+            probed: { probed.append($0) })
+        precondition(probed == ["8", "10"])
+        precondition(hdrWan == StreamVideoPolicy(
+            codec: "auto", tenBitSdr: true, enable444: false,
+            hw444EightBit: true, hw444TenBit: false, pyrowaveBpp: nil))
+
+        // Automatic direct-LAN PyroWave 4:4:4 on 1 GbE picks the capped budget bpp.
+        let budgets: [(String, UInt32, UInt32, UInt32, Double?)] = [
+            ("1440p60", 2560, 1440, 60, 1.0),
+            ("3052x2160@120", 3052, 2160, 120, 0.6),
+            ("4K120 10-bit", 3840, 2160, 120, nil),
+        ]
+        for (name, width, height, hz, bpp) in budgets {
+            probed = []
+            let p = resolve(
+                hdr: true, width: width, height: height, hz: hz,
+                hw8: true, hw10: false,
+                probed: { probed.append($0) })
+            if let bpp {
+                precondition(probed == ["8", "10", "metal"], name)
+                precondition(p == StreamVideoPolicy(
+                    codec: "pyrowave", tenBitSdr: true, enable444: true,
+                    hw444EightBit: true, hw444TenBit: false, pyrowaveBpp: bpp), name)
+            } else {
+                precondition(probed == ["8", "10"], name)
+                precondition(p == StreamVideoPolicy(
+                    codec: "auto", tenBitSdr: true, enable444: false,
+                    hw444EightBit: true, hw444TenBit: false, pyrowaveBpp: nil), name)
+            }
+        }
+
+        // No HW 8-bit skips the 10-bit probe; SDR keeps 10-bit SDR through PyroWave.
+        probed = []
+        let sdrPyro = resolve(
+            hdr: false, hw8: false, hw10: true,
+            probed: { probed.append($0) })
+        precondition(probed == ["8", "metal"])
+        precondition(sdrPyro == StreamVideoPolicy(
+            codec: "pyrowave", tenBitSdr: true, enable444: true,
+            hw444EightBit: false, hw444TenBit: false, pyrowaveBpp: 1.0))
+
+        // Invalid dimensions skip PyroWave without probing Metal.
+        let invalidModes: [(UInt32, UInt32, UInt32)] = [
+            (0, 2160, 120),
+            (3840, 0, 120),
+            (3840, 2160, 0),
+        ]
+        for (width, height, hz) in invalidModes {
+            probed = []
+            let p = resolve(
+                hdr: true, width: width, height: height, hz: hz,
+                hw8: true, hw10: false,
+                probed: { probed.append($0) })
+            precondition(probed == ["8", "10"])
+            precondition(p == StreamVideoPolicy(
+                codec: "auto", tenBitSdr: true, enable444: false,
+                hw444EightBit: true, hw444TenBit: false, pyrowaveBpp: nil))
+        }
+
+        // Fixed rate, MTU cap, and missing Metal keep safe 4:2:0 behavior.
+        let gated: [(String, UInt16, UInt32, Bool, [String])] = [
+            ("fixed rate", 0, 20_000, true, ["8", "10"]),
+            ("MTU cap", 1200, 0, true, ["8", "10"]),
+            ("no Metal", 0, 0, false, ["8", "10", "metal"]),
+        ]
+        for (name, mtu, kbps, metal, expectedProbes) in gated {
+            probed = []
+            let p = resolve(
+                hdr: true, mtu: mtu, kbps: kbps, hw8: true, hw10: false,
+                metal: metal, probed: { probed.append($0) })
+            precondition(probed == expectedProbes, name)
+            precondition(p == StreamVideoPolicy(
+                codec: "auto", tenBitSdr: true, enable444: false,
+                hw444EightBit: true, hw444TenBit: false, pyrowaveBpp: nil), name)
+        }
     }
 
     private static func testSessionEndAttribution() {

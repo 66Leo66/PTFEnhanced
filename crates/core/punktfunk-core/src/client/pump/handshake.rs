@@ -227,6 +227,14 @@ pub(super) async fn connect_and_handshake(
     }
 }
 
+/// Whether this dial asks 4:4:4 for PyroWave alone.
+fn asks_pyrowave_444(p: &ConnectParams) -> bool {
+    use crate::quic::{CODEC_PYROWAVE, VIDEO_CAP_444};
+    p.preferred_codec == CODEC_PYROWAVE
+        && p.video_codecs & CODEC_PYROWAVE != 0
+        && p.video_caps & VIDEO_CAP_444 != 0
+}
+
 /// What this client offers. A format epoch is the embedder's promise to rebuild its decoder,
 /// screens its promise to show more than one picture, asked for at Hello or later, studio
 /// range its report that the display mishandles full range, and a profile unlock its promise
@@ -268,6 +276,9 @@ fn client_features(p: &ConnectParams) -> crate::quic::v2::features::FeatureSet {
     set = set.with(registry::FEATURE_STREAM_POLICY);
     if p.fail_fast_unpaired {
         set = set.with(registry::FEATURE_FAIL_FAST_AUTH);
+    }
+    if asks_pyrowave_444(p) {
+        set = set.with(registry::FEATURE_PYROWAVE_444);
     }
     set
 }
@@ -446,6 +457,14 @@ async fn dial(
         use crate::quic::v2::{io as v2io, msg::V2Message, registry};
         v2io::write_stream_type(&mut send, registry::STREAM_CONTROL).await?;
         let wants_chacha = p.video_caps & crate::quic::VIDEO_CAP_CHACHA20 != 0;
+        let mut video_caps = p.video_caps
+            | crate::quic::VIDEO_CAP_HOST_TIMING
+            | crate::quic::VIDEO_CAP_PROBE_SEQ
+            | crate::quic::VIDEO_CAP_STREAMED_AU;
+        // A fallback codec stays 4:2:0.
+        if asks_pyrowave_444(p) {
+            video_caps &= !crate::quic::VIDEO_CAP_444;
+        }
         // Resumable reader: `select!` and the clock-sync timeout can both interrupt a
         // read; a lost partial frame would misalign the stream for the session.
         let mut recv = CtlRecv::new(recv);
@@ -463,10 +482,7 @@ async fn dial(
                 // HOST_TIMING / PROBE_SEQ / STREAMED_AU are OR'd in: every NativeClient
                 // demuxes 0xCF, isolates probe seqs, and accepts streamed AUs. MULTI_SLICE
                 // is decoder truth — only the embedder may set it.
-                video_caps: p.video_caps
-                    | crate::quic::VIDEO_CAP_HOST_TIMING
-                    | crate::quic::VIDEO_CAP_PROBE_SEQ
-                    | crate::quic::VIDEO_CAP_STREAMED_AU,
+                video_caps,
                 audio_channels: p.audio_channels,
                 video_codecs: p.video_codecs,
                 preferred_codec: p.preferred_codec,
@@ -1177,5 +1193,71 @@ mod tests {
         assert!(!client_features(&p).has(FEATURE_STUDIO_RANGE_HDR));
         p.studio_range_hdr = true;
         assert!(client_features(&p).has(FEATURE_STUDIO_RANGE_HDR));
+    }
+
+    /// PyroWave 4:4:4 asks travel as the dedicated feature; other asks keep the legacy bit.
+    #[test]
+    fn pyrowave_444_is_translated_only_for_a_pyrowave_ask() {
+        use crate::quic::v2::registry::{FEATURE_PYROWAVE_444, FEATURE_STREAM_POLICY};
+        use crate::quic::{CODEC_HEVC, CODEC_PYROWAVE, VIDEO_CAP_10BIT, VIDEO_CAP_444};
+        let mut p = ConnectParams::new("couch-pc", 9777, mode(), Duration::from_secs(1));
+        p.preferred_codec = CODEC_PYROWAVE;
+        p.video_codecs = CODEC_HEVC | CODEC_PYROWAVE;
+        p.video_caps = VIDEO_CAP_444 | VIDEO_CAP_10BIT;
+        assert!(asks_pyrowave_444(&p));
+        assert!(client_features(&p).has(FEATURE_PYROWAVE_444));
+        assert!(client_features(&p).has(FEATURE_STREAM_POLICY));
+        p.preferred_codec = CODEC_HEVC;
+        assert!(!asks_pyrowave_444(&p));
+        assert!(!client_features(&p).has(FEATURE_PYROWAVE_444));
+        assert!(client_features(&p).has(FEATURE_STREAM_POLICY));
+        p.preferred_codec = CODEC_PYROWAVE;
+        p.video_codecs = CODEC_HEVC;
+        assert!(!asks_pyrowave_444(&p));
+        assert!(!client_features(&p).has(FEATURE_PYROWAVE_444));
+        p.video_codecs = CODEC_HEVC | CODEC_PYROWAVE;
+        p.video_caps = VIDEO_CAP_10BIT;
+        assert!(!asks_pyrowave_444(&p));
+        assert!(!client_features(&p).has(FEATURE_PYROWAVE_444));
+    }
+
+    /// The wire hello clears the legacy 444 bit for PyroWave, keeps other caps and codecs,
+    /// and carries the dedicated feature.
+    #[test]
+    fn pyrowave_444_clears_the_legacy_bit_on_the_wire() {
+        use crate::quic::v2::registry::{FEATURE_PYROWAVE_444, FEATURE_STREAM_POLICY};
+        use crate::quic::{
+            CODEC_HEVC, CODEC_PYROWAVE, VIDEO_CAP_10BIT, VIDEO_CAP_444, VIDEO_CAP_HDR,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in_rt = rt.enter();
+        let ([door, _], pin) = one_box();
+        let port = door.local_addr().unwrap().port();
+        let door_side = rt.spawn(async move {
+            let (conn, _tx, _r, h) = hello(&door).await;
+            conn.close(0u32.into(), b"");
+            h
+        });
+        let caps = VIDEO_CAP_444 | VIDEO_CAP_10BIT | VIDEO_CAP_HDR;
+        let params = ConnectParams {
+            pin: Some(pin),
+            video_caps: caps,
+            video_codecs: CODEC_HEVC | CODEC_PYROWAVE,
+            preferred_codec: CODEC_PYROWAVE,
+            ..ConnectParams::new("127.0.0.1", port, mode(), Duration::from_secs(5))
+        };
+        let _ = crate::client::NativeClient::connect(params);
+        let h = rt
+            .block_on(tokio::time::timeout(Duration::from_secs(5), door_side))
+            .unwrap()
+            .unwrap();
+        let unconditional = crate::quic::VIDEO_CAP_HOST_TIMING
+            | crate::quic::VIDEO_CAP_PROBE_SEQ
+            | crate::quic::VIDEO_CAP_STREAMED_AU;
+        assert_eq!(h.hello.video_caps, (caps & !VIDEO_CAP_444) | unconditional);
+        assert_eq!(h.hello.video_codecs, CODEC_HEVC | CODEC_PYROWAVE);
+        assert_eq!(h.hello.preferred_codec, CODEC_PYROWAVE);
+        assert!(h.features.has(FEATURE_PYROWAVE_444));
+        assert!(h.features.has(FEATURE_STREAM_POLICY));
     }
 }

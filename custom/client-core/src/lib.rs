@@ -5,6 +5,7 @@
 //! with immediate stop-on-auth-error semantics.
 
 pub mod benchmark;
+mod direct_lan;
 pub mod displays;
 pub mod easytier;
 pub mod failover;

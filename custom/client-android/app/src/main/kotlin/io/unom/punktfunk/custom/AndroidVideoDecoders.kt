@@ -7,10 +7,16 @@ import android.media.MediaCodecInfo.VideoCapabilities
 import android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint
 import android.media.MediaCodecList
 import android.os.Build
+import io.unom.punktfunk.kit.NativeBridge
 
 internal const val CODEC_H264 = 0x01
 internal const val CODEC_HEVC = 0x02
 internal const val CODEC_AV1 = 0x04
+internal const val CODEC_PYROWAVE = 0x08
+internal const val PYROWAVE_AUTO_BPP_MIN = 50
+internal const val PYROWAVE_AUTO_BPP_MAX = 100
+private const val PYROWAVE_AUTO_BUDGET_BPS = 900_000_000.0
+private const val PYROWAVE_444_8BIT_SCALE = 1.625
 
 /** Ranked decoder pick for one MIME, handed to `NativeBridge.nativeStartVideo`. */
 data class DecoderChoice(
@@ -22,7 +28,7 @@ data class DecoderChoice(
 /** Requested stream geometry and rate for capability fitting. */
 data class DecodeNeed(val width: Int, val height: Int, val fps: Int)
 
-/** Probed hardware video offer fields sent in `NativeBridge.nativeConnect`. */
+/** Probed hardware video offer and any PyroWave 4:4:4 fallback sent in `NativeBridge.nativeConnect`. */
 data class VideoOffer(
     val codecBits: Int,
     val preferredCodec: Int,
@@ -32,10 +38,13 @@ data class VideoOffer(
     val framePartsOk: Boolean,
     val studioRange: Boolean,
     val hevc444Hardware: Boolean,
+    val pyrowaveBppX100: Int = 0,
     val maxH264Kbps: Int = 0,
     val maxHevcKbps: Int = 0,
     val maxAv1Kbps: Int = 0,
-)
+) {
+    val pyrowave: Boolean get() = preferredCodec == CODEC_PYROWAVE
+}
 
 /** One decoder's facts for one MIME, extracted from `MediaCodecList`. */
 internal data class DecoderFacts(
@@ -60,8 +69,20 @@ object AndroidVideoDecoders {
 
     private val hevc444Profiles: Set<Int> by lazy { readHevc444ProfileConstants() }
 
-    /** Probed codec bits, 10-bit SDR, 4:4:4 gate, multi-slice, partial-frame, and range flags. */
-    fun offer(need: DecodeNeed, askHevc444: Boolean): VideoOffer {
+    /**
+     * Probed codec bits, 10-bit SDR, 4:4:4 gate, multi-slice, partial-frame, and range flags.
+     * A 4:4:4 ask without hardware HEVC 4:4:4 may enable PyroWave 4:4:4 on an eligible
+     * direct-LAN automatic-bitrate route when the open mode fits the auto bitrate budget;
+     * the native probe runs lazily off the main thread.
+     */
+    fun offer(
+        need: DecodeNeed,
+        askHevc444: Boolean,
+        directLan: Boolean,
+        wireMtuCap: Int,
+        bitrateKbps: Int,
+        openMode: DecodeNeed,
+    ): VideoOffer {
         val api = Build.VERSION.SDK_INT
         val infos = codecInfos()
         val trust = infos != null && pointsTrusted(infos)
@@ -77,6 +98,11 @@ object AndroidVideoDecoders {
             vendorApi = vendorApiLevel(),
             hevc444Profiles = hevc444Profiles,
             listed = infos != null,
+            directLan = directLan,
+            wireMtuCap = wireMtuCap,
+            bitrateKbps = bitrateKbps,
+            openMode = openMode,
+            pyroCapable = { NativeBridge.nativePyrowaveCapable() },
         )
     }
 
@@ -227,10 +253,43 @@ internal fun normalizeDecoderMaxKbps(upperBps: Int?): Int {
 }
 
 /**
- * Resolves honest wire capabilities from probed decoder facts.
- * Never advertises HEVC 4:4:4 unless a usable hardware HEVC decoder lists a 4:4:4 profile.
+ * Resolves honest wire capabilities from probed decoder facts plus any PyroWave fallback.
+ * Hardware HEVC 4:4:4 wins even on EasyTier; PyroWave 4:4:4 only fills an eligible 4:4:4 ask.
  */
 internal fun resolveVideoOffer(
+    facts: List<DecoderFacts>,
+    askHevc444: Boolean,
+    api: Int,
+    vendorApi: Int,
+    hevc444Profiles: Set<Int>,
+    listed: Boolean = true,
+    directLan: Boolean = false,
+    wireMtuCap: Int = 0,
+    bitrateKbps: Int = 0,
+    openMode: DecodeNeed? = null,
+    pyroCapable: () -> Boolean = { false },
+): VideoOffer {
+    val offer = resolveHardwareOffer(
+        facts = facts,
+        askHevc444 = askHevc444,
+        api = api,
+        vendorApi = vendorApi,
+        hevc444Profiles = hevc444Profiles,
+        listed = listed,
+    )
+    return applyPyrowaveFallback(
+        offer = offer,
+        askHevc444 = askHevc444,
+        directLan = directLan,
+        wireMtuCap = wireMtuCap,
+        bitrateKbps = bitrateKbps,
+        openMode = openMode,
+        pyroCapable = pyroCapable,
+    )
+}
+
+/** Hardware-only offer; HEVC 4:4:4 needs a usable hardware decoder with a 4:4:4 profile. */
+internal fun resolveHardwareOffer(
     facts: List<DecoderFacts>,
     askHevc444: Boolean,
     api: Int,
@@ -304,4 +363,47 @@ internal fun resolveVideoOffer(
         maxHevcKbps = picksByMime["video/hevc"]?.maxBitrateKbps ?: 0,
         maxAv1Kbps = picksByMime["video/av01"]?.maxBitrateKbps ?: 0,
     )
+}
+
+/**
+ * PyroWave 4:4:4 fallback for a 4:4:4 ask without hardware HEVC 4:4:4: direct LAN, no MTU cap,
+ * automatic bitrate, a fitting open mode, and a successful cached GPU probe. Failures keep 4:2:0.
+ */
+internal fun applyPyrowaveFallback(
+    offer: VideoOffer,
+    askHevc444: Boolean,
+    directLan: Boolean,
+    wireMtuCap: Int,
+    bitrateKbps: Int,
+    openMode: DecodeNeed?,
+    pyroCapable: () -> Boolean,
+): VideoOffer {
+    if (!askHevc444 || offer.hevc444Hardware || !directLan ||
+        wireMtuCap != 0 || bitrateKbps != 0
+    ) return offer
+    val bppX100 = pyrowaveBppX100For(openMode) ?: return offer
+    val capable = runCatching(pyroCapable).getOrDefault(false)
+    if (!capable) return offer
+    return offer.copy(
+        codecBits = offer.codecBits or CODEC_PYROWAVE,
+        preferredCodec = CODEC_PYROWAVE,
+        pyrowaveBppX100 = bppX100,
+        tenBitSdr = false,
+    )
+}
+
+/**
+ * Highest hundredths of a bit per pixel in `[50, 100]` whose 4:4:4 8-bit rate fits 90% of a 1 GbE link.
+ * Returns null when the mode is invalid or even 0.5 bpp exceeds the budget.
+ */
+internal fun pyrowaveBppX100For(mode: DecodeNeed?): Int? {
+    if (mode == null || mode.width <= 0 || mode.height <= 0 || mode.fps <= 0) return null
+    val pixelsPerSecond =
+        mode.width.toDouble() * mode.height.toDouble() * mode.fps.toDouble()
+    for (hundredths in PYROWAVE_AUTO_BPP_MAX downTo PYROWAVE_AUTO_BPP_MIN) {
+        val bitsPerSecond =
+            pixelsPerSecond * PYROWAVE_444_8BIT_SCALE * (hundredths.toDouble() / 100.0)
+        if (bitsPerSecond <= PYROWAVE_AUTO_BUDGET_BPS) return hundredths
+    }
+    return null
 }

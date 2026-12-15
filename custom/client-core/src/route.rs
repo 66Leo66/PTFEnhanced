@@ -45,6 +45,9 @@ pub struct Launch {
     pub fp_hex: String,
     pub prefs: StreamPrefs,
     pub wire_mtu_cap: Option<u16>,
+    /// The selected Direct address is a verified private/LAN route. EasyTier, WAN,
+    /// CGNAT, tunnels and unknown routes are false.
+    pub direct_lan: bool,
 }
 
 pub struct Route {
@@ -103,6 +106,17 @@ impl Drop for Probe {
     }
 }
 
+/// A direct-LAN DNS address dials the actual probed peer, so a DNS change cannot move the
+/// stream to another network after the probe that qualified it. User-facing address and
+/// label fields keep the original host.
+fn direct_dial_host(host: &str, direct_lan: bool, peer: std::net::IpAddr) -> String {
+    if direct_lan && host.parse::<std::net::IpAddr>().is_err() {
+        peer.to_canonical().to_string()
+    } else {
+        host.to_string()
+    }
+}
+
 impl Probe {
     pub fn poll(&self) -> Result<ProbeEvent, mpsc::TryRecvError> {
         self.rx.try_recv()
@@ -156,10 +170,16 @@ impl Probe {
                         if cancel.load(Ordering::SeqCst) {
                             return;
                         }
+                        let pin = connection.host_fingerprint;
+                        let direct_lan = connection.direct_lan;
+                        let probed_peer = connection.peer;
                         let (dial_host, dial_port, route_label, wire_mtu_cap) = match &address {
-                            HostAddress::Direct { host, port, .. } => {
-                                (host.clone(), *port, format!("Direct · {host}"), None)
-                            }
+                            HostAddress::Direct { host, port, .. } => (
+                                direct_dial_host(host, direct_lan, probed_peer),
+                                *port,
+                                format!("Direct · {host}"),
+                                None,
+                            ),
                             HostAddress::EasyTier { et_net_id, .. } => {
                                 let addr = forward
                                     .as_ref()
@@ -178,7 +198,6 @@ impl Probe {
                                 )
                             }
                         };
-                        let pin = connection.host_fingerprint;
                         let displays = if prefs.display_mode == DisplayModePref::VirtualExclusive {
                             Ok(Displays::default())
                         } else {
@@ -193,6 +212,7 @@ impl Probe {
                             fp_hex: punktfunk_core::fp::hex(&pin),
                             prefs,
                             wire_mtu_cap,
+                            direct_lan,
                         };
                         ProbeEvent::Ready(Box::new(Route {
                             launch,
@@ -285,6 +305,7 @@ mod tests {
                 fp_hex: "ab".repeat(32),
                 prefs: StreamPrefs::default(),
                 wire_mtu_cap: Some(1200),
+                direct_lan: false,
             },
             forward: Some(Forward {
                 manager: manager.clone(),
@@ -301,5 +322,13 @@ mod tests {
             EasyTierStatus::Warm { .. }
         ));
         assert!(tx.send(ProbeEvent::Failed(String::new())).is_err());
+    }
+
+    #[test]
+    fn eligible_direct_lan_dns_pins_the_probed_peer() {
+        let peer = "192.168.1.50".parse().unwrap();
+        assert_eq!(direct_dial_host("desk.local", true, peer), "192.168.1.50");
+        assert_eq!(direct_dial_host("desk.local", false, peer), "desk.local");
+        assert_eq!(direct_dial_host("192.168.1.5", true, peer), "192.168.1.5");
     }
 }

@@ -717,6 +717,7 @@ pub(super) async fn negotiate(
     let encoder = crate::encode::resolve();
     // Pairing ran before this future: a client here is paired, or the host is `--open`.
     let (codec_bit, codec) = pick_codec(&hello, &encoder)?;
+    settle_444(&mut hello, &n.first.features, codec_bit);
     settle_bitrate(&mut hello, codec_bit);
     cap_mode(&n, &mut hello, codec);
     // The client's own intent, at the mode it gets before a join hands it the owner's.
@@ -1341,6 +1342,28 @@ fn pick_codec(
         );
     }
     Ok((codec_bit, codec))
+}
+
+/// Settle the 444 ask for the picked codec: PyroWave's feature grants 4:4:4 only to PyroWave,
+/// and a PyroWave-preferring legacy ask clears on a fallback.
+fn settle_444(
+    hello: &mut Hello,
+    features: &punktfunk_core::quic::v2::features::FeatureSet,
+    codec_bit: u8,
+) {
+    use punktfunk_core::quic::v2::registry::FEATURE_PYROWAVE_444;
+    use punktfunk_core::quic::{CODEC_PYROWAVE, VIDEO_CAP_444};
+    let prefers_pyrowave = hello.preferred_codec == CODEC_PYROWAVE;
+    if features.has(FEATURE_PYROWAVE_444) {
+        let advertised = hello.video_codecs & CODEC_PYROWAVE != 0;
+        if prefers_pyrowave && advertised && codec_bit == CODEC_PYROWAVE {
+            hello.video_caps |= VIDEO_CAP_444;
+        } else {
+            hello.video_caps &= !VIDEO_CAP_444;
+        }
+    } else if prefers_pyrowave && codec_bit != CODEC_PYROWAVE {
+        hello.video_caps &= !VIDEO_CAP_444;
+    }
 }
 
 /// The Hello's rate once the codec is known. The client reads the Welcome's codec through the
@@ -2442,6 +2465,83 @@ pub(crate) mod tests {
                 None,
             ),
             20_000
+        );
+    }
+
+    /// The dedicated PyroWave 444 ask grants 4:4:4 only to a PyroWave winner, clears the
+    /// legacy ask on a fallback, and leaves old clients and other codecs as they asked.
+    #[test]
+    fn pyrowave_444_settles_the_legacy_bit() {
+        use punktfunk_core::quic::v2::features::FeatureSet;
+        use punktfunk_core::quic::v2::registry::FEATURE_PYROWAVE_444;
+        use punktfunk_core::quic::{
+            CODEC_HEVC, CODEC_PYROWAVE, VIDEO_CAP_10BIT, VIDEO_CAP_444, VIDEO_CAP_HDR,
+        };
+        let feature = FeatureSet::default().with(FEATURE_PYROWAVE_444);
+        let legacy = FeatureSet::default();
+        let other = VIDEO_CAP_10BIT | VIDEO_CAP_HDR;
+        let ask = other | VIDEO_CAP_444;
+        let settle = |features, codecs, preferred, caps, picked| {
+            let mut hello = Hello {
+                video_caps: caps,
+                video_codecs: codecs,
+                preferred_codec: preferred,
+                ..hello_at(mode(640, 360, 60))
+            };
+            settle_444(&mut hello, &features, picked);
+            hello.video_caps
+        };
+        let both = CODEC_HEVC | CODEC_PYROWAVE;
+
+        assert_eq!(
+            settle(feature, both, CODEC_PYROWAVE, other, CODEC_PYROWAVE),
+            ask,
+            "accepted"
+        );
+        assert_eq!(
+            settle(feature, both, CODEC_PYROWAVE, ask, CODEC_PYROWAVE),
+            ask,
+            "accepted beside the legacy bit"
+        );
+        assert_eq!(
+            settle(feature, both, CODEC_PYROWAVE, ask, CODEC_HEVC),
+            other,
+            "declined on fallback"
+        );
+        assert_eq!(
+            settle(feature, both, CODEC_HEVC, ask, CODEC_HEVC),
+            other,
+            "declined without PyroWave preference"
+        );
+        assert_eq!(
+            settle(feature, CODEC_HEVC, CODEC_PYROWAVE, ask, CODEC_HEVC),
+            other,
+            "declined without advertised PyroWave"
+        );
+        assert_eq!(
+            settle(legacy, both, CODEC_PYROWAVE, ask, CODEC_PYROWAVE),
+            ask,
+            "old PyroWave client accepted"
+        );
+        assert_eq!(
+            settle(legacy, both, CODEC_PYROWAVE, ask, CODEC_HEVC),
+            other,
+            "old PyroWave client on fallback cleared"
+        );
+        assert_eq!(
+            settle(legacy, both, CODEC_PYROWAVE, other, CODEC_PYROWAVE),
+            other,
+            "no ask no 4:4:4"
+        );
+        assert_eq!(
+            settle(legacy, both, CODEC_HEVC, ask, CODEC_HEVC),
+            ask,
+            "HEVC hardware ask kept"
+        );
+        assert_eq!(
+            settle(legacy, CODEC_HEVC, 0, ask, CODEC_HEVC),
+            ask,
+            "no preference kept"
         );
     }
 

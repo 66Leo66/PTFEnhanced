@@ -119,7 +119,7 @@ pub fn mtu_toward(peer: IpAddr) -> u32 {
 
 /// The address this device sends to `to` from. A UDP `connect` is a route lookup: nothing is
 /// sent. A v4-mapped `to` is looked up as v4, so the answer matches the interface list.
-fn local_ip_toward(to: IpAddr) -> Option<IpAddr> {
+pub fn local_ip_toward(to: IpAddr) -> Option<IpAddr> {
     let to = to.to_canonical();
     let any: IpAddr = if to.is_ipv4() {
         std::net::Ipv4Addr::UNSPECIFIED.into()
@@ -405,6 +405,15 @@ mod tests {
     #[test]
     fn the_loopback_interface_reports_its_mtu() {
         assert!(mtu_toward(std::net::Ipv4Addr::LOCALHOST.into()) > 1500);
+    }
+
+    /// A route lookup needs no packet to answer; loopback gives a usable address on every
+    /// platform, including clients where the QUIC connection does not expose its local IP.
+    #[test]
+    fn the_route_lookup_returns_the_local_address_toward_loopback() {
+        let local = local_ip_toward(std::net::Ipv4Addr::LOCALHOST.into())
+            .expect("the loopback route has a local address");
+        assert_eq!(local, std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST));
     }
     /// The loopback adapter is always there: finding it walks the adapter list.
     #[cfg(windows)]

@@ -1521,5 +1521,6 @@
 	"enhanced_recap_frame_loss": "Frame loss",
 	"enhanced_recap_previous": "Earlier",
 	"enhanced_recap_next": "Later",
-	"enhanced_recap_band": "Select the top or bottom of the light blue band to inspect the highest or lowest rate in that interval."
+	"enhanced_recap_band": "Select the top or bottom of the light blue band to inspect the highest or lowest rate in that interval.",
+	"enhanced_codec_policy": "If hardware HEVC 4:4:4 is unavailable, video uses 4:2:0 unless the GPU can decode PyroWave on a direct LAN with automatic bitrate."
 }

@@ -411,6 +411,7 @@ pub(crate) mod tests {
                 fp_hex: "aa".repeat(32),
                 prefs,
                 wire_mtu_cap: None,
+                direct_lan: true,
             },
             forward: None,
             displays: Ok(screens),

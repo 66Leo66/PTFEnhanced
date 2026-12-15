@@ -160,6 +160,7 @@ mod tests {
             fp_hex: "ef".repeat(32),
             prefs: Default::default(),
             wire_mtu_cap: Some(1240),
+            direct_lan: false,
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let args = params(

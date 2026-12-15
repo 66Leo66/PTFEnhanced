@@ -91,6 +91,7 @@
 	"player_bitrate_kbps": "码率",
 	"player_bitrate_kbps_automatic": "自动",
 	"player_bitrate_kbps_fixed": "固定",
+	"player_enable_444": "全色度（4:4:4）",
 	"enhanced_pc_keys": "电脑键盘",
 	"enhanced_pc_keys_hint": "先选修饰键，再按目标键。",
 	"enhanced_pc_keys_clear": "清除",
@@ -142,5 +143,6 @@
 	"enhanced_recap_frame_loss": "丢帧率",
 	"enhanced_recap_previous": "上一条",
 	"enhanced_recap_next": "下一条",
-	"enhanced_recap_band": "选择浅蓝色带的上沿或下沿，查看该时段的最高或最低码率。"
+	"enhanced_recap_band": "选择浅蓝色带的上沿或下沿，查看该时段的最高或最低码率。",
+	"enhanced_codec_policy": "硬件不支持 HEVC 4:4:4 时，局域网直连且使用自动码率的设备可通过 GPU 解码 PyroWave 4:4:4，其他情况使用 4:2:0。"
 }

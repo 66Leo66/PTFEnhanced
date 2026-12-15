@@ -24,87 +24,113 @@ struct StreamRefreshPlan: Equatable, Sendable {
     }
 }
 
-/// Hardware-gated video settings handed to `ConnectOffer.resolve` off the main actor.
+/// Video codec, depth, and chroma handed to `ConnectOffer.resolve` off the main actor.
+/// Hardware HEVC 4:4:4 wins; allowed direct-LAN PyroWave 4:4:4 covers devices without it.
 struct StreamVideoPolicy: Equatable, Sendable {
     let codec: String
     let tenBitSdr: Bool
     let enable444: Bool
     let hw444EightBit: Bool
     let hw444TenBit: Bool
+    let pyrowaveBpp: Double?
 
-    /// Gates HEVC 4:4:4 on the device's hardware decoder probes. Short-circuits both probes when
-    /// 4:4:4 is off, and keeps 8-bit 4:4:4 available on SDR displays when only 8-bit 4:4:4 decodes.
+    /// Gates 4:4:4 on hardware HEVC probes first, then the direct-LAN automatic-rate PyroWave
+    /// fallback. The Metal probe runs only after the cheap fallback gates and 1 GbE budget pass.
     static func resolve(
         askHevc444: Bool,
         displayHDR: Bool,
+        directLan: Bool,
+        wireMtuCap: UInt16,
+        bitrateKbps: UInt32,
+        width: UInt32,
+        height: UInt32,
+        openHz: UInt32,
         hw444EightBit: @autoclosure () -> Bool,
-        hw444TenBit: @autoclosure () -> Bool
+        hw444TenBit: @autoclosure () -> Bool,
+        pyroWave: @autoclosure () -> Bool
     ) -> StreamVideoPolicy {
-        guard askHevc444 else {
+        let can8 = askHevc444 ? hw444EightBit() : false
+        let can10 = can8 && hw444TenBit()
+        if can8 && (!displayHDR || can10) {
             return StreamVideoPolicy(
-                codec: "auto",
-                tenBitSdr: true,
-                enable444: false,
-                hw444EightBit: false,
-                hw444TenBit: false
-            )
-        }
-        let can8 = hw444EightBit()
-        guard can8 else {
-            return StreamVideoPolicy(
-                codec: "auto",
-                tenBitSdr: true,
-                enable444: false,
-                hw444EightBit: false,
-                hw444TenBit: false
-            )
-        }
-        let can10 = hw444TenBit()
-        if displayHDR && !can10 {
-            return StreamVideoPolicy(
-                codec: "auto",
-                tenBitSdr: true,
-                enable444: false,
+                codec: "hevc",
+                tenBitSdr: can10,
+                enable444: true,
                 hw444EightBit: true,
-                hw444TenBit: false
+                hw444TenBit: can10,
+                pyrowaveBpp: nil
             )
         }
+        let bpp = askHevc444 && directLan && wireMtuCap == 0 && bitrateKbps == 0
+            ? pyrowaveBudgetBpp(width: width, height: height, openHz: openHz)
+            : nil
+        let usePyroWave = bpp != nil && pyroWave()
         return StreamVideoPolicy(
-            codec: "hevc",
-            tenBitSdr: can10,
-            enable444: true,
-            hw444EightBit: true,
-            hw444TenBit: can10
+            codec: usePyroWave ? "pyrowave" : "auto",
+            tenBitSdr: true,
+            enable444: usePyroWave,
+            hw444EightBit: can8,
+            hw444TenBit: can10,
+            pyrowaveBpp: usePyroWave ? bpp : nil
         )
+    }
+
+    /// Highest automatic PyroWave bpp in [0.5, 1.0] that fits 900 Mbit/s at 4:4:4 10-bit.
+    static func pyrowaveBudgetBpp(
+        width: UInt32,
+        height: UInt32,
+        openHz: UInt32
+    ) -> Double? {
+        guard width > 0, height > 0, openHz > 0 else { return nil }
+        let bitsPerHundredth = Double(width) * Double(height) * Double(openHz)
+            * 1.625 * 1.15 / 100.0
+        for hundredths in stride(from: 100, through: 50, by: -1) {
+            if bitsPerHundredth * Double(hundredths) <= 900_000_000.0 {
+                return Double(hundredths) / 100.0
+            }
+        }
+        return nil
     }
 }
 
 #if canImport(PunktfunkKit)
 enum StreamVideoOffer {
-    /// Builds the `ConnectOffer` and aligned `EffectiveSettings` using real `Stage444Probe` and
-    /// `AV1` hardware checks. Call off the main actor.
+    /// Builds the `ConnectOffer` and aligned `EffectiveSettings` with the hardware 4:4:4 probes,
+    /// PyroWave Metal check, and AV1 check. Call off the main actor.
     static func build(
         base: EffectiveSettings,
         mode: (width: UInt32, height: UInt32, hz: UInt32),
         displayHDR: Bool,
-        askHevc444: Bool
+        askHevc444: Bool,
+        directLan: Bool,
+        wireMtuCap: UInt16
     ) -> (settings: EffectiveSettings, offer: ConnectOffer) {
         let policy = StreamVideoPolicy.resolve(
             askHevc444: askHevc444,
             displayHDR: displayHDR,
+            directLan: directLan,
+            wireMtuCap: wireMtuCap,
+            bitrateKbps: UInt32(clamping: base.bitrateKbps),
+            width: mode.width,
+            height: mode.height,
+            openHz: mode.hz,
             hw444EightBit: Stage444Probe.hwDecode444_8bit,
-            hw444TenBit: Stage444Probe.hwDecode444_10bit
+            hw444TenBit: Stage444Probe.hwDecode444_10bit,
+            pyroWave: MetalWaveletDecoder.supported
         )
         var settings = base
         settings.codec = policy.codec
         settings.hdrEnabled = true
         settings.tenBitSdr = policy.tenBitSdr
         settings.enable444 = policy.enable444
+        if let pyrowaveBpp = policy.pyrowaveBpp {
+            settings.pyrowaveBpp = pyrowaveBpp
+        }
         let offer = ConnectOffer.resolve(
             settings,
             mode: mode,
             displayHDR: displayHDR,
-            pyroWave: MetalWaveletDecoder.supported,
+            pyroWave: policy.codec == "pyrowave",
             av1: AV1.hardwareDecodeSupported,
             hw444EightBit: policy.hw444EightBit,
             hw444TenBit: policy.hw444TenBit
