@@ -292,8 +292,10 @@ struct Prepared {
     before: Before,
     /// The request the session's displays open with once this commits.
     params: Option<crate::vdisplay::SessionParams>,
-    /// The live display was handed the new request's HDR and cursor.
-    shown: bool,
+    /// The live display was handed the new request's HDR.
+    hdr_shown: bool,
+    /// The live display was handed the new request's cursor request.
+    cursor_shown: bool,
     /// The display change was refused: nothing is built and the plan rolls back.
     refused: Option<anyhow::Error>,
     /// The session switch's launch, for the display it opens.
@@ -385,7 +387,8 @@ impl StreamState {
                 tenure: d.tenure,
             },
             params: None,
-            shown: false,
+            hdr_shown: false,
+            cursor_shown: false,
             refused: None,
             launch: None,
             keepalive: None,
@@ -452,8 +455,13 @@ impl StreamState {
             }
             Some(DisplayChange::Format(codec)) => {
                 let v = self.resolve_live(codec, plan.intent.mode());
-                // A mirrored monitor is external: leave its display HDR and cursor requests alone.
-                if !self.display.tenure.mirrors() {
+                if self.display.tenure.mirrors() {
+                    let hw_cursor = self.retarget_hw_cursor(&mut prep);
+                    prep.params = Some(crate::vdisplay::SessionParams {
+                        hw_cursor,
+                        ..self.display.vd_params.clone()
+                    });
+                } else {
                     self.show(v.display_hdr, &mut prep);
                 }
                 tracing::info!(from = ?prep.before.plan.codec, to = ?codec,
@@ -543,16 +551,24 @@ impl StreamState {
 
     /// Hand the live display `hdr` and the plan's cursor (S5-4), and make them its request.
     fn show(&mut self, hdr: bool, prep: &mut Prepared) {
-        let route = self.display.vd_params.route.clone();
-        let hw_cursor = self.retarget_cursor_plan(self.display.compositor, route.as_ref());
+        let hw_cursor = self.retarget_hw_cursor(prep);
         self.display.vd.set_hdr(hdr);
-        self.display.vd.set_hw_cursor(hw_cursor);
-        prep.shown = true;
+        prep.hdr_shown = true;
         prep.params = Some(crate::vdisplay::SessionParams {
             hdr,
             hw_cursor,
             ..self.display.vd_params.clone()
         });
+    }
+
+    /// Re-resolve the live compositor's cursor plan and hand the new cursor request to its
+    /// display.
+    fn retarget_hw_cursor(&mut self, prep: &mut Prepared) -> bool {
+        let route = self.display.vd_params.route.clone();
+        let hw_cursor = self.retarget_cursor_plan(self.display.compositor, route.as_ref());
+        self.display.vd.set_hw_cursor(hw_cursor);
+        prep.cursor_shown = true;
+        hw_cursor
     }
 
     /// Whether the display of a session on its way to `to` is lit in HDR. A session that
@@ -733,6 +749,11 @@ impl StreamState {
         trace: Option<&Trace>,
     ) {
         let e = plan.epilogue;
+        let opened = match &built.next {
+            Next::Pipeline(p) => &*p.enc,
+            Next::Encoder { enc, .. } => &**enc,
+        };
+        self.plan.chroma = super::pipeline::opened_chroma(self.plan.chroma, opened);
         // The open frame is the old encoder's until the new one takes over: a failed build keeps
         // both, and the new encoder numbered its first AU past it.
         self.close_open_frame();
@@ -843,8 +864,10 @@ impl StreamState {
         self.facts.format_facts = format_facts;
         let d = &mut self.display;
         (d.gamescope_composite, d.metadata_composite) = composite;
-        if prep.shown {
+        if prep.hdr_shown {
             d.vd.set_hdr(params.hdr);
+        }
+        if prep.cursor_shown {
             d.vd.set_hw_cursor(params.hw_cursor);
         }
         if plan.stops_joining {
@@ -1382,9 +1405,35 @@ pub(crate) mod tests {
             );
         }
     }
-    use super::super::swap::tests::{CountsKeyframes, SMALL};
+    use super::super::swap::tests::SMALL;
     use crate::native::wiring::FormatOutcome;
     use std::sync::atomic::AtomicU32;
+
+    /// Encodes nothing, counts the keyframes it is asked for, and reports 4:4:4 capable.
+    struct Keyframes {
+        keyframes: Arc<AtomicU32>,
+    }
+
+    impl crate::encode::Encoder for Keyframes {
+        fn submit(&mut self, _frame: &crate::capture::CapturedFrame) -> Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self) -> Result<Option<crate::encode::EncodedFrame>> {
+            Ok(None)
+        }
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn request_keyframe(&mut self) {
+            self.keyframes.fetch_add(1, Ordering::Relaxed);
+        }
+        fn caps(&self) -> crate::encode::EncoderCaps {
+            crate::encode::EncoderCaps {
+                chroma_444: true,
+                ..Default::default()
+            }
+        }
+    }
 
     /// What a scripted build hands the performer.
     #[derive(Clone, Copy)]
@@ -1417,7 +1466,7 @@ pub(crate) mod tests {
     fn script(s: Script, plan: &RebuildPlan, keyframes: &Arc<AtomicU32>) -> Result<Built> {
         // A rebuild stalls the stream: long enough to announce.
         std::thread::sleep(std::time::Duration::from_millis(3));
-        let enc = || Box::new(CountsKeyframes(keyframes.clone()));
+        let enc = || Box::new(Keyframes { keyframes: keyframes.clone() });
         let at = |size| Geometry::of(plan.intent, size, INTERVAL, Default::default());
         match s {
             Script::Pipeline(size, kbps) => Ok(Built::pipeline(
@@ -2390,8 +2439,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A mirrored monitor honours a codec ask without touching the monitor's HDR or cursor
-    /// request; a failed build restores the prior codec and replies `None`.
+    /// A mirrored monitor honours a codec ask without touching the monitor's HDR; a failed
+    /// build restores the prior codec and replies `None`.
     #[test]
     fn a_mirrors_codec_change_rebuilds_without_relighting_the_display() {
         use crate::encode::Codec::H264;
@@ -2420,6 +2469,41 @@ pub(crate) mod tests {
             );
             assert_eq!(f.st.plan.codec, if succeeds { H264 } else { before });
             assert_eq!(f.codecs.try_recv().ok(), Some(succeeds.then_some(H264)));
+        }
+    }
+
+    /// A mirrored monitor's codec change moves its cursor request without setting the
+    /// monitor's HDR; a failed build restores the cursor request and the cursor plan.
+    #[test]
+    fn a_mirrors_codec_change_updates_the_cursor_without_setting_hdr() {
+        use crate::encode::Codec::H264;
+        for succeeds in [true, false] {
+            let mut f = super::super::swap::tests::fake();
+            Arc::get_mut(&mut f.st.facts.terms)
+                .expect("the fake holds the only terms")
+                .cursor_forward = true;
+            let (_, facts) = on_display(&mut f, Case::Mirror);
+            f.st.display.vd_params.hw_cursor = false;
+            f.st.display.vd_params.hdr = true;
+            let keyframes = Arc::new(AtomicU32::new(0));
+            let (ask, before) = (RebuildAsk::Format(H264), f.st.plan.codec);
+            assert_ne!(before, H264);
+            let plan = rebuild_plan::plan(&ask, &facts).expect("mirror codec rebuild");
+            let run = if succeeds {
+                Script::Pipeline(SMALL, 20_000)
+            } else {
+                Script::Fails
+            };
+            let out =
+                f.st.perform(plan, ask, |_, plan, _, _| script(run, plan, &keyframes));
+            assert_eq!(matches!(out, Ok(Rebuilt::Built)), succeeds);
+            let shown = f.display.lock().unwrap();
+            assert_eq!(shown.hdr, None, "mirror must not set the monitor's HDR");
+            assert_eq!(shown.hw_cursor, Some(succeeds));
+            drop(shown);
+            assert_eq!(f.st.display.vd_params.hdr, true);
+            assert_eq!(f.st.display.vd_params.hw_cursor, succeeds);
+            assert_eq!(f.st.plan.cursor_forward, succeeds);
         }
     }
 
