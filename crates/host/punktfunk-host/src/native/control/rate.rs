@@ -102,6 +102,28 @@ pub(super) struct PyroWavePin {
 }
 
 impl PyroWavePin {
+    /// Apply a live bandwidth policy. Automatic restores `bounds`' floor and
+    /// full pin; Fixed clamps `fixed_kbps` into them and takes it as the pin.
+    pub(super) fn on_policy(
+        &mut self,
+        automatic: bool,
+        fixed_kbps: Option<u32>,
+        bounds: (u32, u32),
+    ) {
+        let (floor, max_pin) = bounds;
+        self.floor = floor.min(max_pin);
+        self.automatic = automatic;
+        if automatic {
+            self.kbps = max_pin;
+            self.fit_taken = false;
+        } else if let Some(kbps) = fixed_kbps {
+            self.kbps = kbps.clamp(self.floor, max_pin);
+            self.fit_taken = true;
+        } else {
+            self.kbps = self.kbps.clamp(self.floor, max_pin);
+        }
+    }
+
     /// The rate to send the encoder, and the ack's reason: an Automatic ask
     /// held inside the bounds (zero asks for the pin), else the explicit pin —
     /// the asked rate the one time the window admits it. `ramp_open` is the
@@ -210,6 +232,35 @@ mod tests {
             800_000,
             "a zero ask is not a measurement"
         );
+    }
+
+    /// Auto to Fixed clamps into `[floor, max_pin]` and never jumps past the
+    /// live rate when asking lower; Fixed to Auto restores the mode's full pin.
+    #[test]
+    fn a_policy_switch_clamps_and_restores_the_pyrowave_pin() {
+        let bounds = (250_000, 800_000);
+        let mut pin = pyrowave_pin(true);
+        pin.on_policy(false, Some(20_000), bounds);
+        assert_eq!((pin.automatic, pin.kbps), (false, 250_000));
+        let (rate, why) = resolve(20_000, &PYRO, &mut pin, |w| (w, AckReason::Granted));
+        assert_eq!((rate, why), (250_000, AckReason::Pinned));
+        assert!(
+            rate < PYRO.live_kbps,
+            "asking lower never jumps up to the full pin"
+        );
+
+        pin.on_policy(false, Some(400_000), bounds);
+        assert_eq!(pin.kbps, 400_000);
+        pin.on_policy(false, Some(900_000), bounds);
+        assert_eq!(pin.kbps, 800_000);
+
+        pin.on_policy(true, None, (300_000, 900_000));
+        assert_eq!(
+            (pin.automatic, pin.kbps, pin.floor),
+            (true, 900_000, 300_000)
+        );
+        assert_eq!(pin.resolve(100_000, false), (300_000, AckReason::Granted));
+        assert_eq!(pin.resolve(0, false), (900_000, AckReason::Granted));
     }
 
     /// The encoder ceiling a row starts from.

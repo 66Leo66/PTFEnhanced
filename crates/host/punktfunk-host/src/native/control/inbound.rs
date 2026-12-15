@@ -193,7 +193,9 @@ impl ControlTask {
         Ok(())
     }
 
-    /// Apply the new rate policy before resolving the target or rebuilding the encoder.
+    /// Apply the new rate policy before resolving the target or rebuilding the
+    /// encoder. A PyroWave pin takes a Fixed rate clamped into its bounds, and
+    /// Automatic restores the mode's full pin.
     pub(super) async fn on_stream_policy(
         &mut self,
         policy: punktfunk_core::quic::StreamPolicy,
@@ -204,8 +206,13 @@ impl ControlTask {
         let automatic = policy.fixed_kbps().is_none();
         self.task.terms.set_bitrate_auto(automatic);
         self.task.counters.share.set_automatic(automatic);
-        self.pyrowave_pin.automatic =
-            automatic && self.task.codec == crate::encode::Codec::PyroWave;
+        if self.task.codec == crate::encode::Codec::PyroWave {
+            let bounds = self.task.pyrowave_bounds(&self.held.picture());
+            self.pyrowave_pin
+                .on_policy(automatic, policy.fixed_kbps(), bounds);
+        } else {
+            self.pyrowave_pin.automatic = false;
+        }
 
         if self.scaling.apply(policy) {
             self.apply_drs_state();
