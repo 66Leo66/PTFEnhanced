@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(PunktfunkKit)
+import PunktfunkKit
+#endif
 
 @main
 struct StreamVideoOfferTests {
@@ -6,26 +9,34 @@ struct StreamVideoOfferTests {
         testRefreshPlan()
         testVideoPolicy()
         testSessionEndAttribution()
+#if canImport(PunktfunkKit)
+        testVideoOfferBuild()
+#endif
     }
 
     private static func testRefreshPlan() {
         // 60 Hz panel never asks the host for 120 Hz, even when the preset wants 120.
         let panel60 = StreamRefreshPlan.resolve(maxFps: 120, panelMaxFps: 60)
         precondition(panel60 == StreamRefreshPlan(openHz: 60, desiredHz: 60, policyMaxFps: 60))
-        precondition(!panel60.needsModeSwitch(currentDisplayHz: 60, supportsStreamPolicy: true))
-        precondition(!panel60.needsModeSwitch(currentDisplayHz: 60, supportsStreamPolicy: false))
+        precondition(!panel60.needsModeSwitch(lastRequestedHz: 60, supportsStreamPolicy: true))
+        precondition(!panel60.needsModeSwitch(lastRequestedHz: 60, supportsStreamPolicy: false))
 
         // 120 Hz ProMotion iPad opens at 120 Hz and switches 60 <-> 120 via StreamPolicy without mode flashes.
         let pro60 = StreamRefreshPlan.resolve(maxFps: 60, panelMaxFps: 120)
         precondition(pro60 == StreamRefreshPlan(openHz: 120, desiredHz: 60, policyMaxFps: 60))
-        precondition(!pro60.needsModeSwitch(currentDisplayHz: 120, supportsStreamPolicy: true))
-        precondition(pro60.needsModeSwitch(currentDisplayHz: 120, supportsStreamPolicy: false))
+        precondition(!pro60.needsModeSwitch(lastRequestedHz: 120, supportsStreamPolicy: true))
+        precondition(pro60.needsModeSwitch(lastRequestedHz: 120, supportsStreamPolicy: false))
 
         let pro120 = StreamRefreshPlan.resolve(maxFps: 120, panelMaxFps: 120)
         precondition(pro120 == StreamRefreshPlan(openHz: 120, desiredHz: 120, policyMaxFps: 120))
-        precondition(!pro120.needsModeSwitch(currentDisplayHz: 120, supportsStreamPolicy: true))
-        precondition(pro120.needsModeSwitch(currentDisplayHz: 60, supportsStreamPolicy: true))
-        precondition(pro120.needsModeSwitch(currentDisplayHz: 60, supportsStreamPolicy: false))
+        precondition(!pro120.needsModeSwitch(lastRequestedHz: 120, supportsStreamPolicy: true))
+        precondition(pro120.needsModeSwitch(lastRequestedHz: 60, supportsStreamPolicy: true))
+        precondition(pro120.needsModeSwitch(lastRequestedHz: 60, supportsStreamPolicy: false))
+
+        // A host that capped the mode at 60 Hz does not trigger a mode request up to the 120 Hz already asked.
+        let cappedHost = StreamRefreshPlan.resolve(maxFps: 0, panelMaxFps: 120)
+        precondition(!cappedHost.needsModeSwitch(lastRequestedHz: 120, supportsStreamPolicy: true))
+        precondition(!cappedHost.needsModeSwitch(lastRequestedHz: 120, supportsStreamPolicy: false))
 
         // Uncapped preset (maxFps == 0) keeps StreamPolicy uncapped (0) while opening at panel ceiling.
         let auto = StreamRefreshPlan.resolve(maxFps: 0, panelMaxFps: 120)
@@ -34,12 +45,15 @@ struct StreamVideoOfferTests {
         // Low/unknown panel refresh still enforces a 60 Hz floor.
         let fallback = StreamRefreshPlan.resolve(maxFps: 30, panelMaxFps: 0)
         precondition(fallback == StreamRefreshPlan(openHz: 60, desiredHz: 30, policyMaxFps: 30))
+        precondition(!fallback.needsModeSwitch(lastRequestedHz: 60, supportsStreamPolicy: true))
+        precondition(fallback.needsModeSwitch(lastRequestedHz: 60, supportsStreamPolicy: false))
     }
 
     private static func resolve(
         ask: Bool = true,
         hdr: Bool = false,
         directLan: Bool = true,
+        wiredEthernet: Bool = true,
         mtu: UInt16 = 0,
         kbps: UInt32 = 0,
         width: UInt32 = 2560,
@@ -58,6 +72,7 @@ struct StreamVideoOfferTests {
             askHevc444: ask,
             displayHDR: hdr,
             directLan: directLan,
+            wiredEthernet: wiredEthernet,
             wireMtuCap: mtu,
             bitrateKbps: kbps,
             width: width,
@@ -110,6 +125,16 @@ struct StreamVideoOfferTests {
             codec: "hevc", tenBitSdr: false, enable444: true,
             hw444EightBit: true, hw444TenBit: false, pyrowaveBpp: nil))
 
+        // A Wi-Fi direct LAN keeps 4:2:0 and skips the Metal probe.
+        probed = []
+        let wifiLan = resolve(
+            hdr: false, directLan: true, wiredEthernet: false, hw8: false, hw10: true,
+            probed: { probed.append($0) })
+        precondition(probed == ["8"])
+        precondition(wifiLan == StreamVideoPolicy(
+            codec: "auto", tenBitSdr: true, enable444: false,
+            hw444EightBit: false, hw444TenBit: false, pyrowaveBpp: nil))
+
         // 8-bit-only HW on HDR stays 10-bit HDR 4:2:0 on WAN.
         probed = []
         let hdrWan = resolve(
@@ -155,6 +180,40 @@ struct StreamVideoOfferTests {
             codec: "pyrowave", tenBitSdr: true, enable444: true,
             hw444EightBit: false, hw444TenBit: false, pyrowaveBpp: 1.0))
 
+        // SDR prefers the 10-bit budget, then falls back to 8-bit SDR when it does not fit.
+        precondition(StreamVideoPolicy.pyrowaveBudgetBpp(
+            width: 3052, height: 2160, openHz: 120, isTenBit: false) == 0.70)
+        precondition(StreamVideoPolicy.pyrowaveBudgetBpp(
+            width: 3052, height: 2160, openHz: 120, isTenBit: true) == 0.60)
+        precondition(StreamVideoPolicy.pyrowaveBudgetBpp(
+            width: 3840, height: 2160, openHz: 120, isTenBit: false) == 0.55)
+        precondition(StreamVideoPolicy.pyrowaveBudgetBpp(
+            width: 3840, height: 2160, openHz: 120, isTenBit: true) == nil)
+        probed = []
+        let sdr3052 = resolve(
+            hdr: false, width: 3052, height: 2160, hz: 120, hw8: false, hw10: true,
+            probed: { probed.append($0) })
+        precondition(probed == ["8", "metal"])
+        precondition(sdr3052 == StreamVideoPolicy(
+            codec: "pyrowave", tenBitSdr: true, enable444: true,
+            hw444EightBit: false, hw444TenBit: false, pyrowaveBpp: 0.60))
+        probed = []
+        let sdr4k120 = resolve(
+            hdr: false, width: 3840, height: 2160, hz: 120, hw8: false, hw10: true,
+            probed: { probed.append($0) })
+        precondition(probed == ["8", "metal"])
+        precondition(sdr4k120 == StreamVideoPolicy(
+            codec: "pyrowave", tenBitSdr: false, enable444: true,
+            hw444EightBit: false, hw444TenBit: false, pyrowaveBpp: 0.55))
+        probed = []
+        let sdr4kHevc = resolve(
+            hdr: false, width: 3840, height: 2160, hz: 120, hw8: false, hw10: true,
+            metal: false, probed: { probed.append($0) })
+        precondition(probed == ["8", "metal"])
+        precondition(sdr4kHevc == StreamVideoPolicy(
+            codec: "auto", tenBitSdr: true, enable444: false,
+            hw444EightBit: false, hw444TenBit: false, pyrowaveBpp: nil))
+
         // Invalid dimensions skip PyroWave without probing Metal.
         let invalidModes: [(UInt32, UInt32, UInt32)] = [
             (0, 2160, 120),
@@ -191,6 +250,70 @@ struct StreamVideoOfferTests {
         }
     }
 
+#if canImport(PunktfunkKit)
+    private static func testVideoOfferBuild() {
+        var base = EffectiveSettings()
+        base.bitrateKbps = 0
+        let mode4k: (width: UInt32, height: UInt32, hz: UInt32) = (3840, 2160, 120)
+        let mode: (width: UInt32, height: UInt32, hz: UInt32) = (3052, 2160, 120)
+        let pyro4k = StreamVideoOffer.build(
+            base: base, mode: mode4k, displayHDR: false, askHevc444: true,
+            directLan: true, wiredEthernet: true, wireMtuCap: 0,
+            hw444EightBit: false, hw444TenBit: false, pyroWave: true, av1: true)
+        precondition(pyro4k.settings.codec == "pyrowave")
+        precondition(pyro4k.settings.enable444)
+        precondition(pyro4k.settings.pyrowaveBpp == 0.55)
+        precondition(!pyro4k.settings.tenBitSdr)
+        precondition(pyro4k.settings.hdrEnabled)
+        precondition(pyro4k.offer.preferredCodec == PunktfunkConnection.codecPyroWave)
+        precondition(pyro4k.offer.videoCodecs & PunktfunkConnection.codecPyroWave != 0)
+        precondition(pyro4k.offer.videoCodecs & PunktfunkConnection.codecAV1 != 0)
+        precondition(pyro4k.offer.videoCaps & PunktfunkConnection.videoCap444 != 0)
+        precondition(pyro4k.offer.videoCaps & PunktfunkConnection.videoCap10Bit == 0)
+        precondition(!pyro4k.offer.tenBit)
+        precondition(!pyro4k.offer.hdr)
+        precondition(pyro4k.offer.width == 3840 && pyro4k.offer.height == 2160 && pyro4k.offer.hz == 120)
+
+        let pyro10 = StreamVideoOffer.build(
+            base: base, mode: mode, displayHDR: false, askHevc444: true,
+            directLan: true, wiredEthernet: true, wireMtuCap: 0,
+            hw444EightBit: false, hw444TenBit: false, pyroWave: true, av1: true)
+        precondition(pyro10.settings.codec == "pyrowave")
+        precondition(pyro10.settings.pyrowaveBpp == 0.60)
+        precondition(pyro10.settings.tenBitSdr)
+        precondition(pyro10.offer.tenBit)
+        precondition(pyro10.offer.videoCaps & PunktfunkConnection.videoCap10Bit != 0)
+        precondition(!pyro10.offer.hdr)
+
+        let wifi = StreamVideoOffer.build(
+            base: base, mode: mode, displayHDR: false, askHevc444: true,
+            directLan: true, wiredEthernet: false, wireMtuCap: 0,
+            hw444EightBit: false, hw444TenBit: false, pyroWave: true, av1: true)
+        precondition(wifi.settings.codec == "auto")
+        precondition(!wifi.settings.enable444)
+        precondition(wifi.offer.videoCodecs & PunktfunkConnection.codecPyroWave == 0)
+        precondition(wifi.offer.videoCaps & PunktfunkConnection.videoCap444 == 0)
+
+        let hdrHevc = StreamVideoOffer.build(
+            base: base, mode: mode, displayHDR: true, askHevc444: true,
+            directLan: false, wiredEthernet: false, wireMtuCap: 0,
+            hw444EightBit: true, hw444TenBit: true, pyroWave: false, av1: false)
+        precondition(hdrHevc.settings.codec == "hevc")
+        precondition(hdrHevc.settings.enable444)
+        precondition(hdrHevc.offer.want444)
+        precondition(hdrHevc.offer.hdr)
+        precondition(hdrHevc.offer.tenBit)
+        precondition(hdrHevc.offer.videoCodecs & PunktfunkConnection.codecAV1 == 0)
+        precondition(hdrHevc.offer.videoCaps & PunktfunkConnection.videoCap444 != 0)
+        precondition(hdrHevc.offer.videoCaps & PunktfunkConnection.videoCapHDR != 0)
+
+        let closed = StreamSessionEnd.message(
+            endReasonRaw: 3, hostRejectionMessage: nil, firstFrameSeen: true,
+            codecWire: 0x02, isChroma444: false)
+        precondition(closed == String(localized: L10n.endedClosed))
+    }
+#endif
+
     private static func testSessionEndAttribution() {
         // Local 3 s hardware decode backstop fires while the connection is still open (endReasonRaw == 0).
         let hevc444Fail = StreamSessionEnd.message(
@@ -200,8 +323,8 @@ struct StreamVideoOfferTests {
             codecWire: 0x02,
             isChroma444: true
         )
-        precondition(hevc444Fail.contains("HEVC 4:4:4"))
-        precondition(hevc444Fail.contains("couldn't decode"))
+        precondition(hevc444Fail.contains("4:4:4"))
+        precondition(hevc444Fail.contains("Couldn't decode"))
 
         let av1Fail = StreamSessionEnd.message(
             endReasonRaw: 0,
@@ -212,6 +335,17 @@ struct StreamVideoOfferTests {
         )
         precondition(av1Fail.contains("AV1"))
         precondition(!av1Fail.contains("4:4:4"))
+
+        // An untyped close after the first frame is not a local decoder failure.
+        let unknownAfterFrame = StreamSessionEnd.message(
+            endReasonRaw: 0,
+            hostRejectionMessage: nil,
+            firstFrameSeen: true,
+            codecWire: 0x02,
+            isChroma444: true
+        )
+        precondition(unknownAfterFrame == "The stream stopped unexpectedly")
+        precondition(!unknownAfterFrame.contains("decode"))
 
         // Explicit host rejection reason overrides generic end reasons.
         let hostSaid = StreamSessionEnd.message(
@@ -240,7 +374,7 @@ struct StreamVideoOfferTests {
             codecWire: 0x02,
             isChroma444: false
         )
-        precondition(remoteClosed == "Session ended by remote host")
+        precondition(remoteClosed == "The host closed the connection.")
 
         let localClosed = StreamSessionEnd.message(
             endReasonRaw: 1,

@@ -235,6 +235,21 @@ fn asks_pyrowave_444(p: &ConnectParams) -> bool {
         && p.video_caps & VIDEO_CAP_444 != 0
 }
 
+/// Whether a host answered a PyroWave 4:4:4 ask with 4:2:0 and no
+/// `FEATURE_PYROWAVE_444` echo: it predates the dedicated ask.
+fn pyrowave_444_downgraded(
+    asked: bool,
+    codec: u8,
+    chroma_format: u8,
+    features: crate::quic::v2::features::FeatureSet,
+) -> bool {
+    use crate::quic::v2::registry::FEATURE_PYROWAVE_444;
+    asked
+        && codec == crate::quic::CODEC_PYROWAVE
+        && chroma_format != crate::quic::CHROMA_IDC_444
+        && !features.has(FEATURE_PYROWAVE_444)
+}
+
 /// What this client offers. A format epoch is the embedder's promise to rebuild its decoder,
 /// screens its promise to show more than one picture, asked for at Hello or later, studio
 /// range its report that the display mishandles full range, and a profile unlock its promise
@@ -583,6 +598,19 @@ async fn dial(
             *confirming = confirm_beside(p, host_pq);
         }
         let welcome = server.welcome;
+        if pyrowave_444_downgraded(
+            asks_pyrowave_444(p),
+            welcome.codec,
+            welcome.chroma_format,
+            server.features,
+        ) {
+            tracing::warn!(
+                codec = crate::hud::codec_label(welcome.codec),
+                chroma_format = welcome.chroma_format,
+                "PyroWave 4:4:4 was requested but this host did not echo FEATURE_PYROWAVE_444 \
+                 — the session runs 8-bit 4:2:0; update the host"
+            );
+        }
         if welcome.compositor != CompositorPref::Auto {
             tracing::info!(
                 compositor = welcome.compositor.as_str(),
@@ -1259,5 +1287,46 @@ mod tests {
         assert_eq!(h.hello.preferred_codec, CODEC_PYROWAVE);
         assert!(h.features.has(FEATURE_PYROWAVE_444));
         assert!(h.features.has(FEATURE_STREAM_POLICY));
+    }
+
+    /// A PyroWave 4:4:4 ask that lands on 4:2:0 without the feature echo names an
+    /// older host; a host that echoed the feature is not blamed for declining.
+    #[test]
+    fn a_legacy_host_that_drops_pyrowave_444_is_named() {
+        use crate::quic::v2::features::FeatureSet;
+        use crate::quic::v2::registry::FEATURE_PYROWAVE_444;
+        use crate::quic::{CHROMA_IDC_420, CHROMA_IDC_444, CODEC_HEVC, CODEC_PYROWAVE};
+        let old = FeatureSet::default();
+        let new = FeatureSet::default().with(FEATURE_PYROWAVE_444);
+        assert!(pyrowave_444_downgraded(
+            true,
+            CODEC_PYROWAVE,
+            CHROMA_IDC_420,
+            old
+        ));
+        assert!(!pyrowave_444_downgraded(
+            true,
+            CODEC_PYROWAVE,
+            CHROMA_IDC_420,
+            new
+        ));
+        assert!(!pyrowave_444_downgraded(
+            true,
+            CODEC_PYROWAVE,
+            CHROMA_IDC_444,
+            old
+        ));
+        assert!(!pyrowave_444_downgraded(
+            false,
+            CODEC_PYROWAVE,
+            CHROMA_IDC_420,
+            old
+        ));
+        assert!(!pyrowave_444_downgraded(
+            true,
+            CODEC_HEVC,
+            CHROMA_IDC_420,
+            old
+        ));
     }
 }

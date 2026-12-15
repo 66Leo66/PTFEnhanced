@@ -417,6 +417,7 @@
 	"ended_unexpected": "Why a stream ended: the client's own receive loop failed.",
 	"ended_no_codec": "Why a stream ended: no codec this device decodes is left. {codec}: a codec name such as HEVC or AV1.",
 	"ended_decode_failed": "Why a stream ended: the video decoder did not start. {codec}: a codec name such as HEVC or AV1.",
+	"ended_decode_failed_444": "Why a stream ended: the 4:4:4 video decoder did not start.",
 	"ring_group_session": "Quick actions catalogue group: actions that end or leave the stream.",
 	"ring_group_input": "Quick actions catalogue group: keyboard, touch and controller actions.",
 	"ring_group_view": "Quick actions catalogue group: what is shown on screen (statistics, screens).",

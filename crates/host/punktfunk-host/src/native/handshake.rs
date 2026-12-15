@@ -1193,36 +1193,23 @@ fn server_hello(n: &Negotiation<'_>, t: &SessionTerms, welcome: Welcome) -> Serv
     });
     let session = n.conn.v2_session();
     session.settle(suite);
-    let mut offered = punktfunk_core::quic::v2::features::FeatureSet::default()
-        .with(punktfunk_core::quic::v2::registry::FEATURE_STREAM_CONFIG)
-        .with(punktfunk_core::quic::v2::registry::FEATURE_PAD_WRITES)
-        .with(punktfunk_core::quic::v2::registry::FEATURE_PROFILES)
-        .with(punktfunk_core::quic::v2::registry::FEATURE_CLEAR_PLACEMENT)
-        .with(punktfunk_core::quic::v2::registry::FEATURE_FORMAT_EPOCH)
-        .with(punktfunk_core::quic::v2::registry::FEATURE_AUDIO_EPOCH)
-        .with(punktfunk_core::quic::v2::registry::FEATURE_SCROLL_AXIS_UNITS)
-        .with(punktfunk_core::quic::v2::registry::FEATURE_STUDIO_RANGE)
-        .with(punktfunk_core::quic::v2::registry::FEATURE_STUDIO_RANGE_HDR)
-        .with(punktfunk_core::quic::v2::registry::FEATURE_STREAM_POLICY)
-        .union(touchpad_offer(
+    let offered = server_offers(
+        touchpad_offer(
             t.compositor,
             crate::inject::touchpad_supported() && uinput_reaches(t.compositor),
             crate::inject::touchpad_taps(),
-        ));
-    // Further screens only where this session builds displays of its own. gamescope has one
-    // output: there the screen set holds them back until the session moves to a desktop, so a
-    // session that can never leave gamescope is not offered them.
-    if matches!(n.source, Punktfunk1Source::Virtual)
-        && t.compositor
-            .is_some_and(|c| c != crate::vdisplay::Compositor::Gamescope || can_leave_gamescope())
-        && t.tenure.offers_screens()
-    {
-        offered = offered.with(punktfunk_core::quic::v2::registry::FEATURE_SCREENS);
-    }
-    // The bit the audio plane resolved on ([`pcm_parts`]): the sender reads it back.
-    if !n.conn.is_web() {
-        offered = offered.with(punktfunk_core::quic::v2::registry::FEATURE_PCM_PARTS);
-    }
+        ),
+        // Further screens only where this session builds displays of its own. gamescope has one
+        // output: there the screen set holds them back until the session moves to a desktop, so a
+        // session that can never leave gamescope is not offered them.
+        matches!(n.source, Punktfunk1Source::Virtual)
+            && t.compositor.is_some_and(|c| {
+                c != crate::vdisplay::Compositor::Gamescope || can_leave_gamescope()
+            })
+            && t.tenure.offers_screens(),
+        // The bit the audio plane resolved on ([`pcm_parts`]): the sender reads it back.
+        !n.conn.is_web(),
+    );
     ServerHello {
         // The picture the Welcome's rate was priced at.
         picture: t.intent.picture().wire(welcome.mode),
@@ -1240,6 +1227,41 @@ fn server_hello(n: &Negotiation<'_>, t: &SessionTerms, welcome: Welcome) -> Serv
         },
         role: t.role,
     }
+}
+
+/// The native features every `ServerHello` offers inside the client's own set.
+/// `FEATURE_PYROWAVE_444` is among them so a client that asked hears the echo.
+fn server_offers(
+    touchpad: punktfunk_core::quic::v2::features::FeatureSet,
+    screens: bool,
+    pcm_parts: bool,
+) -> punktfunk_core::quic::v2::features::FeatureSet {
+    use punktfunk_core::quic::v2::registry::{
+        FEATURE_AUDIO_EPOCH, FEATURE_CLEAR_PLACEMENT, FEATURE_FORMAT_EPOCH, FEATURE_PAD_WRITES,
+        FEATURE_PCM_PARTS, FEATURE_PROFILES, FEATURE_PYROWAVE_444, FEATURE_SCREENS,
+        FEATURE_SCROLL_AXIS_UNITS, FEATURE_STREAM_CONFIG, FEATURE_STREAM_POLICY,
+        FEATURE_STUDIO_RANGE, FEATURE_STUDIO_RANGE_HDR,
+    };
+    let mut offered = punktfunk_core::quic::v2::features::FeatureSet::default()
+        .with(FEATURE_STREAM_CONFIG)
+        .with(FEATURE_PAD_WRITES)
+        .with(FEATURE_PROFILES)
+        .with(FEATURE_CLEAR_PLACEMENT)
+        .with(FEATURE_FORMAT_EPOCH)
+        .with(FEATURE_AUDIO_EPOCH)
+        .with(FEATURE_SCROLL_AXIS_UNITS)
+        .with(FEATURE_STUDIO_RANGE)
+        .with(FEATURE_STUDIO_RANGE_HDR)
+        .with(FEATURE_STREAM_POLICY)
+        .with(FEATURE_PYROWAVE_444)
+        .union(touchpad);
+    if screens {
+        offered = offered.with(FEATURE_SCREENS);
+    }
+    if pcm_parts {
+        offered = offered.with(FEATURE_PCM_PARTS);
+    }
+    offered
 }
 
 /// Display prep once the Welcome is sent: its mode is final, and nothing in create→encoder
@@ -2466,6 +2488,21 @@ pub(crate) mod tests {
             ),
             20_000
         );
+    }
+
+    /// Every session offers the feature, so a client that asked hears it echoed;
+    /// one that did not ask still sees no echo.
+    #[test]
+    fn pyrowave_444_is_echoed_only_to_a_client_that_offered_it() {
+        use punktfunk_core::quic::v2::features::FeatureSet;
+        use punktfunk_core::quic::v2::registry::FEATURE_PYROWAVE_444;
+        let offered = server_offers(FeatureSet::default(), false, true);
+        assert!(offered.has(FEATURE_PYROWAVE_444));
+        let asked = FeatureSet::default().with(FEATURE_PYROWAVE_444);
+        assert!(asked.intersect(offered).has(FEATURE_PYROWAVE_444));
+        assert!(!FeatureSet::default()
+            .intersect(offered)
+            .has(FEATURE_PYROWAVE_444));
     }
 
     /// The dedicated PyroWave 444 ask grants 4:4:4 only to a PyroWave winner, clears the

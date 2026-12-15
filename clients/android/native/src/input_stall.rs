@@ -110,9 +110,10 @@ impl NoOutput {
 /// treating the decoder as silently dropping an unsupported stream (4 × 500 ms = 2 s).
 pub(crate) const SILENT_DROP_WINDOWS: u32 = 4;
 
-/// Trips when a fresh decoder keeps consuming AUs across [`SILENT_DROP_WINDOWS`] barren windows
-/// without emitting a single frame. Input slots keep returning, so [`InputStall`] and
-/// [`OutputSilence`] never trip.
+/// Trips when a fresh decoder fed a keyframe keeps consuming AUs across [`SILENT_DROP_WINDOWS`]
+/// barren windows without emitting a single frame. Input slots keep returning, so [`InputStall`]
+/// and [`OutputSilence`] never trip. A decoder fed only P-frames after a lost opening IDR is not
+/// judged: it never got a reference to decode.
 #[derive(Default)]
 pub(crate) struct SilentDrop {
     windows: u32,
@@ -120,10 +121,21 @@ pub(crate) struct SilentDrop {
 }
 
 impl SilentDrop {
-    /// One pass after [`NoOutput::poll`]. Resets once any frame renders or when a barren window
+    /// One pass after [`NoOutput::poll`]. `keyframe_fed`: at least one keyframe went into the
+    /// codec. Resets once any frame renders, before a keyframe is fed, or when a barren window
     /// fed no new AUs (for example, withheld frames awaiting an opening IDR after packet loss).
-    pub(crate) fn poll(&mut self, fed: u64, rendered: u64, no_output: bool) -> bool {
+    pub(crate) fn poll(
+        &mut self,
+        fed: u64,
+        rendered: u64,
+        keyframe_fed: bool,
+        no_output: bool,
+    ) -> bool {
         if rendered > 0 {
+            self.windows = 0;
+            return false;
+        }
+        if !keyframe_fed {
             self.windows = 0;
             return false;
         }
@@ -186,6 +198,11 @@ impl RungFloor {
 
     pub(crate) fn rung(&self) -> usize {
         self.rung
+    }
+
+    /// A decoder on this rung showed [`SETTLED_FRAMES`] of picture.
+    pub(crate) fn proven(&self) -> bool {
+        self.proven
     }
 
     /// A decoder failed after showing `rendered` frames. `clean`: it was fed nothing past a
@@ -413,26 +430,42 @@ mod tests {
         let mut d = SilentDrop::default();
         // Withheld AUs never enter MediaCodec (fed stays 0), so loss before an IDR never trips.
         for _ in 0..10 {
-            assert!(!d.poll(0, 0, true));
+            assert!(!d.poll(0, 0, true, true));
         }
         // Continuous feeds with zero outputs trip on the SILENT_DROP_WINDOWS-th barren window.
         for i in 1..SILENT_DROP_WINDOWS {
-            assert!(!d.poll(u64::from(i) * 10, 0, true));
+            assert!(!d.poll(u64::from(i) * 10, 0, true, true));
         }
-        assert!(d.poll(u64::from(SILENT_DROP_WINDOWS) * 10, 0, true));
+        assert!(d.poll(u64::from(SILENT_DROP_WINDOWS) * 10, 0, true, true));
         // Once any frame renders, mid-stream stalls never trigger silent-drop escalation.
         for i in 1..=10 {
-            assert!(!d.poll(100 + i * 10, 1, true));
+            assert!(!d.poll(100 + i * 10, 1, true, true));
         }
         // A barren window with no new AUs fed breaks the streak.
         let mut d = SilentDrop::default();
-        assert!(!d.poll(10, 0, true));
-        assert!(!d.poll(20, 0, true));
-        assert!(!d.poll(20, 0, true));
-        assert!(!d.poll(30, 0, true));
-        assert!(!d.poll(40, 0, true));
-        assert!(!d.poll(50, 0, true));
-        assert!(d.poll(60, 0, true));
+        assert!(!d.poll(10, 0, true, true));
+        assert!(!d.poll(20, 0, true, true));
+        assert!(!d.poll(20, 0, true, true));
+        assert!(!d.poll(30, 0, true, true));
+        assert!(!d.poll(40, 0, true, true));
+        assert!(!d.poll(50, 0, true, true));
+        assert!(d.poll(60, 0, true, true));
+    }
+
+    /// P-frames after a lost opening IDR enter the codec and produce no output, but with no
+    /// keyframe fed the decoder has had no chance to show a picture: never a silent drop.
+    #[test]
+    fn p_frames_without_a_keyframe_never_trip_silent_drop() {
+        let mut d = SilentDrop::default();
+        for i in 1..=40u64 {
+            assert!(!d.poll(i * 10, 0, false, true));
+        }
+        // Once a keyframe is fed, barren windows count again.
+        let first = 41;
+        for i in first..first + u64::from(SILENT_DROP_WINDOWS) {
+            let last = i == first + u64::from(SILENT_DROP_WINDOWS) - 1;
+            assert_eq!(d.poll(i * 10, 0, true, true), last);
+        }
     }
 
     #[test]

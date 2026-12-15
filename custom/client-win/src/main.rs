@@ -35,23 +35,24 @@ const PYROWAVE_AUTO_BUDGET_KBPS: u32 = 900_000;
 const PYROWAVE_AUTO_BPP_MIN: u16 = 50;
 const PYROWAVE_AUTO_BPP_MAX: u16 = 100;
 
-/// Highest hundredths of a bit per pixel in `[50, 100]` whose 4:4:4 8-bit rate at `mode`
-/// fits the 1 GbE budget; `None` when even 0.5 bpp exceeds it.
-fn pyrowave_bpp_x100_for(mode: punktfunk_core::Mode) -> Option<u16> {
+/// Highest hundredths of a bit per pixel in `[50, 100]` whose 4:4:4 rate at `mode` and
+/// `bit_depth` fits the 1 GbE budget; `None` when even 0.5 bpp exceeds it.
+fn pyrowave_bpp_x100_for(mode: punktfunk_core::Mode, bit_depth: u8) -> Option<u16> {
     if mode.width == 0 || mode.height == 0 || mode.refresh_hz == 0 {
         return None;
     }
     (PYROWAVE_AUTO_BPP_MIN..=PYROWAVE_AUTO_BPP_MAX)
         .rev()
         .find(|&x100| {
-            punktfunk_core::pyrowave::kbps_for(&mode, true, 8, f64::from(x100) / 100.0)
+            punktfunk_core::pyrowave::kbps_for(&mode, true, bit_depth, f64::from(x100) / 100.0)
                 <= PYROWAVE_AUTO_BUDGET_KBPS
         })
 }
 
 /// Gate 4:4:4, 10-bit SDR, HDR, and codec preference on real device probes.
-/// Short-circuits the HEVC 4:4:4 probe when the toggle is off or software is forced;
-/// auto-routed PyroWave stays 8-bit SDR and never probes HDR.
+/// Short-circuits the HEVC 4:4:4 probe when the toggle is off or software is forced; HDR
+/// probes only when enabled and not software, and auto-routed PyroWave budgets 10-bit when
+/// HDR or 10-bit SDR is asked for.
 fn plan_desktop_video(
     spec: Option<&Launch>,
     settings: &pf_client_core::trust::Settings,
@@ -63,35 +64,45 @@ fn plan_desktop_video(
     probe_hdr_presentable: impl FnOnce() -> bool,
 ) -> DesktopVideoPlan {
     let hevc_444_hardware = settings.enable_444 && !forced_software && probe_hevc_444();
+    let hdr_enabled = settings.hdr_enabled
+        && !forced_software
+        && has_display_hdr
+        && probe_hdr_presentable();
+    let ten_bit_requested = hdr_enabled || (settings.ten_bit_sdr && !forced_software);
     let direct_lan =
         spec.is_some_and(|s| s.direct_lan && matches!(&s.address, HostAddress::Direct { .. }));
     let automatic_rate =
         spec.is_some_and(|s| s.prefs.is_auto_bandwidth()) && settings.bitrate_kbps == 0;
-    let pyrowave_bpp_x100 = if settings.enable_444
+    let pyrowave_eligible = settings.enable_444
         && !hevc_444_hardware
         && direct_lan
         && spec.and_then(|s| s.wire_mtu_cap).is_none()
         && automatic_rate
         && !forced_software
-        && pyrowave_capable
-    {
-        pyrowave_bpp_x100_for(mode)
+        && pyrowave_capable;
+    let (pyrowave_bpp_x100, pyrowave_ten_bit) = if pyrowave_eligible {
+        let ten_bit = ten_bit_requested
+            .then(|| pyrowave_bpp_x100_for(mode, 10))
+            .flatten();
+        match ten_bit {
+            Some(bpp) => (Some(bpp), true),
+            None => (pyrowave_bpp_x100_for(mode, 8), false),
+        }
     } else {
-        None
+        (None, false)
     };
     if let Some(pyrowave_bpp_x100) = pyrowave_bpp_x100 {
         return DesktopVideoPlan {
             codec: "pyrowave",
-            ten_bit_sdr: false,
+            ten_bit_sdr: pyrowave_ten_bit && settings.ten_bit_sdr,
             hevc_444_hardware: false,
-            hdr_enabled: false,
+            hdr_enabled: pyrowave_ten_bit && hdr_enabled,
             pyrowave_bpp_x100: Some(pyrowave_bpp_x100),
         };
     }
-    let hdr_enabled = has_display_hdr && probe_hdr_presentable();
     DesktopVideoPlan {
         codec: if hevc_444_hardware { "hevc" } else { "auto" },
-        ten_bit_sdr: true,
+        ten_bit_sdr: settings.ten_bit_sdr,
         hevc_444_hardware,
         hdr_enabled,
         pyrowave_bpp_x100: None,
@@ -102,9 +113,7 @@ fn plan_desktop_video(
 fn apply_plan_settings(settings: &mut pf_client_core::trust::Settings, plan: &DesktopVideoPlan) {
     settings.codec = plan.codec.to_string();
     settings.ten_bit_sdr = plan.ten_bit_sdr;
-    if plan.pyrowave_bpp_x100.is_some() {
-        settings.hdr_enabled = false;
-    }
+    settings.hdr_enabled = plan.hdr_enabled;
 }
 
 /// Apply the plan's parameters; non-PyroWave routes exclude PyroWave so a host pin or
@@ -196,6 +205,10 @@ fn main() -> Result<()> {
                 let display_hdr = punktfunk_core::client::display_hdr_env_override().or(hdr);
                 #[cfg(not(windows))]
                 let display_hdr = hdr;
+                #[cfg(windows)]
+                let output_hdr = display_hdr.is_some();
+                #[cfg(not(windows))]
+                let output_hdr = true;
                 let forced_software = force_sw.load(std::sync::atomic::Ordering::Relaxed)
                     || pf_client_core::video::decode_pinned_to_software(&settings.decoder);
                 let pyrowave_ready = cfg!(not(all(target_os = "windows", target_arch = "aarch64")))
@@ -207,16 +220,23 @@ fn main() -> Result<()> {
                     forced_software,
                     pyrowave_ready,
                     stream_mode,
-                    display_hdr.is_some(),
+                    output_hdr,
                     || pf_client_core::video::hevc_444_hardware_decodable(vk.as_ref()),
                     || pf_client_core::video::hdr_presentable(vk.as_ref()),
                 );
                 if settings.enable_444 && !video_plan.hevc_444_hardware {
                     if let Some(bpp_x100) = video_plan.pyrowave_bpp_x100 {
+                        let depth = if video_plan.hdr_enabled {
+                            "10-bit HDR"
+                        } else if video_plan.ten_bit_sdr {
+                            "10-bit SDR"
+                        } else {
+                            "8-bit SDR"
+                        };
                         tracing::info!(
                             bpp_x100,
-                            "full chroma (4:4:4) requested on direct LAN — routing to PyroWave \
-                             4:4:4 (8-bit SDR)"
+                            depth,
+                            "full chroma (4:4:4) requested on direct LAN — routing to PyroWave 4:4:4"
                         );
                     } else {
                         tracing::warn!(
@@ -395,7 +415,7 @@ mod tests {
             run_plan(Some(&spec), &settings, false, false, m, false, false, false);
         assert_eq!(unsupported.preferred_codec, 0);
         assert_eq!(unsupported.video_caps & VIDEO_CAP_444, 0);
-        assert_ne!(unsupported.video_caps & VIDEO_CAP_10BIT, 0);
+        assert_eq!(unsupported.video_caps & VIDEO_CAP_10BIT, 0);
         assert_ne!(unsupported.exclude_codecs & CODEC_PYROWAVE, 0);
 
         let (_, supported) = run_plan(Some(&spec), &settings, false, false, m, false, true, false);
@@ -413,12 +433,20 @@ mod tests {
         let (_, sdr) = run_plan(Some(&spec), &settings, false, false, m, false, false, true);
         assert_eq!(sdr.preferred_codec, 0);
         assert_eq!(sdr.video_caps & VIDEO_CAP_HDR, 0);
-        assert_ne!(sdr.video_caps & VIDEO_CAP_10BIT, 0);
+        assert_eq!(sdr.video_caps & VIDEO_CAP_10BIT, 0);
         assert!(sdr.display_hdr.is_none());
+
+        let mut ten_bit_settings = settings.clone();
+        ten_bit_settings.ten_bit_sdr = true;
+        let (_, ten_bit_sdr) =
+            run_plan(Some(&spec), &ten_bit_settings, false, false, m, false, false, true);
+        assert_eq!(ten_bit_sdr.video_caps & VIDEO_CAP_HDR, 0);
+        assert_ne!(ten_bit_sdr.video_caps & VIDEO_CAP_10BIT, 0);
 
         let (_, hdr_blocked) =
             run_plan(Some(&spec), &settings, false, false, m, true, false, false);
         assert_eq!(hdr_blocked.video_caps & VIDEO_CAP_HDR, 0);
+        assert_eq!(hdr_blocked.video_caps & VIDEO_CAP_10BIT, 0);
         assert!(hdr_blocked.display_hdr.is_none());
 
         let (_, hdr_ok) = run_plan(Some(&spec), &settings, false, false, m, true, false, true);
@@ -429,17 +457,18 @@ mod tests {
 
     #[test]
     fn auto_pyrowave_bpp_ceiling_stays_under_900_mbps() {
-        for (m, expected) in [
-            (mode(2560, 1440, 60), Some(100)),
-            (mode(2560, 1440, 120), Some(100)),
-            (mode(2560, 1440, 240), Some(62)),
-            (mode(3840, 2160, 120), Some(55)),
-            (mode(3840, 2160, 240), None),
-            (mode(0, 1440, 60), None),
-            (mode(2560, 0, 60), None),
-            (mode(2560, 1440, 0), None),
+        for (m, expected_8, expected_10) in [
+            (mode(2560, 1440, 60), Some(100), Some(100)),
+            (mode(2560, 1440, 120), Some(100), Some(100)),
+            (mode(2560, 1440, 240), Some(62), Some(54)),
+            (mode(3840, 2160, 120), Some(55), None),
+            (mode(3840, 2160, 240), None, None),
+            (mode(0, 1440, 60), None, None),
+            (mode(2560, 0, 60), None, None),
+            (mode(2560, 1440, 0), None, None),
         ] {
-            assert_eq!(pyrowave_bpp_x100_for(m), expected, "{m:?}");
+            assert_eq!(pyrowave_bpp_x100_for(m, 8), expected_8, "{m:?}");
+            assert_eq!(pyrowave_bpp_x100_for(m, 10), expected_10, "{m:?}");
         }
     }
 
@@ -460,14 +489,118 @@ mod tests {
         assert_eq!(plan.codec, "pyrowave");
         assert_eq!(plan.pyrowave_bpp_x100, Some(100));
         assert!(!plan.ten_bit_sdr);
-        assert!(!plan.hdr_enabled);
+        assert!(plan.hdr_enabled);
         assert!(!plan.hevc_444_hardware);
         assert_eq!(params.preferred_codec, CODEC_PYROWAVE);
         assert!(params.want_444);
         assert_eq!(params.pyrowave_bpp_x100, 100);
         assert_eq!(params.exclude_codecs & CODEC_PYROWAVE, 0);
+        assert_eq!(
+            params.video_caps & (VIDEO_CAP_10BIT | VIDEO_CAP_HDR),
+            VIDEO_CAP_10BIT | VIDEO_CAP_HDR
+        );
+        assert!(params.display_hdr.is_some());
+
+        let (plan, params) = run_plan(
+            Some(&spec),
+            &settings,
+            false,
+            true,
+            mode(2560, 1440, 60),
+            false,
+            false,
+            false,
+        );
+        assert_eq!(plan.codec, "pyrowave");
+        assert_eq!(plan.pyrowave_bpp_x100, Some(100));
+        assert!(!plan.hdr_enabled);
         assert_eq!(params.video_caps & (VIDEO_CAP_10BIT | VIDEO_CAP_HDR), 0);
         assert!(params.display_hdr.is_none());
+    }
+
+    #[test]
+    fn hdr_pyrowave_budgets_ten_bit_and_keeps_fallback_hdr_plan() {
+        let spec = launch(true, true, None);
+        let settings = settings_for(&spec);
+
+        let (plan, params) = run_plan(
+            Some(&spec),
+            &settings,
+            false,
+            true,
+            mode(3840, 2160, 120),
+            true,
+            false,
+            true,
+        );
+        assert_eq!(plan.codec, "pyrowave");
+        assert_eq!(plan.pyrowave_bpp_x100, Some(55));
+        assert!(!plan.hdr_enabled);
+        assert_eq!(params.video_caps & (VIDEO_CAP_10BIT | VIDEO_CAP_HDR), 0);
+        assert!(params.display_hdr.is_none());
+
+        let (plan, params) = run_plan(
+            Some(&spec),
+            &settings,
+            false,
+            false,
+            mode(2560, 1440, 60),
+            true,
+            false,
+            true,
+        );
+        assert_eq!(plan.codec, "auto");
+        assert!(plan.hdr_enabled);
+        assert_eq!(
+            params.video_caps & (VIDEO_CAP_10BIT | VIDEO_CAP_HDR),
+            VIDEO_CAP_10BIT | VIDEO_CAP_HDR
+        );
+        assert!(params.display_hdr.is_some());
+    }
+
+    #[test]
+    fn hdr_probe_skips_disabled_and_software_launches() {
+        let spec = launch(false, true, None);
+        let settings = Settings::default();
+        let m = mode(2560, 1440, 60);
+
+        let plan = plan_desktop_video(
+            Some(&spec),
+            &settings,
+            true,
+            true,
+            m,
+            true,
+            || panic!("HEVC 4:4:4 probe must skip under software"),
+            || panic!("HDR probe must skip under software"),
+        );
+        assert!(!plan.hdr_enabled);
+
+        let mut hdr_off = settings.clone();
+        hdr_off.hdr_enabled = false;
+        let plan = plan_desktop_video(
+            Some(&spec),
+            &hdr_off,
+            false,
+            true,
+            m,
+            true,
+            || false,
+            || panic!("HDR probe must skip when HDR is off"),
+        );
+        assert!(!plan.hdr_enabled);
+
+        let plan = plan_desktop_video(
+            Some(&spec),
+            &settings,
+            false,
+            true,
+            m,
+            false,
+            || false,
+            || panic!("HDR probe must skip without an HDR output"),
+        );
+        assert!(!plan.hdr_enabled);
     }
 
     #[test]

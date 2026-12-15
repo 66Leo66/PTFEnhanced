@@ -554,6 +554,18 @@ pub(crate) fn open_session_encoder(
     )
 }
 
+/// The chroma the opened encoder carries: 4:2:0 when it declined the planned 4:4:4.
+pub(super) fn opened_chroma(
+    planned: crate::encode::ChromaFormat,
+    enc: &dyn crate::encode::Encoder,
+) -> crate::encode::ChromaFormat {
+    if planned.is_444() && !enc.caps().chroma_444 {
+        crate::encode::ChromaFormat::Yuv420
+    } else {
+        planned
+    }
+}
+
 /// The capturer selects the encoder site. Local, driver and worker encoders
 /// all fit the same view, including a mirrored monitor.
 #[allow(clippy::too_many_arguments)]
@@ -789,9 +801,9 @@ fn attach_pipeline(
     let opened_444 = enc.caps().chroma_444;
     if opened_444 != plan.chroma.is_444() {
         tracing::warn!(
-            negotiated_444 = plan.chroma.is_444(),
+            planned_444 = plan.chroma.is_444(),
             opened_444,
-            "encoder chroma disagrees with the negotiated Welcome — the client was told the other value"
+            "encoder chroma differs from the plan — the session reports the opened value"
         );
     }
     Ok(Pipeline {

@@ -348,6 +348,8 @@ pub extern "system" fn Java_io_unom_punktfunk_kit_NativeBridge_nativeStopVideo(
     jni_guard((), || {
         if let Some(h) = SESSIONS.get(handle) {
             h.video.stop();
+            h.video_failed
+                .store(false, std::sync::atomic::Ordering::Release);
         }
     })
 }

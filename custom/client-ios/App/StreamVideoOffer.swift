@@ -17,15 +17,16 @@ struct StreamRefreshPlan: Equatable, Sendable {
         return StreamRefreshPlan(openHz: panel, desiredHz: desired, policyMaxFps: policy)
     }
 
-    /// True when the host's display mode itself must change instead of pacing through `StreamPolicy`.
-    func needsModeSwitch(currentDisplayHz: UInt32, supportsStreamPolicy: Bool) -> Bool {
-        guard desiredHz != currentDisplayHz else { return false }
-        return !supportsStreamPolicy || desiredHz > currentDisplayHz
+    /// True when the display mode must change: a host with `StreamPolicy` only when the cap rises
+    /// above what this session already requested, a legacy host whenever the cap differs.
+    func needsModeSwitch(lastRequestedHz: UInt32, supportsStreamPolicy: Bool) -> Bool {
+        guard desiredHz != lastRequestedHz else { return false }
+        return !supportsStreamPolicy || desiredHz > lastRequestedHz
     }
 }
 
 /// Video codec, depth, and chroma handed to `ConnectOffer.resolve` off the main actor.
-/// Hardware HEVC 4:4:4 wins; allowed direct-LAN PyroWave 4:4:4 covers devices without it.
+/// Hardware HEVC 4:4:4 wins; wired direct-LAN PyroWave 4:4:4 covers devices without it.
 struct StreamVideoPolicy: Equatable, Sendable {
     let codec: String
     let tenBitSdr: Bool
@@ -34,12 +35,13 @@ struct StreamVideoPolicy: Equatable, Sendable {
     let hw444TenBit: Bool
     let pyrowaveBpp: Double?
 
-    /// Gates 4:4:4 on hardware HEVC probes first, then the direct-LAN automatic-rate PyroWave
-    /// fallback. The Metal probe runs only after the cheap fallback gates and 1 GbE budget pass.
+    /// Gates 4:4:4 on hardware HEVC probes first, then wired direct-LAN automatic-rate PyroWave.
+    /// The Metal probe runs only after the cheap fallback gates and 1 GbE budget pass.
     static func resolve(
         askHevc444: Bool,
         displayHDR: Bool,
         directLan: Bool,
+        wiredEthernet: Bool,
         wireMtuCap: UInt16,
         bitrateKbps: UInt32,
         width: UInt32,
@@ -61,13 +63,29 @@ struct StreamVideoPolicy: Equatable, Sendable {
                 pyrowaveBpp: nil
             )
         }
-        let bpp = askHevc444 && directLan && wireMtuCap == 0 && bitrateKbps == 0
-            ? pyrowaveBudgetBpp(width: width, height: height, openHz: openHz)
-            : nil
+        let pyroEligible = askHevc444 && directLan && wiredEthernet
+            && wireMtuCap == 0 && bitrateKbps == 0
+        var bpp: Double?
+        var tenBitSdr = true
+        if pyroEligible {
+            if displayHDR {
+                bpp = pyrowaveBudgetBpp(width: width, height: height, openHz: openHz, isTenBit: true)
+            } else if let tenBit = pyrowaveBudgetBpp(
+                width: width, height: height, openHz: openHz, isTenBit: true
+            ) {
+                bpp = tenBit
+            } else if let eightBit = pyrowaveBudgetBpp(
+                width: width, height: height, openHz: openHz, isTenBit: false
+            ) {
+                // An 8-bit SDR PyroWave budget clears VIDEO_CAP_10BIT; codec fallback keeps 10-bit SDR.
+                bpp = eightBit
+                tenBitSdr = false
+            }
+        }
         let usePyroWave = bpp != nil && pyroWave()
         return StreamVideoPolicy(
             codec: usePyroWave ? "pyrowave" : "auto",
-            tenBitSdr: true,
+            tenBitSdr: usePyroWave ? tenBitSdr : true,
             enable444: usePyroWave,
             hw444EightBit: can8,
             hw444TenBit: can10,
@@ -75,15 +93,18 @@ struct StreamVideoPolicy: Equatable, Sendable {
         )
     }
 
-    /// Highest automatic PyroWave bpp in [0.5, 1.0] that fits 900 Mbit/s at 4:4:4 10-bit.
+    /// Highest automatic PyroWave bpp in [0.5, 1.0] that fits 900 Mbit/s at 4:4:4 in the
+    /// negotiated depth; 10-bit adds 15%.
     static func pyrowaveBudgetBpp(
         width: UInt32,
         height: UInt32,
-        openHz: UInt32
+        openHz: UInt32,
+        isTenBit: Bool
     ) -> Double? {
         guard width > 0, height > 0, openHz > 0 else { return nil }
+        let depthFactor = isTenBit ? 1.15 : 1.0
         let bitsPerHundredth = Double(width) * Double(height) * Double(openHz)
-            * 1.625 * 1.15 / 100.0
+            * 1.625 * depthFactor / 100.0
         for hundredths in stride(from: 100, through: 50, by: -1) {
             if bitsPerHundredth * Double(hundredths) <= 900_000_000.0 {
                 return Double(hundredths) / 100.0
@@ -96,27 +117,33 @@ struct StreamVideoPolicy: Equatable, Sendable {
 #if canImport(PunktfunkKit)
 enum StreamVideoOffer {
     /// Builds the `ConnectOffer` and aligned `EffectiveSettings` with the hardware 4:4:4 probes,
-    /// PyroWave Metal check, and AV1 check. Call off the main actor.
+    /// wired-LAN PyroWave Metal check, and AV1 check. Call off the main actor.
     static func build(
         base: EffectiveSettings,
         mode: (width: UInt32, height: UInt32, hz: UInt32),
         displayHDR: Bool,
         askHevc444: Bool,
         directLan: Bool,
-        wireMtuCap: UInt16
+        wiredEthernet: Bool,
+        wireMtuCap: UInt16,
+        hw444EightBit: @autoclosure () -> Bool = Stage444Probe.hwDecode444_8bit,
+        hw444TenBit: @autoclosure () -> Bool = Stage444Probe.hwDecode444_10bit,
+        pyroWave: @autoclosure () -> Bool = MetalWaveletDecoder.supported,
+        av1: @autoclosure () -> Bool = AV1.hardwareDecodeSupported
     ) -> (settings: EffectiveSettings, offer: ConnectOffer) {
         let policy = StreamVideoPolicy.resolve(
             askHevc444: askHevc444,
             displayHDR: displayHDR,
             directLan: directLan,
+            wiredEthernet: wiredEthernet,
             wireMtuCap: wireMtuCap,
             bitrateKbps: UInt32(clamping: base.bitrateKbps),
             width: mode.width,
             height: mode.height,
             openHz: mode.hz,
-            hw444EightBit: Stage444Probe.hwDecode444_8bit,
-            hw444TenBit: Stage444Probe.hwDecode444_10bit,
-            pyroWave: MetalWaveletDecoder.supported
+            hw444EightBit: hw444EightBit(),
+            hw444TenBit: hw444TenBit(),
+            pyroWave: pyroWave()
         )
         var settings = base
         settings.codec = policy.codec
@@ -131,7 +158,7 @@ enum StreamVideoOffer {
             mode: mode,
             displayHDR: displayHDR,
             pyroWave: policy.codec == "pyrowave",
-            av1: AV1.hardwareDecodeSupported,
+            av1: av1(),
             hw444EightBit: policy.hw444EightBit,
             hw444TenBit: policy.hw444TenBit
         )
@@ -151,8 +178,8 @@ enum StreamSessionEnd {
         }
     }
 
-    /// Distinguishes a local decoder backstop (`endReasonRaw == 0`, connection still open) from a
-    /// host rejection, network drop, or deliberate remote close.
+    /// Names why a live session ended. Reason zero is a local decoder backstop only before the
+    /// first frame; after one it is an unknown close.
     static func message(
         endReasonRaw: UInt8,
         hostRejectionMessage: String?,
@@ -167,23 +194,67 @@ enum StreamSessionEnd {
         }
         switch endReasonRaw {
         case 0:
-            let codec = codecLabel(codecWire)
-            if isChroma444 {
-                return "This device couldn't decode the \(codec) 4:4:4 stream. Try turning off 4:4:4 or lowering the resolution."
+            if firstFrameSeen {
+                return unexpectedEnded()
             }
-            return "This device couldn't decode the \(codec) stream. Try lowering the resolution."
+            return decodeFailure(codecWire: codecWire, isChroma444: isChroma444)
         case 1:
             return ""
         case 2, 3:
-            return "Session ended by remote host"
+            return hostClosed()
         case 4:
-            return "The host ended the session with an error."
+            return hostError()
         case 5:
-            return "Connection to the host was lost."
+            return lost()
         default:
-            return firstFrameSeen
-                ? "Session ended by remote host"
-                : "The session ended before the first frame arrived."
+            return unexpectedEnded()
         }
+    }
+
+    private static func decodeFailure(codecWire: UInt8, isChroma444: Bool) -> String {
+        let codec = codecLabel(codecWire)
+#if canImport(PunktfunkKit)
+        if isChroma444 {
+            return String(localized: L10n.endedDecodeFailed444)
+        }
+        return L10n.endedDecodeFailed(codec: codec)
+#else
+        if isChroma444 {
+            return "Couldn't decode the 4:4:4 video. Turn off 4:4:4 or lower the resolution."
+        }
+        return "Couldn't start decoding the \(codec) video on this device"
+#endif
+    }
+
+    private static func hostClosed() -> String {
+#if canImport(PunktfunkKit)
+        return String(localized: L10n.endedClosed)
+#else
+        return "The host closed the connection."
+#endif
+    }
+
+    private static func hostError() -> String {
+#if canImport(PunktfunkKit)
+        return String(localized: L10n.endedHostError)
+#else
+        return "The host ended the stream because of an error"
+#endif
+    }
+
+    private static func lost() -> String {
+#if canImport(PunktfunkKit)
+        return String(localized: L10n.endedLost)
+#else
+        return "Connection lost"
+#endif
+    }
+
+    private static func unexpectedEnded() -> String {
+#if canImport(PunktfunkKit)
+        return String(localized: L10n.endedUnexpected)
+#else
+        return "The stream stopped unexpectedly"
+#endif
     }
 }

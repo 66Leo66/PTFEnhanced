@@ -18,13 +18,20 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         return true
     }
 
+    /// Before iOS 27 an attached monitor's scene arrives here and goes to
+    /// `ExternalDisplaySceneDelegate` so a stream fills it instead of a mirror. iOS 27
+    /// registers the stream's scene accessory instead.
     func application(
         _ application: UIApplication,
         configurationForConnecting connectingSceneSession: UISceneSession,
         options: UIScene.ConnectionOptions
     ) -> UISceneConfiguration {
-        let cfg = UISceneConfiguration(name: "Default Configuration", sessionRole: connectingSceneSession.role)
-        cfg.delegateClass = SceneDelegate.self
+        let cfg = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        if connectingSceneSession.role == .windowExternalDisplayNonInteractive {
+            cfg.delegateClass = ExternalDisplaySceneDelegate.self
+        } else {
+            cfg.delegateClass = SceneDelegate.self
+        }
         return cfg
     }
 }

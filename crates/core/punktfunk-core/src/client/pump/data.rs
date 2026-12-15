@@ -31,8 +31,7 @@ pub(super) struct DataPump {
     /// Rate the host actually configured (Welcome echo; old host echoes 0).
     pub(super) resolved_bitrate_kbps: u32,
     pub(super) negotiated_codec: u8,
-    /// Negotiated bit depth and chroma. Mode switches do not change them;
-    /// carried so the stream-shape cap can be recomputed for a new geometry.
+    /// Negotiated bit depth and chroma, seeded into the feed at connect.
     pub(super) bit_depth: u8,
     pub(super) chroma_format: u8,
     /// Host marks idle-keepalive repeats (`USER_FLAG_REPEAT` / Welcome
@@ -45,10 +44,11 @@ pub(super) struct DataPump {
     /// Audio-plane wire reservation, spent whether video flows or not.
     pub(super) audio_reserved_kbps: u32,
     /// Mode+codec ceiling ([`crate::abr::stream_ceiling_kbps`]) for the
-    /// negotiated geometry, PyroWave's pin; recomputed by the driver on a mode switch.
+    /// negotiated geometry, PyroWave's pin; the driver recomputes it on mode
+    /// and format switches.
     pub(super) stream_cap_kbps: u32,
-    /// Client hardware decoder bitrate ceiling for the negotiated codec, kbps.
-    pub(super) decoder_cap_kbps: Option<u32>,
+    /// Client hardware decoder bitrate ceilings by codec, kbps.
+    pub(super) decoder_max_kbps: crate::client::DecoderBitrateCaps,
     /// PyroWave: [`crate::pyrowave::BPP_FLOOR`] at the negotiated geometry.
     pub(super) pyrowave_floor_kbps: Option<u32>,
     /// Negotiated refresh, not the request still sitting in `shared.mode`.
@@ -102,6 +102,8 @@ struct PumpLoop {
     awaiting_idr: bool,
     /// Epoch of the last frame handed on; a new one may move the mode ([`super::anchor`]).
     last_epoch: Option<u8>,
+    /// The video format last handed to the feed's driver.
+    video_format: crate::quic::VideoFormat,
     /// When the socket's drop count was last read.
     sock_read: Instant,
     /// `PUNKTFUNK_PERF`: recv/decrypt/reassemble split plus AU inter-arrival
@@ -193,6 +195,11 @@ impl DataPump {
         self.shared
             .frames
             .set_all_intra(self.negotiated_codec == crate::quic::CODEC_PYROWAVE);
+        let video_format = *self
+            .shared
+            .video_format
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut lp = PumpLoop {
             feed: self.feed(Instant::now()),
             rate_generation: 0,
@@ -204,6 +211,7 @@ impl DataPump {
             unconsumed_aus: 0,
             awaiting_idr: false,
             last_epoch: None,
+            video_format,
             sock_read: Instant::now(),
             perf: std::env::var("PUNKTFUNK_PERF")
                 .is_ok_and(|v| v != "0")
@@ -610,7 +618,7 @@ mod tests {
             serves_ramp: false,
             audio_reserved_kbps: 256,
             stream_cap_kbps: 100_000,
-            decoder_cap_kbps: None,
+            decoder_max_kbps: crate::client::DecoderBitrateCaps::default(),
             pyrowave_floor_kbps: None,
             refresh_hz: 60,
             nack: false,

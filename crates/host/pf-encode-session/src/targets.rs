@@ -523,9 +523,13 @@ impl Targets {
             // immediate context is multithread-protected by whoever made it.
             unsafe {
                 self.ctx.CopyResource(&slots[i], src);
-                self.ctx.Flush();
+                if !defer {
+                    self.ctx.Flush();
+                }
             }
-            self.flushed[i] = true;
+            if !defer {
+                self.flushed[i] = true;
+            }
             return Ok(());
         }
         if !defer {

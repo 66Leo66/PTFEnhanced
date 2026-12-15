@@ -17,6 +17,7 @@ internal const val PYROWAVE_AUTO_BPP_MIN = 50
 internal const val PYROWAVE_AUTO_BPP_MAX = 100
 private const val PYROWAVE_AUTO_BUDGET_BPS = 900_000_000.0
 private const val PYROWAVE_444_8BIT_SCALE = 1.625
+private const val PYROWAVE_10BIT_SCALE = 1.15
 
 /** Ranked decoder pick for one MIME, handed to `NativeBridge.nativeStartVideo`. */
 data class DecoderChoice(
@@ -67,18 +68,26 @@ internal data class DecoderFacts(
 object AndroidVideoDecoders {
     private val MIMES = listOf("video/avc", "video/hevc", "video/av01")
 
-    private val hevc444Profiles: Set<Int> by lazy { readHevc444ProfileConstants() }
+    private val hevc444Profiles: Set<Int> by lazy {
+        readProfileConstants("HEVCProfileMain444", "HEVCProfileMain44410")
+    }
+    private val hevc444TenBitProfiles: Set<Int> by lazy {
+        readProfileConstants("HEVCProfileMain44410")
+    }
+    @Volatile
+    private var offeredPicks: Map<String, DecoderChoice?>? = null
 
     /**
      * Probed codec bits, 10-bit SDR, 4:4:4 gate, multi-slice, partial-frame, and range flags.
      * A 4:4:4 ask without hardware HEVC 4:4:4 may enable PyroWave 4:4:4 on an eligible
-     * direct-LAN automatic-bitrate route when the open mode fits the auto bitrate budget;
+     * wired direct-LAN automatic-bitrate route when the open mode fits the auto bitrate budget;
      * the native probe runs lazily off the main thread.
      */
     fun offer(
         need: DecodeNeed,
         askHevc444: Boolean,
         directLan: Boolean,
+        wiredEthernet: Boolean,
         wireMtuCap: Int,
         bitrateKbps: Int,
         openMode: DecodeNeed,
@@ -91,36 +100,41 @@ object AndroidVideoDecoders {
                 facts(info, caps, mime, need, trust)
             }
         }
-        return resolveVideoOffer(
+        val resolved = resolveVideoOfferDetailed(
             facts = facts,
             askHevc444 = askHevc444,
             api = api,
             vendorApi = vendorApiLevel(),
             hevc444Profiles = hevc444Profiles,
+            hevc444TenBitProfiles = hevc444TenBitProfiles,
             listed = infos != null,
             directLan = directLan,
+            wiredEthernet = wiredEthernet,
             wireMtuCap = wireMtuCap,
             bitrateKbps = bitrateKbps,
             openMode = openMode,
             pyroCapable = { NativeBridge.nativePyrowaveCapable() },
         )
+        offeredPicks = MIMES.associateWith { mime ->
+            resolved.picks[mime]?.let { DecoderChoice(it.name, it.lowLatency, it.pixelRate) }
+        }
+        return resolved.offer
     }
 
-    /** Best hardware decoder for [mime], or null to let the platform resolve its default. */
+    /** Decoder chosen for [mime] by the last offer, or the current best pick when none ran. */
     fun pickDecoder(mime: String): DecoderChoice? {
         if (mime.isEmpty()) return null
+        offeredPicks?.let { return it[mime] }
         val infos = codecInfos() ?: return null
         val facts = decoders(infos, mime).map { (info, caps) -> facts(info, caps, mime, null, false) }
         val best = bestDecoder(facts, Build.VERSION.SDK_INT) ?: return null
         return DecoderChoice(best.name, best.lowLatency, best.pixelRate)
     }
 
-    private fun readHevc444ProfileConstants(): Set<Int> {
-        val names = listOf("HEVCProfileMain444", "HEVCProfileMain44410")
-        return names.mapNotNull { field ->
+    private fun readProfileConstants(vararg names: String): Set<Int> =
+        names.mapNotNull { field ->
             runCatching { CodecProfileLevel::class.java.getField(field).getInt(null) }.getOrNull()
         }.toSet()
-    }
 
     private fun vendorApiLevel(): Int = runCatching {
         Class.forName("android.os.SystemProperties")
@@ -234,6 +248,15 @@ internal fun bestDecoder(decoders: List<DecoderFacts>, api: Int): DecoderFacts? 
         (if (f.isHardware(api)) 100 else 0) + (if (vendor) 40 else 0) + (if (f.lowLatency) 20 else 0)
     }
 
+/** Winning decoder per MIME: fitting decoders when any hardware decoder fits, else every usable one. */
+private fun selectDecoders(facts: List<DecoderFacts>, api: Int): Map<String, DecoderFacts> {
+    val anyHardwareFits = facts.any { it.usable() && it.isHardware(api) && it.fits }
+    return facts.groupBy { it.mime }.mapNotNull { (mime, candidates) ->
+        val eligible = candidates.filter { it.usable() && (it.fits || !anyHardwareFits) }
+        bestDecoder(eligible, api)?.let { mime to it }
+    }.toMap()
+}
+
 /** Qualcomm HALs below vendor API 33 ignore full-range BT.709 tags and clip studio range. */
 internal fun limitedOnlyBt709Hal(decoder: String, vendorApi: Int): Boolean {
     val name = decoder.lowercase()
@@ -252,6 +275,12 @@ internal fun normalizeDecoderMaxKbps(upperBps: Int?): Int {
     return kbps
 }
 
+/** Hardware offer together with the winning decoder per MIME. */
+internal data class ResolvedVideoOffer(
+    val offer: VideoOffer,
+    val picks: Map<String, DecoderFacts>,
+)
+
 /**
  * Resolves honest wire capabilities from probed decoder facts plus any PyroWave fallback.
  * Hardware HEVC 4:4:4 wins even on EasyTier; PyroWave 4:4:4 only fills an eligible 4:4:4 ask.
@@ -262,29 +291,66 @@ internal fun resolveVideoOffer(
     api: Int,
     vendorApi: Int,
     hevc444Profiles: Set<Int>,
+    hevc444TenBitProfiles: Set<Int> = emptySet(),
     listed: Boolean = true,
     directLan: Boolean = false,
+    wiredEthernet: Boolean = false,
     wireMtuCap: Int = 0,
     bitrateKbps: Int = 0,
     openMode: DecodeNeed? = null,
     pyroCapable: () -> Boolean = { false },
-): VideoOffer {
-    val offer = resolveHardwareOffer(
+): VideoOffer = resolveVideoOfferDetailed(
+    facts = facts,
+    askHevc444 = askHevc444,
+    api = api,
+    vendorApi = vendorApi,
+    hevc444Profiles = hevc444Profiles,
+    hevc444TenBitProfiles = hevc444TenBitProfiles,
+    listed = listed,
+    directLan = directLan,
+    wiredEthernet = wiredEthernet,
+    wireMtuCap = wireMtuCap,
+    bitrateKbps = bitrateKbps,
+    openMode = openMode,
+    pyroCapable = pyroCapable,
+).offer
+
+internal fun resolveVideoOfferDetailed(
+    facts: List<DecoderFacts>,
+    askHevc444: Boolean,
+    api: Int,
+    vendorApi: Int,
+    hevc444Profiles: Set<Int>,
+    hevc444TenBitProfiles: Set<Int> = emptySet(),
+    listed: Boolean = true,
+    directLan: Boolean = false,
+    wiredEthernet: Boolean = false,
+    wireMtuCap: Int = 0,
+    bitrateKbps: Int = 0,
+    openMode: DecodeNeed? = null,
+    pyroCapable: () -> Boolean = { false },
+): ResolvedVideoOffer {
+    val hardware = resolveHardwareOfferDetailed(
         facts = facts,
         askHevc444 = askHevc444,
         api = api,
         vendorApi = vendorApi,
         hevc444Profiles = hevc444Profiles,
+        hevc444TenBitProfiles = hevc444TenBitProfiles,
         listed = listed,
     )
-    return applyPyrowaveFallback(
-        offer = offer,
-        askHevc444 = askHevc444,
-        directLan = directLan,
-        wireMtuCap = wireMtuCap,
-        bitrateKbps = bitrateKbps,
-        openMode = openMode,
-        pyroCapable = pyroCapable,
+    return ResolvedVideoOffer(
+        offer = applyPyrowaveFallback(
+            offer = hardware.offer,
+            askHevc444 = askHevc444,
+            directLan = directLan,
+            wiredEthernet = wiredEthernet,
+            wireMtuCap = wireMtuCap,
+            bitrateKbps = bitrateKbps,
+            openMode = openMode,
+            pyroCapable = pyroCapable,
+        ),
+        picks = hardware.picks,
     )
 }
 
@@ -295,115 +361,146 @@ internal fun resolveHardwareOffer(
     api: Int,
     vendorApi: Int,
     hevc444Profiles: Set<Int>,
+    hevc444TenBitProfiles: Set<Int> = emptySet(),
     listed: Boolean = true,
-): VideoOffer {
+): VideoOffer = resolveHardwareOfferDetailed(
+    facts = facts,
+    askHevc444 = askHevc444,
+    api = api,
+    vendorApi = vendorApi,
+    hevc444Profiles = hevc444Profiles,
+    hevc444TenBitProfiles = hevc444TenBitProfiles,
+    listed = listed,
+).offer
+
+internal fun resolveHardwareOfferDetailed(
+    facts: List<DecoderFacts>,
+    askHevc444: Boolean,
+    api: Int,
+    vendorApi: Int,
+    hevc444Profiles: Set<Int>,
+    hevc444TenBitProfiles: Set<Int> = emptySet(),
+    listed: Boolean = true,
+): ResolvedVideoOffer {
     if (!listed) {
-        return VideoOffer(
-            codecBits = CODEC_H264 or CODEC_HEVC,
-            preferredCodec = 0,
-            hevc444 = false,
-            tenBitSdr = false,
-            multiSliceOk = false,
-            framePartsOk = false,
-            studioRange = false,
-            hevc444Hardware = false,
+        return ResolvedVideoOffer(
+            offer = VideoOffer(
+                codecBits = CODEC_H264 or CODEC_HEVC,
+                preferredCodec = 0,
+                hevc444 = false,
+                tenBitSdr = false,
+                multiSliceOk = false,
+                framePartsOk = false,
+                studioRange = false,
+                hevc444Hardware = false,
+            ),
+            picks = emptyMap(),
         )
     }
-    val sized = facts.any { it.usable() && it.isHardware(api) && it.fits }
-    fun hwMatches(mime: String, predicate: (DecoderFacts) -> Boolean = { true }): Boolean =
-        facts.any { f ->
-            f.mime == mime && f.usable() && f.isHardware(api) && (f.fits || !sized) && predicate(f)
-        }
-
-    val hevcOk = hwMatches("video/hevc")
-    val av1Ok = hwMatches("video/av01")
+    val picks = selectDecoders(facts, api)
+    val h264 = picks["video/avc"]
+    val hevc = picks["video/hevc"]?.takeIf { it.isHardware(api) }
+    val av1 = picks["video/av01"]?.takeIf { it.isHardware(api) }
+    val hevcOk = hevc != null
+    val av1Ok = av1 != null
     val codecBits = CODEC_H264 or
         (if (hevcOk) CODEC_HEVC else 0) or
         (if (av1Ok) CODEC_AV1 else 0)
 
-    val hevc10 = hevcOk && hwMatches("video/hevc") { f -> f.profiles.any { it in TEN_BIT_PROFILES } }
-    val av110 = av1Ok && hwMatches("video/av01") { f -> f.profiles.any { it in TEN_BIT_PROFILES } }
-    val tenBitSdr = (hevcOk || av1Ok) && (!hevcOk || hevc10) && (!av1Ok || av110)
+    val hevc10 = hevc?.profiles?.any { it in TEN_BIT_PROFILES } == true
+    val av110 = av1?.profiles?.any { it in TEN_BIT_PROFILES } == true
 
-    val hevc444Hardware = hevcOk && hevc444Profiles.isNotEmpty() &&
-        hwMatches("video/hevc") { f -> f.profiles.any { it in hevc444Profiles } }
+    val hevc444Hardware = hevc != null && hevc444Profiles.isNotEmpty() &&
+        hevc.profiles.any { it in hevc444Profiles }
     val effectiveHevc444 = askHevc444 && hevc444Hardware
+    val hevc444TenBit = effectiveHevc444 && hevc444TenBitProfiles.isNotEmpty() &&
+        hevc?.profiles?.any { it in hevc444TenBitProfiles } == true
+    val tenBitSdr = (hevcOk || av1Ok) &&
+        (!hevcOk || hevc10 || hevc444TenBit) &&
+        (!av1Ok || av110) &&
+        (!effectiveHevc444 || hevc444TenBit)
     val preferredCodec = if (effectiveHevc444) CODEC_HEVC else 0
 
-    val allFacts = facts.map { it.copy(fits = true) }
     val advertisedMimes = listOfNotNull(
         "video/avc",
         "video/hevc".takeIf { hevcOk },
         "video/av01".takeIf { av1Ok },
     )
-    val picks = advertisedMimes.map { mime ->
-        mime to bestDecoder(allFacts.filter { it.mime == mime }, api)
-    }
-    val multiSliceOk = picks.all { (_, pick) ->
+    val advertisedPicks = advertisedMimes.map { mime -> mime to picks[mime] }
+    val multiSliceOk = advertisedPicks.all { (_, pick) ->
         val name = pick?.name?.lowercase() ?: return@all false
         !name.startsWith("omx.amlogic") && !name.startsWith("c2.amlogic")
     }
-    val framePartsOk = picks.all { (_, pick) -> pick?.partialFrame == true }
-    val studioRange = picks.any { (_, pick) ->
+    val framePartsOk = advertisedPicks.all { (_, pick) -> pick?.partialFrame == true }
+    val studioRange = advertisedPicks.any { (_, pick) ->
         pick != null && limitedOnlyBt709Hal(pick.name, vendorApi)
     }
 
-    val picksByMime = picks.toMap()
-
-    return VideoOffer(
-        codecBits = codecBits,
-        preferredCodec = preferredCodec,
-        hevc444 = effectiveHevc444,
-        tenBitSdr = tenBitSdr,
-        multiSliceOk = multiSliceOk,
-        framePartsOk = framePartsOk,
-        studioRange = studioRange,
-        hevc444Hardware = hevc444Hardware,
-        maxH264Kbps = picksByMime["video/avc"]?.maxBitrateKbps ?: 0,
-        maxHevcKbps = picksByMime["video/hevc"]?.maxBitrateKbps ?: 0,
-        maxAv1Kbps = picksByMime["video/av01"]?.maxBitrateKbps ?: 0,
+    return ResolvedVideoOffer(
+        offer = VideoOffer(
+            codecBits = codecBits,
+            preferredCodec = preferredCodec,
+            hevc444 = effectiveHevc444,
+            tenBitSdr = tenBitSdr,
+            multiSliceOk = multiSliceOk,
+            framePartsOk = framePartsOk,
+            studioRange = studioRange,
+            hevc444Hardware = hevc444Hardware,
+            maxH264Kbps = h264?.maxBitrateKbps ?: 0,
+            maxHevcKbps = hevc?.maxBitrateKbps ?: 0,
+            maxAv1Kbps = av1?.maxBitrateKbps ?: 0,
+        ),
+        picks = picks,
     )
 }
 
 /**
- * PyroWave 4:4:4 fallback for a 4:4:4 ask without hardware HEVC 4:4:4: direct LAN, no MTU cap,
- * automatic bitrate, a fitting open mode, and a successful cached GPU probe. Failures keep 4:2:0.
+ * PyroWave 4:4:4 fallback for a 4:4:4 ask without hardware HEVC 4:4:4: a wired direct LAN,
+ * no MTU cap, automatic bitrate, a fitting open mode, and a successful cached GPU probe.
+ * Keeps 10-bit SDR with a 10-bit-fitting bitrate when offered; otherwise budgets 8-bit SDR.
  */
 internal fun applyPyrowaveFallback(
     offer: VideoOffer,
     askHevc444: Boolean,
     directLan: Boolean,
+    wiredEthernet: Boolean,
     wireMtuCap: Int,
     bitrateKbps: Int,
     openMode: DecodeNeed?,
     pyroCapable: () -> Boolean,
 ): VideoOffer {
-    if (!askHevc444 || offer.hevc444Hardware || !directLan ||
+    if (!askHevc444 || offer.hevc444Hardware || !directLan || !wiredEthernet ||
         wireMtuCap != 0 || bitrateKbps != 0
     ) return offer
-    val bppX100 = pyrowaveBppX100For(openMode) ?: return offer
+    val mode = openMode ?: return offer
+    val tenBitBppX100 = if (offer.tenBitSdr) pyrowaveBppX100For(mode, tenBit = true) else null
+    val bppX100 = tenBitBppX100 ?: pyrowaveBppX100For(mode) ?: return offer
     val capable = runCatching(pyroCapable).getOrDefault(false)
     if (!capable) return offer
     return offer.copy(
         codecBits = offer.codecBits or CODEC_PYROWAVE,
         preferredCodec = CODEC_PYROWAVE,
         pyrowaveBppX100 = bppX100,
-        tenBitSdr = false,
+        tenBitSdr = tenBitBppX100 != null,
     )
 }
 
-/**
- * Highest hundredths of a bit per pixel in `[50, 100]` whose 4:4:4 8-bit rate fits 90% of a 1 GbE link.
- * Returns null when the mode is invalid or even 0.5 bpp exceeds the budget.
- */
-internal fun pyrowaveBppX100For(mode: DecodeNeed?): Int? {
-    if (mode == null || mode.width <= 0 || mode.height <= 0 || mode.fps <= 0) return null
+private fun pyrowaveFitsBudget(mode: DecodeNeed, bppX100: Int, tenBit: Boolean): Boolean {
     val pixelsPerSecond =
         mode.width.toDouble() * mode.height.toDouble() * mode.fps.toDouble()
+    val scale = PYROWAVE_444_8BIT_SCALE * if (tenBit) PYROWAVE_10BIT_SCALE else 1.0
+    val bitsPerSecond = pixelsPerSecond * scale * (bppX100 / 100.0)
+    return bitsPerSecond <= PYROWAVE_AUTO_BUDGET_BPS
+}
+
+/**
+ * Highest hundredths of a bit per pixel in `[50, 100]` whose 4:4:4 rate fits 90% of a 1 GbE
+ * link at the requested depth. Returns null when the mode is invalid or even 0.5 bpp exceeds it.
+ */
+internal fun pyrowaveBppX100For(mode: DecodeNeed?, tenBit: Boolean = false): Int? {
+    if (mode == null || mode.width <= 0 || mode.height <= 0 || mode.fps <= 0) return null
     for (hundredths in PYROWAVE_AUTO_BPP_MAX downTo PYROWAVE_AUTO_BPP_MIN) {
-        val bitsPerSecond =
-            pixelsPerSecond * PYROWAVE_444_8BIT_SCALE * (hundredths.toDouble() / 100.0)
-        if (bitsPerSecond <= PYROWAVE_AUTO_BUDGET_BPS) return hundredths
+        if (pyrowaveFitsBudget(mode, hundredths, tenBit)) return hundredths
     }
     return null
 }

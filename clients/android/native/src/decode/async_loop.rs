@@ -308,7 +308,7 @@ pub(super) fn run_async(
             } => {
                 let next = if silent_drop {
                     let bottom = ladder_for(&client, &opts).0.len().saturating_sub(1);
-                    after_silent_drop(&mut barren, &mut floor, bottom)
+                    after_silent_drop(&mut barren, &mut floor, bottom, clean)
                 } else {
                     after_failure(&mut barren, &mut floor, rendered, clean, lower)
                 };
@@ -329,9 +329,16 @@ pub(super) fn run_async(
                             "decode: {barren} rebuilt decoders in a row showed no steady picture — \
                              giving up; video stays frozen until the stream restarts"
                         );
-                        opts.video_failed.store(true, Ordering::Release);
+                        if !shutdown.load(Ordering::Relaxed) && !client.is_session_ended() {
+                            opts.video_failed.store(true, Ordering::Release);
+                        }
                         return;
                     }
+                    Retry::Rebuild { stepped_down: true } if silent_drop => log::warn!(
+                        "decode: a decoder fed a keyframe showed nothing across \
+                         {SILENT_DROP_WINDOWS} silent windows — the next one starts at rung {}",
+                        floor.rung()
+                    ),
                     Retry::Rebuild { stepped_down: true } => log::warn!(
                         "decode: two decoders in a row failed on an unbroken stream within \
                          {SETTLED_FRAMES} frames — the next one starts at rung {}",
@@ -1139,6 +1146,8 @@ struct State {
     wedged: bool,
     /// Set when the decoder consumed AUs across barren windows without ever emitting a frame.
     silent_dropped: bool,
+    /// A keyframe went into the codec: silent-drop may judge a decoder only after one.
+    keyframe_fed: bool,
     /// The sink's `ShowsNothing` verdict, for `housekeeping` to end the run on.
     shows_nothing: bool,
     stall: InputStall,
@@ -1383,6 +1392,7 @@ impl State {
             fatal: false,
             wedged: false,
             silent_dropped: false,
+            keyframe_fed: false,
             shows_nothing: false,
             stall: InputStall::default(),
             silence: OutputSilence::default(),
@@ -1735,6 +1745,7 @@ impl State {
         pass.fed_any = true;
         // A keyframe needs no reference. Anything else fed after a loss may name the lost AU.
         if piece.keyframe {
+            self.keyframe_fed = true;
             self.loss_open = false;
             let av1 = ctx.client.video_format().codec == punktfunk_core::quic::CODEC_AV1;
             self.av1_render = render_after(self.av1_render, av1, || {
@@ -1926,7 +1937,10 @@ impl State {
             waiting,
             pass.aus_dropped,
         );
-        if self.silent_drop.poll(self.fed, self.rendered, starved) {
+        if self
+            .silent_drop
+            .poll(self.fed, self.rendered, self.keyframe_fed, starved)
+        {
             log::warn!(
                 "decode: {} AUs fed across {} silent windows with no output — treating the \
                  decoder as refusing this stream",

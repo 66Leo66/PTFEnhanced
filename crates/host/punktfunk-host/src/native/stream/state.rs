@@ -554,17 +554,24 @@ impl StreamState {
             });
     }
 
-    /// Epoch 0 is told when bring-up adopted an ask, or when the first build's geometry or
-    /// encoded format differs from the Welcome. Only an adopted ask the display missed corrects
-    /// a client that takes no configs.
-    fn tell_connect(&self, adopted: bool) {
+    /// Tell what the first build delivers and encodes when it adopted an ask, or when its
+    /// geometry or format differs from the Welcome. A format mismatch starts epoch 1 so frame 0
+    /// reaches the new decoder. Only an adopted ask the display missed corrects a client that
+    /// takes no configs.
+    fn tell_connect(&mut self, adopted: bool) {
         let (g, t) = (&self.live.geometry, &self.facts.terms);
         let delivered = g.delivered();
         let built = (delivered, g.picture().wire(delivered));
         let welcome = (t.hello.mode, t.intent.picture().wire(t.hello.mode));
         let format = format_of(&self.plan, &*self.live.capturer, self.bit_depth);
-        if adopted || built != welcome || format != t.welcome_format() {
-            self.tell_format(adopted && delivered != g.intent().mode(), format);
+        let mismatch = format != t.welcome_format();
+        let tell = adopted || built != welcome || mismatch;
+        let corrects = adopted && delivered != g.intent().mode();
+        if mismatch {
+            self.live.epoch = self.live.epoch.wrapping_add(1);
+        }
+        if tell {
+            self.tell_format(corrects, format);
         }
     }
 
@@ -621,6 +628,7 @@ impl StreamState {
                 &fec,
             )?,
         };
+        plan.chroma = super::pipeline::opened_chroma(plan.chroma, &*pipe.enc);
         plan = plan.captured_by(&*pipe.capturer);
         let live = first_live(
             pipe,
@@ -2083,6 +2091,27 @@ mod tests {
         assert_eq!((settled, adopted, left), (hd, false, Some(ask)));
     }
 
+    /// An encoder that encodes nothing and reports the given chroma capability.
+    struct CapsEnc(bool);
+
+    impl crate::encode::Encoder for CapsEnc {
+        fn submit(&mut self, _frame: &crate::capture::CapturedFrame) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self) -> anyhow::Result<Option<crate::encode::EncodedFrame>> {
+            Ok(None)
+        }
+        fn flush(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn caps(&self) -> crate::encode::EncoderCaps {
+            crate::encode::EncoderCaps {
+                chroma_444: self.0,
+                ..Default::default()
+            }
+        }
+    }
+
     /// A first pipeline at `mode` whose frames come at `mode`'s rate, encoded at `encoded`,
     /// opened at `kbps`.
     fn first_pipeline(mode: punktfunk_core::Mode, encoded: (u32, u32), kbps: u32) -> Pipeline {
@@ -2143,6 +2172,8 @@ mod tests {
             let terms = Arc::get_mut(&mut f.st.facts.terms).expect("the fake's own terms");
             (terms.intent, terms.hello.mode) = (intent, intent.mode());
         }
+        let mut plan = *plan;
+        plan.chroma = super::pipeline::opened_chroma(plan.chroma, &*pipe.enc);
         let (retarget_tx, mut retarget) = tokio::sync::mpsc::unbounded_channel();
         let built = pipe.geometry.reframed(intent, pipe.geometry.reframe());
         let pipe = Pipeline {
@@ -2150,7 +2181,7 @@ mod tests {
             ..pipe
         };
         f.st.live = first_live(pipe, &mut f.st.display, &f.st.shared, kbps, &retarget_tx);
-        (f.st.plan, f.st.bit_depth) = (*plan, plan.bit_depth);
+        (f.st.plan, f.st.bit_depth) = (plan, plan.bit_depth);
         f.st.tell_connect(adopted);
         let rate = retarget.try_recv().ok().map(|(kbps, _)| kbps);
         (f.told.try_recv().ok(), rate)
@@ -2246,6 +2277,7 @@ mod tests {
             let pipe = first_pipeline(r.delivered, r.encoded, r.built_kbps);
             let at = asked(r.mode, r.view);
             let told = connect(&mut f, pipe, (at, r.kbps), r.adopted, &plan);
+            assert_eq!(f.st.live.epoch, 0, "{}: epoch kept", r.name);
             assert_eq!(told, r.told, "{} ({:?})", r.name, r.verdict);
         }
     }
@@ -2325,7 +2357,7 @@ mod tests {
             assert!(told, "{name}: unexpected tell");
             assert_eq!(
                 (d.epoch, d.delivered, d.picture.mode(), d.picture.wire(m)),
-                (0, m, m, None),
+                (1, m, m, None),
                 "{name}"
             );
             assert_eq!(d.format.bit_depth, 8, "{name}");
@@ -2377,9 +2409,11 @@ mod tests {
             let mut f = super::super::swap::tests::fake();
             let mut plan = mirror_terms(&mut f, m, verdict);
             edit(&mut plan);
-            let pipe = first_pipeline(m, size, 20_000);
+            let mut pipe = first_pipeline(m, size, 20_000);
+            pipe.enc = Box::new(CapsEnc(true));
             let (d, _) = connected(&mut f, pipe, (intent, 20_000), false, &plan);
             let d = d.unwrap_or_else(|| panic!("{name} mismatch is told"));
+            assert_eq!(d.epoch, 1, "{name}");
             assert_eq!(
                 d.format,
                 format_of(&plan, &*f.st.live.capturer, plan.bit_depth),
@@ -2387,6 +2421,48 @@ mod tests {
             );
             assert_ne!(d.format, f.st.facts.terms.welcome_format(), "{name}");
             assert!(!d.corrects, "{name}");
+        }
+    }
+
+    /// A 4:4:4 Welcome whose encoder opened 4:2:0 is told as 4:2:0 at epoch 1, so frame 0
+    /// reaches the decoder the encoder actually feeds.
+    #[test]
+    fn a_mirror_connect_tells_an_encoder_chroma_downgrade() {
+        use crate::encode::{ChromaFormat, Codec::H265};
+        use crate::native::handshake::Verdict;
+        use punktfunk_core::quic::{CHROMA_IDC_420, CHROMA_IDC_444, CODEC_HEVC};
+        let m = mode(64, 32, 60);
+        let size = (m.width, m.height);
+        let intent = Intent::at_hello(m, None, &Tenure::of(None, true), H265);
+        let verdict = Verdict {
+            bit_depth: 8,
+            hdr: false,
+            chroma: ChromaFormat::Yuv444,
+            display_hdr: false,
+        };
+        for opened_444 in [true, false] {
+            let mut f = super::super::swap::tests::fake();
+            let plan = mirror_terms(&mut f, m, verdict);
+            assert_eq!(
+                f.st.facts.terms.welcome_format().chroma_format,
+                CHROMA_IDC_444
+            );
+            let mut pipe = first_pipeline(m, size, 20_000);
+            pipe.enc = Box::new(CapsEnc(opened_444));
+            let (d, _) = connected(&mut f, pipe, (intent, 20_000), false, &plan);
+            if opened_444 {
+                assert!(d.is_none(), "matching 4:4:4 needs no tell");
+                assert_eq!(f.st.live.epoch, 0);
+                assert_eq!(f.st.plan.chroma, ChromaFormat::Yuv444);
+                continue;
+            }
+            let d = d.expect("the chroma downgrade is told");
+            assert_eq!(f.st.live.epoch, 1);
+            assert_eq!(d.epoch, 1);
+            assert_eq!(d.format.chroma_format, CHROMA_IDC_420);
+            assert_eq!(d.format.codec, CODEC_HEVC);
+            assert_eq!(f.st.plan.chroma, ChromaFormat::Yuv420);
+            assert!(!d.corrects);
         }
     }
 

@@ -229,13 +229,22 @@ pub struct Driver {
     abr: BitrateController,
     window: window::WindowAccumulator,
     probe: probe::CapacityProbe,
-    /// What this mode can use. A mode switch recomputes it; the ramp's start
-    /// rate is a share of it.
+    /// What this mode can use. A mode or format switch recomputes it; the
+    /// ramp's start rate is a share of it.
     stream_cap_kbps: u32,
-    /// Operator or decoder ceiling (`PUNKTFUNK_ABR_MAX_MBPS` / client decoder cap),
-    /// kept so mode switches never lift `stream_cap_kbps` past it.
+    /// Operator or decoder ceiling (`PUNKTFUNK_ABR_MAX_MBPS` / client decoder
+    /// cap), kept so mode and format switches never lift `stream_cap_kbps`
+    /// past it.
     ceiling_cap_kbps: Option<u32>,
-    /// A mode switch changes the geometry, not these.
+    /// `PUNKTFUNK_ABR_MAX_MBPS` in kbps, kept so a format change recombines it
+    /// with the new codec's decoder cap.
+    env_cap_kbps: Option<u32>,
+    /// The geometry the stream-shape cap is recomputed at.
+    width: u32,
+    height: u32,
+    /// Negotiated refresh the latency budget and stream cap read.
+    refresh_hz: u32,
+    /// A mode or format switch changes these.
     codec: u8,
     bit_depth: u8,
     chroma_format: u8,
@@ -326,6 +335,10 @@ impl Driver {
             },
             stream_cap_kbps,
             ceiling_cap_kbps: cfg.ceiling_cap_kbps,
+            env_cap_kbps: None,
+            width: 0,
+            height: 0,
+            refresh_hz: cfg.refresh_hz,
             codec: cfg.codec,
             bit_depth: cfg.bit_depth,
             chroma_format: cfg.chroma_format,
@@ -353,6 +366,24 @@ impl Driver {
     /// The link rate `L`, kbps, and where it came from.
     pub fn link(&self) -> (u32, LinkSource) {
         (self.link.kbps(), self.link.source())
+    }
+
+    /// Record the geometry the stream-shape cap is recomputed at before the
+    /// first mode switch.
+    pub(crate) fn set_geometry(&mut self, width: u32, height: u32) {
+        self.width = width;
+        self.height = height;
+    }
+
+    /// Record the environment and combined ceilings behind `ceiling_cap_kbps`,
+    /// so a format change can recombine them.
+    pub(crate) fn set_format_caps(
+        &mut self,
+        env_cap_kbps: Option<u32>,
+        ceiling_cap_kbps: Option<u32>,
+    ) {
+        self.env_cap_kbps = env_cap_kbps;
+        self.ceiling_cap_kbps = ceiling_cap_kbps;
     }
 
     /// The bring-up ramp has steps left to fire or settle.
@@ -563,6 +594,9 @@ impl Driver {
     /// re-derives its floor, and its cap keeps the pin's bits per pixel: both
     /// scale with the pixel rate.
     pub fn on_mode_switch(&mut self, width: u32, height: u32, refresh_hz: u32) {
+        self.width = width;
+        self.height = height;
+        self.refresh_hz = refresh_hz;
         self.abr.on_mode_switch();
         self.abr.set_frame_budget(refresh_hz);
         self.stream_cap_kbps = match self.floor.as_mut() {
@@ -586,18 +620,80 @@ impl Driver {
                 self.abr.set_floor(f.kbps);
                 cap
             }
-            None => stream_ceiling_kbps(
-                width,
-                height,
-                refresh_hz,
-                self.codec,
-                self.bit_depth,
-                self.chroma_format,
-            )
-            .min(self.ceiling_cap_kbps.unwrap_or(u32::MAX)),
+            None => {
+                let cap = stream_ceiling_kbps(
+                    width,
+                    height,
+                    refresh_hz,
+                    self.codec,
+                    self.bit_depth,
+                    self.chroma_format,
+                );
+                if self.pin_kbps.is_some() {
+                    cap
+                } else {
+                    cap.min(self.ceiling_cap_kbps.unwrap_or(u32::MAX))
+                }
+            }
         };
         // Rebinds an already-learned ceiling downward for the new geometry.
         self.abr.set_stream_cap(self.stream_cap_kbps);
+    }
+
+    /// The host moved the video format. Re-derive the codec ceiling and the
+    /// stream-shape bound for the new codec, depth and chroma; PyroWave is
+    /// pinned by the host and never takes a decoder cap.
+    pub fn on_format_change(
+        &mut self,
+        format: crate::quic::VideoFormat,
+        decoder_cap_kbps: Option<u32>,
+    ) {
+        if self.codec == format.codec
+            && self.bit_depth == format.bit_depth
+            && self.chroma_format == format.chroma_format
+        {
+            return;
+        }
+        self.codec = format.codec;
+        self.bit_depth = format.bit_depth;
+        self.chroma_format = format.chroma_format;
+        let pyrowave = format.codec == crate::quic::CODEC_PYROWAVE;
+        let decoder_cap = (!pyrowave)
+            .then_some(decoder_cap_kbps)
+            .flatten()
+            .filter(|&k| k > 0);
+        let ceiling_cap = match (self.env_cap_kbps, decoder_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.ceiling_cap_kbps = ceiling_cap;
+        let format_cap = if pyrowave {
+            self.stream_cap_kbps
+        } else {
+            stream_ceiling_kbps(
+                self.width,
+                self.height,
+                self.refresh_hz,
+                format.codec,
+                format.bit_depth,
+                format.chroma_format,
+            )
+        };
+        self.stream_cap_kbps = if self.pin_kbps.is_none() && self.floor.is_none() {
+            format_cap.min(ceiling_cap.unwrap_or(u32::MAX))
+        } else {
+            format_cap
+        };
+        // Rebinds an already-learned ceiling downward for the new format.
+        self.abr.set_stream_cap(self.stream_cap_kbps);
+        tracing::info!(
+            codec = format.codec,
+            bit_depth = format.bit_depth,
+            chroma_format = format.chroma_format,
+            stream_cap_kbps = self.stream_cap_kbps,
+            ceiling_cap_kbps = ceiling_cap,
+            "adaptive bitrate: video format changed — caps recomputed"
+        );
     }
 
     /// A burst went in or out of flight — ours or an embedder speed test.
@@ -1318,6 +1414,8 @@ mod tests {
                 codec: CODEC_HEVC,
                 bit_depth: 8,
                 chroma_format: crate::quic::CHROMA_IDC_420,
+                width: 1920,
+                height: 1080,
                 refresh_hz: 60,
                 stream_cap_kbps: 200_000,
                 decoder_cap_kbps: None,
@@ -2143,5 +2241,119 @@ mod tests {
 
         d.on_mode_switch(1280, 720, 60);
         assert!(d.stream_cap_kbps < 160_000);
+    }
+
+    /// A format change recombines decoder and environment ceilings and recomputes
+    /// the stream-shape bound for the new codec, depth and chroma. PyroWave is
+    /// pinned by the host and never takes a decoder cap.
+    #[test]
+    fn format_change_rebinds_decoder_and_shape_caps() {
+        use crate::quic::{
+            VideoFormat, CHROMA_IDC_420, CHROMA_IDC_444, CODEC_H264, CODEC_HEVC, CODEC_PYROWAVE,
+        };
+        let base = Instant::now();
+        let format = |codec, bit_depth, chroma_format| VideoFormat {
+            codec,
+            bit_depth,
+            chroma_format,
+            ..VideoFormat::default()
+        };
+        let config =
+            |codec, bit_depth, chroma_format, ceiling_cap, stream_cap, pin_kbps| DriverConfig {
+                start_kbps: 20_000,
+                ceiling_cap_kbps: ceiling_cap,
+                stream_cap_kbps: stream_cap,
+                refresh_hz: 120,
+                codec,
+                bit_depth,
+                chroma_format,
+                audio_reserved_kbps: 0,
+                marks_repeats: true,
+                probe: false,
+                probe_target_kbps: None,
+                ramp: false,
+                probe_only: false,
+                pin_kbps,
+                fixed_kbps: None,
+                floor_kbps: None,
+            };
+
+        // HEVC with a 160 Mbit/s decoder ceiling, then H.264 with 100 Mbit/s.
+        let mut d = Driver::new(
+            config(CODEC_HEVC, 8, CHROMA_IDC_420, Some(160_000), 160_000, None),
+            base,
+        );
+        d.on_mode_switch(2560, 1440, 120);
+        d.set_ceiling(160_000);
+        assert_eq!(d.abr.ceiling_kbps, 160_000);
+        d.on_format_change(format(CODEC_H264, 8, CHROMA_IDC_420), Some(100_000));
+        assert_eq!(d.ceiling_cap_kbps, Some(100_000));
+        assert_eq!(d.stream_cap_kbps, 100_000);
+        assert_eq!(d.abr.ceiling_kbps, 100_000, "learned ceiling clamped down");
+        d.on_format_change(format(CODEC_HEVC, 8, CHROMA_IDC_420), Some(160_000));
+        assert_eq!(d.ceiling_cap_kbps, Some(160_000));
+        assert_eq!(d.stream_cap_kbps, 160_000);
+
+        // A depth and chroma downgrade lowers the shape bound at the same codec.
+        let mut d = Driver::new(
+            config(CODEC_HEVC, 10, CHROMA_IDC_444, None, 300_000, None),
+            base,
+        );
+        d.on_mode_switch(1920, 1080, 60);
+        let ten_bit_444 = d.stream_cap_kbps;
+        d.on_format_change(format(CODEC_HEVC, 8, CHROMA_IDC_420), None);
+        let eight_bit_420 = stream_ceiling_kbps(1920, 1080, 60, CODEC_HEVC, 8, CHROMA_IDC_420);
+        assert_eq!(d.stream_cap_kbps, eight_bit_420);
+        assert!(eight_bit_420 < ten_bit_444);
+
+        // PyroWave keeps its host pin and drops the decoder cap, keeping the env cap.
+        let mut d = Driver::new(
+            config(
+                CODEC_PYROWAVE,
+                8,
+                CHROMA_IDC_420,
+                None,
+                800_000,
+                Some(800_000),
+            ),
+            base,
+        );
+        d.set_format_caps(Some(500_000), Some(500_000));
+        d.on_format_change(format(CODEC_PYROWAVE, 10, CHROMA_IDC_444), Some(100_000));
+        assert_eq!(d.ceiling_cap_kbps, Some(500_000));
+        assert_eq!(d.stream_cap_kbps, 800_000);
+    }
+
+    /// A pinned PyroWave session's mode switch keeps the stream shape past the
+    /// ceiling cap, matching the constructor.
+    #[test]
+    fn mode_switch_skips_ceiling_cap_for_a_pin() {
+        use crate::quic::{CHROMA_IDC_420, CODEC_PYROWAVE};
+        let base = Instant::now();
+        let mut d = Driver::new(
+            DriverConfig {
+                start_kbps: 0,
+                ceiling_cap_kbps: Some(60_000),
+                stream_cap_kbps: 800_000,
+                refresh_hz: 60,
+                codec: CODEC_PYROWAVE,
+                bit_depth: 8,
+                chroma_format: CHROMA_IDC_420,
+                audio_reserved_kbps: 0,
+                marks_repeats: true,
+                probe: false,
+                probe_target_kbps: None,
+                ramp: false,
+                probe_only: false,
+                pin_kbps: Some(800_000),
+                fixed_kbps: None,
+                floor_kbps: None,
+            },
+            base,
+        );
+        d.on_mode_switch(1920, 1080, 60);
+        let shape = stream_ceiling_kbps(1920, 1080, 60, CODEC_PYROWAVE, 8, CHROMA_IDC_420);
+        assert!(shape > 60_000);
+        assert_eq!(d.stream_cap_kbps, shape);
     }
 }
