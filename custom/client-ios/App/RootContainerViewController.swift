@@ -9,6 +9,7 @@ final class RootContainerViewController: UIViewController {
     private var eguiView: EguiMetalView?
     private var coordinator: StreamSessionCoordinator?
     private var keyboardInset: CGFloat = 0
+    private var lastPushedInsets: UIEdgeInsets?
 
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
@@ -76,11 +77,28 @@ final class RootContainerViewController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         refreshSystemChrome()
+        pushSafeInsets()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        pushSafeInsets()
     }
 
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
         pushSafeInsets()
+    }
+
+    override func viewWillTransition(
+        to size: CGSize,
+        with coordinator: UIViewControllerTransitionCoordinator
+    ) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+            self?.refreshSystemChrome()
+            self?.pushSafeInsets()
+        }
     }
 
     func mountStreamController(_ child: StreamViewController) {
@@ -100,6 +118,7 @@ final class RootContainerViewController: UIViewController {
         child.didMove(toParent: self)
         refreshSystemChrome()
         setNeedsUpdateOfPrefersPointerLocked()
+        parent?.setNeedsUpdateOfPrefersPointerLocked()
     }
 
     func unmountStreamController(_ child: StreamViewController) {
@@ -108,12 +127,16 @@ final class RootContainerViewController: UIViewController {
         child.removeFromParent()
         refreshSystemChrome()
         setNeedsUpdateOfPrefersPointerLocked()
+        parent?.setNeedsUpdateOfPrefersPointerLocked()
     }
 
-    private func refreshSystemChrome() {
+    func refreshSystemChrome() {
         setNeedsStatusBarAppearanceUpdate()
         setNeedsUpdateOfHomeIndicatorAutoHidden()
         setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+        parent?.setNeedsStatusBarAppearanceUpdate()
+        parent?.setNeedsUpdateOfHomeIndicatorAutoHidden()
+        parent?.setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
     }
 
     // MARK: - Rust Runtime & CoreText System CJK Font Discovery
@@ -143,6 +166,29 @@ final class RootContainerViewController: UIViewController {
                 }
             }
         }
+
+        let appVersion = Self.bundleAppVersion()
+        if !appVersion.isEmpty {
+            appVersion.withCString { pf_custom_ios_set_app_version($0) }
+        }
+    }
+
+    private static func bundleAppVersion() -> String {
+        let info = Bundle.main.infoDictionary
+        if let marketing = info?["PTFMarketingVersion"] as? String {
+            let trimmed = marketing.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !trimmed.hasPrefix("$(") {
+                return trimmed
+            }
+        }
+        let short = (info?["CFBundleShortVersionString"] as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let build = (info?["CFBundleVersion"] as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !short.isEmpty && !build.isEmpty {
+            return "\(short) (\(build))"
+        }
+        return short
     }
 
     /// Load bundled Simplified Chinese static OTF/TTF first so `ab_glyph` rasterizes Chinese
@@ -185,9 +231,23 @@ final class RootContainerViewController: UIViewController {
     // MARK: - Insets & Lifecycle
 
     private func pushSafeInsets() {
-        let sa = view.safeAreaInsets
-        let bottom = max(sa.bottom, keyboardInset)
-        pf_custom_ios_set_safe_insets(Float(sa.top), Float(bottom), Float(sa.left), Float(sa.right))
+        let sa = view.window?.safeAreaInsets ?? view.safeAreaInsets
+        let effective = UIEdgeInsets(
+            top: sa.top,
+            left: sa.left,
+            bottom: max(sa.bottom, keyboardInset),
+            right: sa.right
+        )
+        if lastPushedInsets == effective {
+            return
+        }
+        lastPushedInsets = effective
+        pf_custom_ios_set_safe_insets(
+            Float(effective.top),
+            Float(effective.bottom),
+            Float(effective.left),
+            Float(effective.right)
+        )
         eguiView?.requestRedraw()
     }
 
@@ -210,6 +270,7 @@ final class RootContainerViewController: UIViewController {
     }
 
     @objc private func onWillEnterForeground() {
+        refreshSystemChrome()
         eguiView?.requestRedraw()
     }
 }

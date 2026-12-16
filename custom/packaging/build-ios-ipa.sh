@@ -95,6 +95,7 @@ xcodebuild \
   -skipPackagePluginValidation \
   MARKETING_VERSION="$IOS_SHORT_VERSION" \
   CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+  PTF_MARKETING_VERSION="$VERSION" \
   CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO \
   CODE_SIGN_IDENTITY="" \
@@ -119,6 +120,7 @@ done
 plutil -extract UIApplicationSceneManifest xml1 -o - "$plist" >/dev/null
 test "$(plutil -extract CFBundleShortVersionString raw -o - "$plist")" = "$IOS_SHORT_VERSION"
 test "$(plutil -extract CFBundleVersion raw -o - "$plist")" = "$BUILD_NUM"
+test "$(plutil -extract PTFMarketingVersion raw -o - "$plist")" = "$VERSION"
 
 echo "==> 5/5 Packaging unsigned sideloadable .ipa..."
 PKG_DIR="$STAGE/ipa-work"

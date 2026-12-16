@@ -182,6 +182,10 @@ impl IosCustomRuntime {
         };
     }
 
+    pub fn set_app_version(&mut self, version: &str) {
+        self.ui_state.app_update.current_version = version.trim().to_string();
+    }
+
     pub fn set_stream_stage(&mut self, stage_code: u8) {
         self.ui_state
             .overlay
@@ -931,6 +935,18 @@ pub extern "C" fn pf_custom_ios_on_surface_created() {
 pub extern "C" fn pf_custom_ios_set_safe_insets(top: f32, bottom: f32, left: f32, right: f32) {
     let _ = catch_unwind(|| {
         with_runtime(|rt| rt.set_safe_insets(top, bottom, left, right));
+    });
+}
+
+/// # Safety
+/// `version` is null or a valid NUL-terminated UTF-8 string for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pf_custom_ios_set_app_version(version: *const c_char) {
+    let _ = catch_unwind(|| {
+        // SAFETY: caller guarantees `version` is null or NUL-terminated for this call.
+        if let Some(v) = unsafe { opt_str(version) } {
+            with_runtime(|rt| rt.set_app_version(v));
+        }
     });
 }
 

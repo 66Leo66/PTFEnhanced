@@ -178,6 +178,9 @@ fn render_top_bar(
                         .strong()
                         .color(theme::TEXT_PRIMARY),
                 );
+                if !compact && !state.app_update.current_version.is_empty() {
+                    mono_pill(ui, "v", &state.app_update.current_version);
+                }
 
                 if !compact {
                     ui.add_space(12.0);
@@ -2657,11 +2660,16 @@ fn render_settings(
         .get_or_insert_with(|| SettingsFormDraft::from_settings(&data.settings));
     let narrow = ui.available_width() < 540.0;
 
-    ui.label(
-        RichText::new(tr(lang, "Client Settings", "客户端设置"))
-            .size(20.0)
-            .strong(),
-    );
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(tr(lang, "Client Settings", "客户端设置"))
+                .size(20.0)
+                .strong(),
+        );
+        if !state.app_update.current_version.is_empty() {
+            mono_pill(ui, "v", &state.app_update.current_version);
+        }
+    });
     ui.add_space(10.0);
 
     // Language card (instant apply on click)

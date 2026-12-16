@@ -49,6 +49,9 @@ void pf_custom_ios_on_surface_created(void);
 // Update safe-area + keyboard insets in logical points.
 void pf_custom_ios_set_safe_insets(float top, float bottom, float left, float right);
 
+// Set the app version string displayed in the launcher and settings UI.
+void pf_custom_ios_set_app_version(const char *version);
+
 // True when a touch or mouse event at (x_pt, y_pt) belongs to egui rather than the stream.
 bool pf_custom_ios_overlay_consumes_pointer(float x_pt, float y_pt, bool is_mouse);
 

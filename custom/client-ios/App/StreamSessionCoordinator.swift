@@ -30,6 +30,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
     private var currentMicEnabled = false
     private var currentClipboardEnabled = true
     private var firstFrameSeen = false
+    private var lastLaunchPayload: [String: Any]?
 
     init(hostVC: RootContainerViewController, eguiView: EguiMetalView) {
         self.hostVC = hostVC
@@ -144,11 +145,29 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
     private func launchStream(_ obj: [String: Any]) {
         teardownStream(deliberate: true, errorMsg: "", notifyRust: false)
 
+        lastLaunchPayload = obj
         connectGeneration &+= 1
         let gen = connectGeneration
 
         let hostName = obj["host_name"] as? String ?? ""
         let routeLabel = obj["route_label"] as? String ?? ""
+        hostName.withCString { hostC in
+            routeLabel.withCString { routeC in
+                pf_custom_ios_set_in_stream(true, hostC, routeC)
+            }
+        }
+        pf_custom_ios_set_stream_stage(1)
+        eguiView?.requestRedraw()
+
+        dialStream(obj, generation: gen, redialAttempt: nil, fallbackError: nil)
+    }
+
+    private func dialStream(
+        _ obj: [String: Any],
+        generation gen: UInt64,
+        redialAttempt: UInt32?,
+        fallbackError: String?
+    ) {
         let dialHost = obj["dial_host"] as? String ?? ""
         let dialPort = UInt16(obj["dial_port"] as? Int ?? 9777)
         let fpHex = obj["fp_hex"] as? String ?? ""
@@ -163,21 +182,19 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         let hevc444 = obj["hevc_444"] as? Bool ?? false
         let gameCapture = obj["game_capture"] as? Bool ?? false
         let touchMode = obj["touch_mode"] as? String ?? "trackpad"
-        let viewOnly = obj["view_only"] as? Bool ?? false
         let hostScreen = obj["host_screen"] as? String ?? ""
         let reqWidth = UInt32(obj["req_width"] as? Int ?? 0)
         let reqHeight = UInt32(obj["req_height"] as? Int ?? 0)
-        let clipboardSyncEnabled = obj["clipboard_sync"] as? Bool ?? true
-        let micEnabled = obj["mic_enabled"] as? Bool ?? false
-        let statsHud = obj["stats_hud"] as? String ?? "off"
         let wireMtuCap = UInt16(obj["wire_mtu_cap"] as? Int ?? 0)
         let directLan = obj["direct_lan"] as? Bool ?? false
         let wiredEthernet = ethernetStatus.isWiredEthernet
 
-        currentStatsTier = statsHud
-        currentViewOnly = viewOnly
-        currentMicEnabled = micEnabled
-        currentClipboardEnabled = clipboardSyncEnabled
+        if redialAttempt == nil {
+            currentStatsTier = obj["stats_hud"] as? String ?? "off"
+            currentViewOnly = obj["view_only"] as? Bool ?? false
+            currentMicEnabled = obj["mic_enabled"] as? Bool ?? false
+            currentClipboardEnabled = obj["clipboard_sync"] as? Bool ?? true
+        }
         firstFrameSeen = false
 
         let screen = hostVC?.view.window?.screen ?? NativeDisplay.screen
@@ -207,9 +224,9 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         effective.enable444 = hevc444
         effective.pointerCapture = gameCapture
         effective.touchMode = (Self.touchInputMode(touchMode) ?? .trackpad).rawValue
-        effective.micEnabled = micEnabled
+        effective.micEnabled = currentMicEnabled
         effective.echoCancel = true
-        effective.gamepadForwarding = !viewOnly
+        effective.gamepadForwarding = !currentViewOnly
         let baseEffective = effective
 
         let displayHDR = NativeDisplay.presentsHDR
@@ -221,14 +238,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         let pinData = Self.hexToData(fpHex)
         let identity: ClientIdentity? =
             (!certPem.isEmpty && !keyPem.isEmpty) ? ClientIdentity(certPEM: certPem, keyPEM: keyPem) : nil
-
-        hostName.withCString { hostC in
-            routeLabel.withCString { routeC in
-                pf_custom_ios_set_in_stream(true, hostC, routeC)
-            }
-        }
-        pf_custom_ios_set_stream_stage(1)
-        eguiView?.requestRedraw()
+        let timeoutMs: UInt32 = redialAttempt == nil ? 10_000 : 5_000
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let resolved = StreamVideoOffer.build(
@@ -257,7 +267,7 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
                     preferredCodec: offer.preferredCodec,
                     videoFit: offer.videoFit,
                     deviceName: deviceName,
-                    timeoutMs: 10_000,
+                    timeoutMs: timeoutMs,
                     settings: resolved.settings,
                     maxWireMtu: wireMtuCap
                 )
@@ -281,7 +291,18 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
                         gameCapture: gameCapture
                     )
                 case .failure(let err):
-                    self.teardownStream(deliberate: false, errorMsg: err.localizedDescription)
+                    if let attempt = redialAttempt,
+                       Self.isRetryableRedialError(err),
+                       let plan = self.lastLaunchPayload
+                    {
+                        self.scheduleLossRedial(
+                            plan: plan,
+                            attempt: attempt + 1,
+                            fallbackError: fallbackError ?? err.localizedDescription
+                        )
+                    } else {
+                        self.teardownStream(deliberate: false, errorMsg: err.localizedDescription)
+                    }
                 }
             }
         }
@@ -343,14 +364,19 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
                     guard let self, self.connectGeneration == gen else { return }
                     let presented = self.firstFrameSeen || (self.streamVC?.hasPresentedVideo ?? false)
                     let active = self.connection
+                    let endReason = active?.sessionEndReason ?? .none
+                    let rejection = active?.endRejection
                     let message = StreamSessionEnd.message(
-                        endReasonRaw: active?.sessionEndReason.rawValue ?? 0,
-                        hostRejectionMessage: active?.endRejectionMessage
-                            ?? active?.endRejection?.userMessage,
+                        endReasonRaw: endReason.rawValue,
+                        hostRejectionMessage: active?.endRejectionMessage ?? rejection?.userMessage,
                         firstFrameSeen: presented,
                         codecWire: active?.resolvedCodec ?? PunktfunkConnection.codecHEVC,
                         isChroma444: active?.isChroma444 ?? false
                     )
+                    if presented, endReason == .lost, rejection == nil, let plan = self.lastLaunchPayload {
+                        self.scheduleLossRedial(plan: plan, attempt: 0, fallbackError: message)
+                        return
+                    }
                     self.teardownStream(deliberate: false, errorMsg: message)
                 }
             },
@@ -397,10 +423,44 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
         }
     }
 
-    func teardownStream(deliberate: Bool, errorMsg: String, notifyRust: Bool = true) {
+    /// Redial a lost stream on core's shared backoff schedule so host console-session restarts
+    /// (such as unlocking Windows from the login screen) reconnect without kicking to the launcher.
+    private func scheduleLossRedial(plan: [String: Any], attempt: UInt32, fallbackError: String) {
+        guard let wait = PunktfunkConnection.SessionEndReason.lost.redialDelay(attempt: attempt) else {
+            teardownStream(deliberate: false, errorMsg: fallbackError)
+            return
+        }
         connectGeneration &+= 1
+        let gen = connectGeneration
+        teardownActiveMedia(deliberate: false)
+        pf_custom_ios_set_stream_stage(1)
+        eguiView?.requestRedraw()
+        let delayMs = max(
+            0,
+            wait.components.seconds * 1_000 + wait.components.attoseconds / 1_000_000_000_000_000
+        )
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(clamping: delayMs))) { [weak self] in
+            guard let self, self.connectGeneration == gen else { return }
+            self.dialStream(plan, generation: gen, redialAttempt: attempt, fallbackError: fallbackError)
+        }
+    }
+
+    private static func isRetryableRedialError(_ error: Error) -> Bool {
+        guard let clientError = error as? PunktfunkClientError else { return true }
+        switch clientError {
+        case .connectFailed, .closed, .status:
+            return true
+        case .rejected(let rejection, _):
+            return rejection == .setupFailed
+        case .invalidPin, .wrongPIN:
+            return false
+        }
+    }
+
+    private func teardownActiveMedia(deliberate: Bool) {
         statsTimer?.invalidate()
         statsTimer = nil
+        firstFrameSeen = false
         // The ring's override outlives a failed launch that never mounted `streamVC`.
         TouchInputMode.sessionOverride = nil
 
@@ -425,6 +485,12 @@ final class StreamSessionCoordinator: NSObject, UIDocumentPickerDelegate {
             }
             sessionInputs = nil
         }
+    }
+
+    func teardownStream(deliberate: Bool, errorMsg: String, notifyRust: Bool = true) {
+        connectGeneration &+= 1
+        lastLaunchPayload = nil
+        teardownActiveMedia(deliberate: deliberate)
 
         UIApplication.shared.isIdleTimerDisabled = false
 
